@@ -335,6 +335,26 @@ svg {
   line-height: 1.45;
 }
 
+#view-settings .pane > .group:first-child {
+  margin-top: 12px;
+}
+
+#view-settings .group + .group {
+  margin-top: 20px;
+}
+
+#view-settings .group-header {
+  padding: 0 6px 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--label-2);
+  letter-spacing: 0.02em;
+}
+
+#view-settings .group-footer {
+  padding: 7px 6px 0;
+}
+
 .list {
   background: var(--card);
   border: 1px solid var(--stroke);

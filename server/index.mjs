@@ -172,6 +172,8 @@ const DEFAULT_SETTINGS = {
   hudPinnedIds: [],
   accountPrefs: {},
   accountOrder: [],
+  accountSort: "smart",
+  accountGroupByProvider: true,
   ignoredAccounts: [],
   panelLayout: "classic",
   panelTheme: "glass",

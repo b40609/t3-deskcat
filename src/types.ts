@@ -31,6 +31,13 @@ export type RankStrategy =
 export type RankScope = "per_provider" | "global";
 export type PicksProvider = "all" | "antigravity" | "claude" | "codex";
 export type HudLayout = "vertical" | "horizontal";
+export type AccountSortMode =
+  | "smart"
+  | "manual"
+  | "remaining_desc"
+  | "remaining_asc"
+  | "soonest_reset"
+  | "name";
 
 export interface SmartPick {
   provider: ProviderKind;
@@ -127,6 +134,10 @@ export interface AppSettings {
   // accounts
   accountPrefs?: Record<string, AccountPref>;
   accountOrder?: string[];
+  /** Default sorting for the dashboard account list. */
+  accountSort?: AccountSortMode;
+  /** Keep providers grouped together before applying accountSort (default true). */
+  accountGroupByProvider?: boolean;
   /** Account IDs ignored/removed from DeskCat without deleting local credential files. */
   ignoredAccounts?: string[];
   // notifications

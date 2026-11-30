@@ -9,6 +9,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AccountPref,
   AccountQuota,
+  AccountSortMode,
   AppSettings,
   DashboardSnapshot,
   Forecast,
@@ -113,6 +114,9 @@ const btnHotkey = $<HTMLButtonElement>("btn-hotkey");
 const btnHotkeyClear = $<HTMLButtonElement>("btn-hotkey-clear");
 const hotkeyHint = $("hotkey-hint");
 const accSettingsEl = $("acc-settings");
+const selAccountSort = $<HTMLSelectElement>("sel-account-sort");
+const inpAccountGroup = $<HTMLInputElement>("inp-account-group");
+const accountSortHint = $("account-sort-hint");
 const secIgnoredAccounts = $("sec-ignored-accounts");
 const ignoredAccountsList = $("ignored-accounts-list");
 const inpNotifyReset = $<HTMLInputElement>("inp-notify-reset");
@@ -158,6 +162,8 @@ const fallbackSettings: AppSettings = {
   petEffects: true,
   accountPrefs: {},
   accountOrder: [],
+  accountSort: "smart",
+  accountGroupByProvider: true,
   notifyOnReset: true,
   quietHoursEnabled: false,
   quietStartMin: 23 * 60,
@@ -242,19 +248,97 @@ function recoverAt(a: AccountQuota): number {
   return resets.length ? Math.min(...resets) : Number.MAX_SAFE_INTEGER;
 }
 
+function accountSortMode(): AccountSortMode {
+  const m = cfg().accountSort;
+  if (
+    m === "manual" ||
+    m === "remaining_desc" ||
+    m === "remaining_asc" ||
+    m === "soonest_reset" ||
+    m === "name"
+  ) {
+    return m;
+  }
+  return "smart";
+}
+
+function accountSortHintText(mode: AccountSortMode, grouped: boolean): string {
+  const groupNote = grouped ? t("（各平台分開排序）") : t("（跨平台混合排序）");
+  switch (mode) {
+    case "manual":
+      return grouped
+        ? t("各平台內完全依下方拖曳順序顯示；關閉「依平台分組」即可跨平台自由排列")
+        : t("完全依下方拖曳順序顯示，不會因剩餘額度變動而跳位");
+    case "remaining_desc":
+      return t("剩餘額度較高的排在上方，異常帳號置底") + groupNote;
+    case "remaining_asc":
+      return t("剩餘額度較低的排在上方方便留意，異常帳號置底") + groupNote;
+    case "soonest_reset":
+      return t("最快重設的帳號排在上方，異常帳號置底") + groupNote;
+    case "name":
+      return t("固定依帳號顯示名稱排序，列表位置不隨用量變動") + groupNote;
+    default:
+      return t("可用優先 → 偏低 → 用完（最快恢復優先）→ 異常；同級距維持下方手動順序") + groupNote;
+  }
+}
+
+function soonestResetAt(a: AccountQuota): number {
+  const now = Math.floor(Date.now() / 1000);
+  const resets = a.primaryWindows
+    .filter((w) => !w.label.includes(" ") && w.resetAt != null && w.resetAt > now)
+    .map((w) => w.resetAt as number);
+  return resets.length ? Math.min(...resets) : Number.MAX_SAFE_INTEGER;
+}
+
 function displayOrder(list: AccountQuota[], snap: DashboardSnapshot): AccountQuota[] {
   if (accountListHovered && lastDisplayOrder.length) {
     const pos = new Map(lastDisplayOrder.map((id, i) => [id, i]));
     return [...list].sort((x, y) => (pos.get(x.id) ?? 1e9) - (pos.get(y.id) ?? 1e9));
   }
+  const mode = accountSortMode();
+  const groupByProv = cfg().accountGroupByProvider !== false;
   const manual = new Map(list.map((a, i) => [a.id, i]));
   const provRank = new Map<string, number>();
-  list.forEach((a) => {
-    if (!provRank.has(a.provider)) provRank.set(a.provider, provRank.size);
-  });
+  if (groupByProv) {
+    list.forEach((a) => {
+      if (!provRank.has(a.provider)) provRank.set(a.provider, provRank.size);
+    });
+  }
+  const isBroken = (a: AccountQuota) => a.status === "error" || a.status === "expired";
+
   const sorted = [...list].sort((x, y) => {
-    const p = (provRank.get(x.provider) ?? 0) - (provRank.get(y.provider) ?? 0);
-    if (p) return p;
+    if (groupByProv) {
+      const p = (provRank.get(x.provider) ?? 0) - (provRank.get(y.provider) ?? 0);
+      if (p) return p;
+    }
+    if (mode === "manual") {
+      return (manual.get(x.id) ?? 0) - (manual.get(y.id) ?? 0);
+    }
+    if (mode === "name") {
+      const n = displayName(x).localeCompare(displayName(y), locale(), { numeric: true, sensitivity: "base" });
+      if (n) return n;
+      return (manual.get(x.id) ?? 0) - (manual.get(y.id) ?? 0);
+    }
+    if (mode === "remaining_desc" || mode === "remaining_asc") {
+      const bx = isBroken(x) ? 1 : 0;
+      const by = isBroken(y) ? 1 : 0;
+      if (bx !== by) return bx - by;
+      const diff =
+        mode === "remaining_desc"
+          ? y.effectiveRemaining - x.effectiveRemaining
+          : x.effectiveRemaining - y.effectiveRemaining;
+      if (diff) return diff;
+      return (manual.get(x.id) ?? 0) - (manual.get(y.id) ?? 0);
+    }
+    if (mode === "soonest_reset") {
+      const bx = isBroken(x) ? 1 : 0;
+      const by = isBroken(y) ? 1 : 0;
+      if (bx !== by) return bx - by;
+      const r = soonestResetAt(x) - soonestResetAt(y);
+      if (r) return r;
+      return (manual.get(x.id) ?? 0) - (manual.get(y.id) ?? 0);
+    }
+    // smart (default)
     const tx = accountTier(x, snap);
     const ty = accountTier(y, snap);
     if (tx !== ty) return tx - ty;
@@ -1476,6 +1560,11 @@ function syncSettingsForm(s: AppSettings) {
   rowQuietTimes.classList.toggle("hidden", !s.quietHoursEnabled);
   if (document.activeElement !== inpQuietStart) inpQuietStart.value = minToTime(s.quietStartMin ?? 23 * 60);
   if (document.activeElement !== inpQuietEnd) inpQuietEnd.value = minToTime(s.quietEndMin ?? 9 * 60);
+  const accSort = s.accountSort ?? "smart";
+  const accGrouped = s.accountGroupByProvider !== false;
+  if (document.activeElement !== selAccountSort) selAccountSort.value = accSort;
+  inpAccountGroup.checked = accGrouped;
+  accountSortHint.textContent = accountSortHintText(accSort as AccountSortMode, accGrouped);
   if (currentSnapshot) renderAccountSettings(currentSnapshot.accounts);
   renderIgnoredAccounts();
 
@@ -2091,6 +2180,14 @@ inpShowUsage.addEventListener("change", () => {
 selPanelPos.addEventListener("change", () =>
   commitSettings({ panelPosition: selPanelPos.value as PanelPosition }, true),
 );
+selAccountSort.addEventListener("change", () => {
+  lastDisplayOrder = [];
+  commitSettings({ accountSort: selAccountSort.value as AccountSortMode }, true);
+});
+inpAccountGroup.addEventListener("change", () => {
+  lastDisplayOrder = [];
+  commitSettings({ accountGroupByProvider: inpAccountGroup.checked }, true);
+});
 
 // ---- settings tabs
 const settingsScroll = $("settings-scroll");
@@ -2439,7 +2536,7 @@ $("btn-acc-login").addEventListener("click", async () => {
 async function showHotkeyStatus() {
   try {
     const err = await invoke<string | null>("hotkey_status");
-    if (err) {
+    if (typeof err === "string" && err.trim()) {
       hotkeyHint.textContent = err;
       hotkeyHint.classList.add("error");
       hotkeyHint.classList.remove("hidden");

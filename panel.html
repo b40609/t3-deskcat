@@ -163,44 +163,24 @@
             <!-- ===== 一般 ===== -->
             <div class="pane" data-pane="general">
               <section class="group">
+                <div class="group-header" data-i18n>系統與啟動</div>
                 <div class="list">
                   <div class="row">
                     <span data-i18n>語言</span>
                     <select id="sel-language" class="select"></select>
                   </div>
-                  <div class="row">
-                    <span data-i18n>外觀</span>
-                    <div class="segmented" data-key="appearance">
-                      <button data-value="system" class="seg-btn" data-i18n>系統</button>
-                      <button data-value="light" class="seg-btn" data-i18n>淺色</button>
-                      <button data-value="dark" class="seg-btn" data-i18n>深色</button>
-                    </div>
-                  </div>
-                  <div class="row">
-                    <span data-i18n>文字大小</span>
-                    <div class="segmented" data-key="uiScale" data-number>
-                      <button data-value="90" class="seg-btn" data-i18n>小</button>
-                      <button data-value="100" class="seg-btn" data-i18n>中</button>
-                      <button data-value="115" class="seg-btn" data-i18n>大</button>
-                    </div>
-                  </div>
-                </div>
-              </section>
-
-              <section class="group desktop-only">
-                <div class="list">
-                  <label class="row">
+                  <label class="row desktop-only">
                     <span data-i18n>開機時啟動</span>
                     <input id="inp-autostart" class="switch" type="checkbox" />
                   </label>
-                  <div class="row">
+                  <div class="row desktop-only">
                     <span data-i18n>快捷鍵</span>
                     <div class="hotkey-wrap">
                       <button id="btn-hotkey" class="hotkey"></button>
                       <button id="btn-hotkey-clear" class="hotkey-clear" title="停用快捷鍵" data-i18n-attr="title"><svg><use href="#i-x" /></svg></button>
                     </div>
                   </div>
-                  <div class="row">
+                  <div class="row desktop-only">
                     <span data-i18n>開啟位置</span>
                     <select id="sel-panel-pos" class="select">
                       <option value="pet" data-i18n>緊鄰浮動卡片</option>
@@ -217,6 +197,7 @@
               </section>
 
               <section class="group desktop-only">
+                <div class="group-header" data-i18n>連線與工具</div>
                 <div class="list">
                   <button class="row row-link desktop-only" data-sub="mobile"><span><span data-i18n>在手機查看</span><small class="row-hint" id="mobile-summary"></small></span><svg class="chev"><use href="#i-chev" /></svg></button>
                   <button class="row row-link desktop-only" data-sub="advanced"><span data-i18n>進階</span><svg class="chev"><use href="#i-chev" /></svg></button>
@@ -227,11 +208,34 @@
             <!-- ===== 帳號 ===== -->
             <div class="pane hidden" data-pane="accounts">
               <section class="group">
+                <div class="group-header" data-i18n>列表排序</div>
+                <div class="list">
+                  <div class="row">
+                    <span data-i18n>預設排序</span>
+                    <select id="sel-account-sort" class="select">
+                      <option value="smart" data-i18n>智慧排序（可用優先）</option>
+                      <option value="manual" data-i18n>手動順序</option>
+                      <option value="remaining_desc" data-i18n>剩餘額度由高到低</option>
+                      <option value="remaining_asc" data-i18n>剩餘額度由低到高</option>
+                      <option value="soonest_reset" data-i18n>最快重設優先</option>
+                      <option value="name" data-i18n>名稱 A–Z</option>
+                    </select>
+                  </div>
+                  <label class="row" id="row-account-group">
+                    <span><span data-i18n>依平台分組</span><small class="row-hint" data-i18n>同平台帳號集中在一起，再套用上方排序</small></span>
+                    <input id="inp-account-group" class="switch" type="checkbox" checked />
+                  </label>
+                </div>
+                <div class="group-footer" id="account-sort-hint"></div>
+              </section>
+
+              <section class="group">
+                <div class="group-header" data-i18n>帳號管理</div>
                 <div class="list" id="acc-settings"></div>
                 <div class="list list-gap desktop-only">
                   <button class="row row-button" data-sub="add-account"><span data-i18n>新增帳號</span></button>
                 </div>
-                <div class="group-footer" data-i18n>拖曳排序，點眼睛切換顯示，點帳號展開編輯</div>
+                <div class="group-footer" data-i18n>拖曳左側握把調整順序，點眼睛隱藏，點帳號展開編輯或移除</div>
               </section>
               <section class="group hidden desktop-only" id="sec-ignored-accounts">
                 <div class="group-header" data-i18n>已移除的帳號</div>
@@ -243,7 +247,16 @@
             <!-- ===== 面板 ===== -->
             <div class="pane hidden" data-pane="panel">
               <section class="group">
+                <div class="group-header" data-i18n>外觀與樣式</div>
                 <div class="list">
+                  <div class="row">
+                    <span data-i18n>外觀</span>
+                    <div class="segmented" data-key="appearance">
+                      <button data-value="system" class="seg-btn" data-i18n>系統</button>
+                      <button data-value="light" class="seg-btn" data-i18n>淺色</button>
+                      <button data-value="dark" class="seg-btn" data-i18n>深色</button>
+                    </div>
+                  </div>
                   <div class="row" id="row-panel-theme">
                     <span data-i18n>面板主題</span>
                     <div class="segmented" data-key="panelTheme">
@@ -252,10 +265,6 @@
                       <button data-value="default" class="seg-btn" data-i18n>經典</button>
                     </div>
                   </div>
-                  <div class="row row-slider">
-                    <div class="row-line"><span data-i18n>背景不透明度</span><span class="value" id="val-panel-opacity">45%</span></div>
-                    <input id="inp-panel-opacity" class="slider" type="range" min="0" max="100" step="5" value="45" />
-                  </div>
                   <div class="row" id="row-panel-layout">
                     <span data-i18n>畫面樣式</span>
                     <div class="segmented" data-key="panelLayout">
@@ -263,6 +272,24 @@
                       <button data-value="dense" class="seg-btn" data-i18n>列表</button>
                     </div>
                   </div>
+                  <div class="row">
+                    <span data-i18n>文字大小</span>
+                    <div class="segmented" data-key="uiScale" data-number>
+                      <button data-value="90" class="seg-btn" data-i18n>小</button>
+                      <button data-value="100" class="seg-btn" data-i18n>中</button>
+                      <button data-value="115" class="seg-btn" data-i18n>大</button>
+                    </div>
+                  </div>
+                  <div class="row row-slider">
+                    <div class="row-line"><span data-i18n>背景不透明度</span><span class="value" id="val-panel-opacity">45%</span></div>
+                    <input id="inp-panel-opacity" class="slider" type="range" min="0" max="100" step="5" value="45" />
+                  </div>
+                </div>
+              </section>
+
+              <section class="group">
+                <div class="group-header" data-i18n>額度顯示</div>
+                <div class="list">
                   <div class="row">
                     <span data-i18n>數字顯示</span>
                     <div class="segmented" data-key="usageDisplay">
@@ -285,14 +312,23 @@
                       <button data-value="all" class="seg-btn" data-i18n data-i18n-attr="title" title="全部：顯示主要額度，外加 Gemini 次要池（Claude/GPT 共用池、Argon）">全部</button>
                     </div>
                   </div>
+                  <label class="row">
+                    <span><span data-i18n>耗盡預測</span><small class="row-hint" data-i18n>照目前速度會在重設前用完時提醒</small></span>
+                    <input id="inp-show-forecast" class="switch" type="checkbox" checked />
+                  </label>
+                  <label class="row">
+                    <span><span data-i18n>今日用量與花費</span><small class="row-hint" data-i18n>讀取本機紀錄，金額依官方 API 定價估算</small></span>
+                    <input id="inp-show-usage" class="switch" type="checkbox" />
+                  </label>
                 </div>
                 <div class="group-footer" id="acc-detail-hint"></div>
               </section>
 
               <section class="group">
+                <div class="group-header" data-i18n>推薦使用</div>
                 <div class="list">
                   <label class="row">
-                    <span><span data-i18n>推薦使用</span><small class="row-hint" data-i18n>在最上方列出現在最適合用的帳號</small></span>
+                    <span><span data-i18n>顯示推薦區塊</span><small class="row-hint" data-i18n>在面板最上方列出現在最適合用的帳號</small></span>
                     <input id="inp-show-picks" class="switch" type="checkbox" checked />
                   </label>
                   <div id="picks-options">
@@ -335,25 +371,12 @@
                 </div>
                 <div class="group-footer" id="picks-hint"></div>
               </section>
-
-              <section class="group">
-                <div class="list">
-                  <label class="row">
-                    <span><span data-i18n>耗盡預測</span><small class="row-hint" data-i18n>照目前速度會在重設前用完時提醒</small></span>
-                    <input id="inp-show-forecast" class="switch" type="checkbox" checked />
-                  </label>
-                  <label class="row">
-                    <span><span data-i18n>今日用量與花費</span><small class="row-hint" data-i18n>讀取本機紀錄，金額依官方 API 定價估算</small></span>
-                    <input id="inp-show-usage" class="switch" type="checkbox" />
-                  </label>
-                </div>
-              </section>
             </div>
 
             <!-- ===== 通知 ===== -->
             <div class="pane hidden" data-pane="alerts">
               <section class="group">
-                <div class="group-header" data-i18n>門檻</div>
+                <div class="group-header" data-i18n>額度門檻</div>
                 <div class="list">
                   <div class="th-preview" id="th-preview" aria-hidden="true">
                     <div class="th-bar"><i class="th-bad"></i><i class="th-warn"></i><i class="th-ok"></i></div>
@@ -372,7 +395,7 @@
               </section>
 
               <section class="group">
-                <div class="group-header" data-i18n>通知</div>
+                <div class="group-header" data-i18n>系統通知</div>
                 <div class="list">
                   <label class="row">
                     <span><span data-i18n>跌破危險線</span><small class="row-hint" data-i18n>剩餘額度跌破危險線時提醒</small></span>
@@ -401,6 +424,7 @@
             <!-- ===== 浮動卡片 ===== -->
             <div class="pane hidden desktop-only" data-pane="pet">
               <section class="group">
+                <div class="group-header" data-i18n>啟用</div>
                 <div class="list">
                   <label class="row">
                     <span><span data-i18n>顯示桌面浮動卡片</span><small class="row-hint" data-i18n>關掉後只保留系統匣與快捷鍵</small></span>
@@ -411,6 +435,7 @@
 
               <div id="pet-options">
                 <section class="group">
+                  <div class="group-header" data-i18n>外觀與尺寸</div>
                   <div class="theme-picker" id="theme-selector">
                     <button data-theme="hud_gauge" class="theme-btn">
                       <span class="theme-thumb gauge"><svg><use href="#i-gauge" /></svg></span>
@@ -444,10 +469,25 @@
                     </div>
                     <button id="btn-clear-custom" class="row row-button destructive" data-i18n>清除自訂圖片</button>
                   </div>
+
+                  <div class="list list-gap">
+                    <div class="row row-slider">
+                      <div class="row-line"><span data-i18n>尺寸</span><span class="value" id="val-pet-size">64 px</span></div>
+                      <input id="inp-pet-size" class="slider" type="range" min="48" max="128" step="2" value="64" />
+                    </div>
+                    <div class="row row-slider">
+                      <div class="row-line"><span data-i18n>不透明度</span><span class="value" id="val-pet-opacity">100%</span></div>
+                      <input id="inp-pet-opacity" class="slider" type="range" min="30" max="100" step="5" value="100" />
+                    </div>
+                    <label class="row">
+                      <span><span data-i18n>滑鼠離開時淡出</span><small class="row-hint" data-i18n>不擋畫面，滑過去就恢復</small></span>
+                      <input id="inp-pet-idle-fade" class="switch" type="checkbox" />
+                    </label>
+                  </div>
                 </section>
 
                 <section class="group" id="hud-options">
-                  <div class="group-header" data-i18n>顯示設定</div>
+                  <div class="group-header" data-i18n>卡片內容</div>
                   <div class="list">
                     <div class="row">
                       <span data-i18n>顯示帳號數</span>
@@ -493,23 +533,6 @@
                     </div>
                   </div>
                   <div class="group-footer" id="hud-hint"></div>
-                </section>
-
-                <section class="group">
-                  <div class="list">
-                    <div class="row row-slider">
-                      <div class="row-line"><span data-i18n>尺寸</span><span class="value" id="val-pet-size">64 px</span></div>
-                      <input id="inp-pet-size" class="slider" type="range" min="48" max="128" step="2" value="64" />
-                    </div>
-                    <div class="row row-slider">
-                      <div class="row-line"><span data-i18n>不透明度</span><span class="value" id="val-pet-opacity">100%</span></div>
-                      <input id="inp-pet-opacity" class="slider" type="range" min="30" max="100" step="5" value="100" />
-                    </div>
-                    <label class="row">
-                      <span><span data-i18n>滑鼠離開時淡出</span><small class="row-hint" data-i18n>不擋畫面，滑過去就恢復</small></span>
-                      <input id="inp-pet-idle-fade" class="switch" type="checkbox" />
-                    </label>
-                  </div>
                 </section>
               </div>
             </div>

@@ -244,6 +244,12 @@ pub struct AppSettings {
     /// Display order of account ids (unknown ids go last).
     #[serde(default)]
     pub account_order: Vec<String>,
+    /// Default sorting mode for the dashboard account list: "smart" | "manual" | "remaining_desc" | "remaining_asc" | "soonest_reset" | "name".
+    #[serde(default = "default_account_sort")]
+    pub account_sort: String,
+    /// Keep accounts grouped by provider in the dashboard list.
+    #[serde(default = "default_true")]
+    pub account_group_by_provider: bool,
     /// Account ids ignored/removed from DeskCat (read-only: never deletes credential files).
     #[serde(default)]
     pub ignored_accounts: Vec<String>,
@@ -407,6 +413,9 @@ fn default_true() -> bool {
 fn default_strategy() -> String {
     "most_left".to_string()
 }
+fn default_account_sort() -> String {
+    "smart".to_string()
+}
 fn default_picks_scope() -> String {
     "per_provider".to_string()
 }
@@ -467,6 +476,8 @@ impl Default for AppSettings {
             pet_effects: true,
             account_prefs: HashMap::new(),
             account_order: Vec::new(),
+            account_sort: default_account_sort(),
+            account_group_by_provider: true,
             ignored_accounts: Vec::new(),
             notify_on_reset: true,
             quiet_hours_enabled: false,
