@@ -443,23 +443,25 @@ function renderWindow(
   w: { label: string; remainingPercent: number; resetAt: number | null },
   provider: ProviderKind,
   accId?: string,
+  locked = false,
 ) {
   const showUsed = ((currentSettings ?? fallbackSettings).usageDisplay ?? "used") === "used";
   const remaining = Math.max(0, Math.min(100, w.remainingPercent));
   const value = showUsed ? 100 - remaining : remaining;
-  const tone = getTone(remaining, accId);
+  const tone = remaining <= 0 || locked ? "out" : getTone(remaining, accId);
   const reset = formatResetAt(w.resetAt);
   const elapsed = elapsedPercent(w.label, w.resetAt);
   // The tick sits where the fill would be if usage kept pace with time,
   // shown only when usage runs ahead of elapsed time and away from 0/100 extremes.
-  const ahead = elapsed != null && remaining > 0 && remaining < 100 && 100 - remaining > elapsed;
+  const ahead = !locked && elapsed != null && remaining > 0 && remaining < 100 && 100 - remaining > elapsed;
   const pacePos = elapsed == null ? -1 : showUsed ? elapsed : 100 - elapsed;
   const pace =
     !ahead || pacePos < 4 || pacePos > 96
       ? ""
       : `<i class="pace" style="left:${pacePos}%" title="${t("時間已過 {p}%：{hint}", { p: elapsed, hint: showUsed ? t("填色超過刻度代表用得比時間快") : t("填色短於刻度代表用得比時間快") })}"></i>`;
+  const lockedTip = locked ? ` title="${escapeHtml(t("受每週額度用完限制，目前無法使用"))}"` : "";
   return `
-    <div class="win">
+    <div class="win"${lockedTip}>
       <div class="win-line">
         <span class="win-name">${escapeHtml(windowName(w.label, provider))}</span>
         <span class="win-meta">${reset ? `<span class="win-reset">${reset}</span>` : ""}<span class="win-val ${tone === "good" ? "" : tone}">${value}%</span></span>
@@ -622,8 +624,9 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, dupNames: 
     body = `<span class="status cooldown">${escapeHtml(acc.error ?? t("查詢受限，稍後自動重試"))}</span>`;
   } else {
     const wins = pickWindows(acc, showExtra);
+    const longerDepleted = depletedLongerWindow(acc, wins);
     body = wins.length
-      ? wins.map((w) => renderWindow(w, acc.provider, acc.id)).join("")
+      ? wins.map((w) => renderWindow(w, acc.provider, acc.id, isLockedByLonger(w, longerDepleted))).join("")
       : `<span class="status stale">${t("沒有用量資料")}</span>`;
     if (isExpiredLastKnown) {
       note = `<span class="acc-note warn" title="${escapeHtml(acc.error ?? "")}">${t("憑證過期")} · ${ageLabel(acc.updatedAt)}</span>`;
@@ -654,21 +657,24 @@ function renderDenseWindow(
   w: { label: string; remainingPercent: number; resetAt: number | null },
   provider: ProviderKind,
   accId: string,
+  locked = false,
 ): string {
   const showUsed = (cfg().usageDisplay ?? "used") === "used";
   const remaining = Math.max(0, Math.min(100, w.remainingPercent));
   const value = showUsed ? 100 - remaining : remaining;
-  // Used up: grey instead of a second amber, so "out" reads apart from "low" at a glance.
-  const tone = remaining <= 0 ? "out" : getTone(remaining, accId);
+  // Used up (or locked out by a depleted longer window): grey instead of bright green/amber.
+  const tone = remaining <= 0 || locked ? "out" : getTone(remaining, accId);
   const reset = formatResetShort(w.resetAt);
   const elapsed = elapsedPercent(w.label, w.resetAt);
-  const ahead = elapsed != null && remaining > 0 && remaining < 100 && 100 - remaining > elapsed;
+  const ahead = !locked && elapsed != null && remaining > 0 && remaining < 100 && 100 - remaining > elapsed;
   const pacePos = elapsed == null ? -1 : showUsed ? elapsed : 100 - elapsed;
   const pace =
     !ahead || pacePos < 4 || pacePos > 96
       ? ""
       : `<i class="pace" style="left:${pacePos}%" title="${t("時間已過 {p}%：{hint}", { p: elapsed, hint: showUsed ? t("填色超過刻度代表用得比時間快") : t("填色短於刻度代表用得比時間快") })}"></i>`;
-  const valTitle = showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value });
+  const valTitle =
+    (showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value })) +
+    (locked ? ` · ${t("受每週額度用完限制")}` : "");
   return `
     <div class="d-cell">
       <div class="d-wline">
@@ -742,18 +748,40 @@ function denseUsageChip(u: UsageToday | undefined): string {
   return `<span class="d-cost" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
 }
 
+function windowPriorityRank(label: string): number {
+  const base = label.split(" ")[0];
+  if (base === "Mo") return 0;
+  if (base === "Wk" || base === "週") return 1;
+  if (base === "5h") return 2;
+  return 3;
+}
+
+/** Longest depleted window (Mo / Wk) when a longer-term limit is at 0% and blocks shorter windows like 5h. */
+function depletedLongerWindow(
+  acc: AccountQuota,
+  wins: AccountQuota["primaryWindows"],
+): AccountQuota["primaryWindows"][number] | null {
+  const pool = wins.length ? wins : acc.primaryWindows;
+  const hit = pool
+    .filter((w) => w.remainingPercent <= 0 && windowPriorityRank(w.label) <= 1)
+    .sort((a, b) => windowPriorityRank(a.label) - windowPriorityRank(b.label))[0];
+  return hit ?? null;
+}
+
+/** True when a shorter window (e.g. 5h) is effectively locked out because a longer window (Wk/Mo) is at 0%. */
+function isLockedByLonger(
+  w: { label: string; remainingPercent: number },
+  longerDepleted: AccountQuota["primaryWindows"][number] | null,
+): boolean {
+  if (!longerDepleted) return false;
+  return windowPriorityRank(w.label) > windowPriorityRank(longerDepleted.label);
+}
+
 /** Neutral pill naming which quota window hit 0% (prioritizes longer bottleneck: Mo > Wk > 5h). */
 function exhaustedChip(acc: AccountQuota, wins: AccountQuota["primaryWindows"]): string {
   const pool = wins.length ? wins : acc.primaryWindows;
   const zeros = pool.filter((w) => w.remainingPercent <= 0);
-  const rank = (label: string) => {
-    const base = label.split(" ")[0];
-    if (base === "Mo") return 0;
-    if (base === "Wk" || base === "週") return 1;
-    if (base === "5h") return 2;
-    return 3;
-  };
-  zeros.sort((a, b) => rank(a.label) - rank(b.label));
+  zeros.sort((a, b) => windowPriorityRank(a.label) - windowPriorityRank(b.label));
   const hit = zeros[0];
   const label = hit
     ? t("{win}用完", { win: windowName(hit.label, acc.provider, true) })
@@ -804,8 +832,9 @@ function renderDenseAccountRow(acc: AccountQuota, snap: DashboardSnapshot, dupNa
     body = `<span class="status cooldown">${escapeHtml(acc.error ?? t("查詢受限，稍後自動重試"))}</span>`;
   } else {
     const wins = pickWindows(acc, showExtra);
+    const longerDepleted = depletedLongerWindow(acc, wins);
     body = wins.length
-      ? `<div class="d-wins ${wins.length === 1 ? "single" : ""}">${wins.map((w) => renderDenseWindow(w, acc.provider, acc.id)).join("")}</div>`
+      ? `<div class="d-wins ${wins.length === 1 ? "single" : ""}">${wins.map((w) => renderDenseWindow(w, acc.provider, acc.id, isLockedByLonger(w, longerDepleted))).join("")}</div>`
       : `<span class="status stale">${t("沒有用量資料")}</span>`;
   }
 
@@ -838,18 +867,19 @@ function renderIosRing(
   provider: ProviderKind,
   accId: string,
   large = false,
+  locked = false,
 ): string {
   const showUsed = (cfg().usageDisplay ?? "used") === "used";
   const remaining = Math.max(0, Math.min(100, w.remainingPercent));
   const value = showUsed ? 100 - remaining : remaining;
-  const tone = getTone(remaining, accId);
+  const tone = remaining <= 0 || locked ? "out" : getTone(remaining, accId);
   const r = large ? 17.5 : 15.5;
   const vb = large ? 42 : 38;
   const cx = vb / 2;
   const circ = +(2 * Math.PI * r).toFixed(2);
   const offset = +(circ * (1 - value / 100)).toFixed(2);
   const reset = formatResetShort(w.resetAt);
-  const valTitle = `${windowName(w.label, provider, true)} · ${showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value })}${reset ? ` · ${reset}` : ""}`;
+  const valTitle = `${windowName(w.label, provider, true)} · ${showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value })}${reset ? ` · ${reset}` : ""}${locked ? ` · ${t("受每週額度用完限制")}` : ""}`;
   return `
     <div class="ios-ring${large ? " lg" : ""}" title="${escapeHtml(valTitle)}">
       <svg viewBox="0 0 ${vb} ${vb}">
@@ -927,13 +957,14 @@ function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, dupName
     }
   }
 
+  const longerDepleted = depletedLongerWindow(acc, wins);
   const ringWins = wins.slice(0, 2);
   const extraWins = wins.slice(2);
   const ringsHtml = ringWins.length
-    ? `<div class="ios-rings">${ringWins.map((w) => renderIosRing(w, acc.provider, acc.id, ringWins.length === 1)).join("")}</div>`
+    ? `<div class="ios-rings">${ringWins.map((w) => renderIosRing(w, acc.provider, acc.id, ringWins.length === 1, isLockedByLonger(w, longerDepleted))).join("")}</div>`
     : "";
   const extraBarsHtml = extraWins.length
-    ? `<div class="ios-extra-wins">${extraWins.map((w) => renderDenseWindow(w, acc.provider, acc.id)).join("")}</div>`
+    ? `<div class="ios-extra-wins">${extraWins.map((w) => renderDenseWindow(w, acc.provider, acc.id, isLockedByLonger(w, longerDepleted))).join("")}</div>`
     : "";
 
   return `
@@ -979,9 +1010,15 @@ function renderGlassAccountCard(
   const fc = !isErr && !isCooldown ? denseForecastParts(snap.forecasts?.[acc.id], acc.provider) : null;
   const wins = isErr || isCooldown || (isExpired && !isExpiredLastKnown) || (isIdle && !hasIdleData) ? [] : pickWindows(acc, showExtra);
   const primaryTone = getTone(acc.effectiveRemaining, acc.id);
-  // Out of quota: keep full card legibility; show a neutral pill naming the depleted window and grey out 0% values.
+  const longerDepleted = depletedLongerWindow(acc, wins);
+  const orderedWins = longerDepleted
+    ? [longerDepleted, ...wins.filter((w) => w !== longerDepleted)]
+    : wins;
+  // Out of quota: promote depleted longer window (e.g. Wk=0%) to the main metric so a green 5h bar never misleads;
+  // when the main metric already states "每週用完" / "5小時用完", skip the duplicate header pill.
   const isExhausted = wins.length > 0 && acc.effectiveRemaining <= 0;
-  const outChip = isExhausted ? exhaustedChip(acc, wins) : "";
+  const mainAlreadyDepleted = orderedWins.length > 0 && orderedWins[0].remainingPercent <= 0;
+  const outChip = isExhausted && !mainAlreadyDepleted ? exhaustedChip(acc, wins) : "";
   const isAlert = !isExhausted && (isErr || primaryTone === "bad" || fc?.urgent === true);
   const iconTone = isAlert ? "tone-bad" : primaryTone === "warn" && !isExhausted ? "tone-warn" : "";
 
@@ -1004,10 +1041,10 @@ function renderGlassAccountCard(
     bodyHtml = `<div class="status error g-status">${escapeHtml(acc.error ?? t("讀取失敗"))}</div>`;
   } else if (isCooldown) {
     bodyHtml = `<div class="status cooldown g-status">${escapeHtml(acc.error ?? t("查詢受限，稍後自動重試"))}</div>`;
-  } else if (wins.length === 0) {
+  } else if (orderedWins.length === 0) {
     bodyHtml = `<div class="status stale g-status">${t("沒有用量資料")}</div>`;
   } else {
-    const mainW = wins[0];
+    const mainW = orderedWins[0];
     const mainRem = Math.max(0, Math.min(100, mainW.remainingPercent));
     const mainVal = showUsed ? 100 - mainRem : mainRem;
     const mainTone = mainRem <= 0 ? "out" : getTone(mainRem, acc.id);
@@ -1021,18 +1058,24 @@ function renderGlassAccountCard(
         : `<i class="pace" style="left:${mainPacePos}%" title="${t("時間已過 {p}%：{hint}", { p: mainElapsed, hint: showUsed ? t("填色超過刻度代表用得比時間快") : t("填色短於刻度代表用得比時間快") })}"></i>`;
     const mainTitle = showUsed ? t("用 {p}%", { p: mainVal }) : t("剩 {p}%", { p: mainVal });
     const mainWinLabel = windowName(mainW.label, acc.provider, true);
-    const mainWinText = showUsed
-      ? t("{win}已用", { win: mainWinLabel })
-      : t("{win}剩餘", { win: mainWinLabel });
+    const mainWinText =
+      mainRem <= 0
+        ? t("{win}用完", { win: mainWinLabel })
+        : showUsed
+          ? t("{win}已用", { win: mainWinLabel })
+          : t("{win}剩餘", { win: mainWinLabel });
 
-    const subRows = wins
+    const subRows = orderedWins
       .slice(1)
       .map((w) => {
         const rem = Math.max(0, Math.min(100, w.remainingPercent));
         const val = showUsed ? 100 - rem : rem;
-        const tone = rem <= 0 ? "out" : getTone(rem, acc.id);
+        const locked = isLockedByLonger(w, longerDepleted);
+        const tone = rem <= 0 || locked ? "out" : getTone(rem, acc.id);
         const rst = formatResetShort(w.resetAt);
-        const wTitle = showUsed ? t("用 {p}%", { p: val }) : t("剩 {p}%", { p: val });
+        const wTitle =
+          (showUsed ? t("用 {p}%", { p: val }) : t("剩 {p}%", { p: val })) +
+          (locked ? ` · ${t("受每週額度用完限制")}` : "");
         return `
           <div class="g-sub-win">
             <div class="g-sub-line">

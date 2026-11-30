@@ -4430,10 +4430,16 @@ html.remote .scroll {
   background: var(--label-3);
 }
 
+.win-val.out,
 .d-wval.out,
 .g-big-pct.out,
-.g-sub-val.out {
+.g-sub-val.out,
+.ios-rnum.out {
   color: var(--label-3);
+}
+
+.ios-ring .rv.out {
+  stroke: var(--label-3);
 }
 
 .exhausted-chip {

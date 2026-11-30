@@ -69,12 +69,12 @@ export function prettyModelName(raw: string): string {
 }
 
 export function providerBadgeLabel(p: ProviderKind): string {
-  return p === "claude" ? "Claude" : p === "antigravity" ? "AG" : "ChatGPT";
+  return p === "claude" ? "Claude" : p === "antigravity" ? "Gemini" : "ChatGPT";
 }
 
 /**
  * Computes account labels for analytics lists/dropdowns; adds a provider prefix
- * (`Claude · Ryan`, `AG · Ryan`) whenever two or more accounts share a name.
+ * (`Claude · Ryan`, `Gemini · Ryan`) whenever two or more accounts share a name.
  */
 export function buildAccountLabelMap(
   entries: Record<string, { name: string; provider: ProviderKind }>,

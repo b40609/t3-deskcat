@@ -72,7 +72,8 @@ const accounts = [
   acc("c-out", "claude", "claude-out", "ok", [win("5h", 0, 1 * h), win("Wk", 41, 5 * 24 * h)]),
   acc("a-ok", "antigravity", "ag-usable", "ok", [win("5h", 100, 5 * h), win("Wk", 90, 6 * 24 * h)]),
   acc("a-idle", "antigravity", "ag-idle", "idle", [win("5h", 100, null), win("Wk", 77, 2 * 24 * h)]),
-  acc("a-out", "antigravity", "ag-out", "ok", [win("5h", 0, 4 * h), win("Wk", 0, 3 * 24 * h)]),
+  acc("a-wk-out", "antigravity", "ag-wk-out", "ok", [win("5h", 98, 4 * h), win("Wk", 0, 3 * 24 * h)]),
+  acc("a-out", "antigravity", "ag-out", "ok", [win("5h", 0, null), win("Wk", 0, 3 * 24 * h + 1800)]),
   acc("a-err", "antigravity", "ag-error", "error", [], { error: "fixture: read failed" }),
 ];
 const snapshot = {

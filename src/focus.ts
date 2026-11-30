@@ -62,7 +62,7 @@ export function displayName(acc: AccountQuota, s: AppSettings): string {
 }
 
 export function providerShort(p: ProviderKind): string {
-  return p === "claude" ? "Claude" : p === "antigravity" ? "AG" : "ChatGPT";
+  return p === "claude" ? "Claude" : p === "antigravity" ? "Gemini" : "ChatGPT";
 }
 
 export function toneOf(pct: number, s: AppSettings, accId?: string): Tone {
