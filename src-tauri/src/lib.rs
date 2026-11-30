@@ -1088,7 +1088,7 @@ fn account_min_interval(
     cred_changed: bool,
     reset_passed: bool,
 ) -> i64 {
-    if cred_changed {
+    if effective_cred_changed(provider, cred_changed) {
         return 0;
     }
     let (active_s, idle_s, trig_s, manual_s) = match (provider, is_cli_probe) {
@@ -1136,6 +1136,40 @@ fn account_min_interval(
                 idle_s
             }
         }
+    }
+}
+
+/// Whether an account may go to the network at all this round (before interval / backoff).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeGate {
+    Proceed,
+    /// Antigravity account with no real use in the last `ACTIVE_WINDOW_SECS`: show cache only.
+    SkipInactive,
+    /// The account's T3 provider instance is disabled (`enabled: false`): show cache only.
+    SkipT3Disabled,
+}
+
+/// Credential-file changes only fast-track Claude / Codex. For Antigravity a credential
+/// rewrite (e.g. T3 "refresh model list" touching every instance) is not a usage signal
+/// and must never fan out `agy` probes across idle accounts.
+fn effective_cred_changed(provider: ProviderKind, cred_changed: bool) -> bool {
+    cred_changed && provider != ProviderKind::Antigravity
+}
+
+/// Antigravity probes only accounts in real recent use (or the account that just
+/// finished a turn); everything else keeps showing its last cached numbers.
+fn probe_gate(provider: ProviderKind, reason: &RefreshReason, active: bool, t3_disabled: bool) -> ProbeGate {
+    if provider != ProviderKind::Antigravity {
+        return ProbeGate::Proceed;
+    }
+    if t3_disabled {
+        return ProbeGate::SkipT3Disabled;
+    }
+    // `ActivityDone` targets exactly the account whose session log just finished a turn.
+    if active || matches!(reason, RefreshReason::ActivityDone(_)) {
+        ProbeGate::Proceed
+    } else {
+        ProbeGate::SkipInactive
     }
 }
 
@@ -1359,6 +1393,8 @@ async fn run_refresh(
     let mut local_fresh_results: Vec<AccountResult> = Vec::new();
     let mut claude_due: Vec<DiscoveredAccount> = Vec::new();
     let mut non_claude_due: Vec<DiscoveredAccount> = Vec::new();
+    // Read once per refresh; read/parse failure = nothing disabled (never blocks refreshing).
+    let t3_disabled_ids = discovery::t3_disabled_instance_ids();
 
     for acc in discovered {
         let id = acc.id().to_string();
@@ -1432,7 +1468,8 @@ async fn run_refresh(
             }
         }
 
-        let cred_changed = cred_changed_ids.contains(&id);
+        // Antigravity ignores credential rewrites as a probe trigger (see `effective_cred_changed`).
+        let cred_changed = effective_cred_changed(provider, cred_changed_ids.contains(&id));
 
         // `DiscoverOnly` (add-account watcher / rescan): only fetch accounts never seen before.
         if reason == RefreshReason::DiscoverOnly && !cred_changed {
@@ -1481,6 +1518,33 @@ async fn run_refresh(
         }
 
         let active = activity::is_account_active(&id, now_start, ACTIVE_WINDOW_SECS);
+        let t3_disabled = acc
+            .origin()
+            .t3_instance_id
+            .as_ref()
+            .is_some_and(|iid| t3_disabled_ids.contains(iid));
+        let gate = probe_gate(provider, &reason, active, t3_disabled);
+        if gate != ProbeGate::Proceed {
+            // No network: keep showing the last cached numbers with their own `updated_at`.
+            // Without any cache the card reads "idle, updates on next use".
+            let note = (gate == ProbeGate::SkipT3Disabled).then(|| tr!("T3 已停用這個實例，不查詢額度"));
+            let mut fallback = placeholder;
+            fallback.status = "idle".to_string();
+            fallback.error = note.clone();
+            let mut shown = state
+                .0
+                .lock()
+                .map(|g| g.cache.skipped(&id, fallback.clone(), now_start))
+                .unwrap_or(fallback);
+            if shown.error.is_none() {
+                shown.error = note;
+            }
+            skipped_results.push(AccountResult {
+                outcome: FetchOutcome::local(shown),
+                freshly_observed: false,
+            });
+            continue;
+        }
         let reset_passed = state
             .0
             .lock()
@@ -3256,6 +3320,94 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn antigravity_cred_change_is_not_a_probe_signal() {
+        // Claude / Codex keep the immediate refresh on credential change.
+        assert!(effective_cred_changed(ProviderKind::Claude, true));
+        assert!(effective_cred_changed(ProviderKind::Codex, true));
+        assert_eq!(
+            account_min_interval(ProviderKind::Codex, false, &RefreshReason::Scheduled, false, true, false),
+            0
+        );
+        // Antigravity: a credential rewrite (T3 "refresh model list") neither probes nor
+        // zeroes the interval.
+        assert!(!effective_cred_changed(ProviderKind::Antigravity, true));
+        assert!(!effective_cred_changed(ProviderKind::Antigravity, false));
+        assert_eq!(
+            account_min_interval(ProviderKind::Antigravity, true, &RefreshReason::Scheduled, false, true, false),
+            AG_CLI_IDLE_SECS
+        );
+        assert_eq!(
+            account_min_interval(ProviderKind::Antigravity, false, &RefreshReason::Scheduled, true, true, false),
+            AG_ACTIVE_SECS
+        );
+    }
+
+    #[test]
+    fn antigravity_probes_only_accounts_in_use() {
+        let all_reasons = [
+            RefreshReason::Startup,
+            RefreshReason::Scheduled,
+            RefreshReason::OnDemand,
+            RefreshReason::Manual,
+            RefreshReason::DiscoverOnly,
+        ];
+        for r in &all_reasons {
+            // Not in use (credential changed or not) -> never goes to the network.
+            assert_eq!(
+                probe_gate(ProviderKind::Antigravity, r, false, false),
+                ProbeGate::SkipInactive,
+                "{r:?}"
+            );
+            // In use -> allowed (interval / backoff still decide).
+            assert_eq!(probe_gate(ProviderKind::Antigravity, r, true, false), ProbeGate::Proceed, "{r:?}");
+            // T3 instance disabled -> skipped even when active.
+            assert_eq!(
+                probe_gate(ProviderKind::Antigravity, r, true, true),
+                ProbeGate::SkipT3Disabled,
+                "{r:?}"
+            );
+            // Claude / Codex unaffected by activity or T3 enabled flag.
+            for p in [ProviderKind::Claude, ProviderKind::Codex] {
+                assert_eq!(probe_gate(p, r, false, false), ProbeGate::Proceed, "{p:?} {r:?}");
+                assert_eq!(probe_gate(p, r, false, true), ProbeGate::Proceed, "{p:?} {r:?}");
+            }
+        }
+        // The single account that just finished a turn is real use: probe it.
+        assert_eq!(
+            probe_gate(ProviderKind::Antigravity, &RefreshReason::ActivityDone("ag:x".into()), false, false),
+            ProbeGate::Proceed
+        );
+        // Active + scheduled still follows the normal active interval.
+        assert_eq!(
+            account_min_interval(ProviderKind::Antigravity, true, &RefreshReason::Scheduled, true, false, false),
+            AG_CLI_ACTIVE_SECS
+        );
+    }
+
+    /// Manual "refresh all" with a T3 "refresh model list" credential burst across many
+    /// Antigravity accounts: only the in-use one is allowed to probe.
+    #[test]
+    fn manual_refresh_all_only_probes_active_antigravity() {
+        let accounts = [
+            ("ag:kai", true, false),
+            ("ag:itri", false, false),
+            ("ag:stk608", false, false),
+            ("ag:stk824", false, false),
+            ("ag:lk519", true, true),
+        ];
+        let probed: Vec<&str> = accounts
+            .iter()
+            .filter(|(_, active, disabled)| {
+                let _cred_changed = effective_cred_changed(ProviderKind::Antigravity, true);
+                probe_gate(ProviderKind::Antigravity, &RefreshReason::Manual, *active, *disabled)
+                    == ProbeGate::Proceed
+            })
+            .map(|(id, _, _)| *id)
+            .collect();
+        assert_eq!(probed, vec!["ag:kai"]);
+    }
 }
 
 #[cfg(test)]
@@ -3556,6 +3708,8 @@ mod live_probe_tests {
                     false
                 };
 
+                let cred_changed = effective_cred_changed(provider, cred_changed);
+
                 if settings.is_hidden(&id) {
                     tick_skipped += 1;
                     continue;
@@ -3594,6 +3748,12 @@ mod live_probe_tests {
                 }
 
                 let active = activity::is_account_active(&id, now, ACTIVE_WINDOW_SECS);
+                if probe_gate(provider, &reason, active, false) != ProbeGate::Proceed {
+                    let sk = cache.skipped(&id, placeholder, now);
+                    tick_skipped += 1;
+                    statuses.push(format!("{}:{}(inactive)", sk.name, sk.status));
+                    continue;
+                }
                 let reset_passed = cache.has_passed_reset(&id, now);
                 let min_interval = account_min_interval(
                     provider,

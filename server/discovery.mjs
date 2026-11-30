@@ -6,6 +6,8 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
+import { t3DisabledInstanceIdsFrom } from "./probe-policy.mjs";
+
 const AGY_COEXIST_ACTIVITY_SECS = 7 * 24 * 3600;
 
 export function sha256Hex(input) {
@@ -126,9 +128,22 @@ class Seen {
   }
 }
 
-function discoverT3(home, seen, accounts) {
+function t3UserdataDir(home) {
   const t3Env = process.env.T3CODE_HOME?.trim();
-  const t3Userdata = t3Env ? join(expandTilde(home, t3Env), "userdata") : join(home, ".t3", "userdata");
+  return t3Env ? join(expandTilde(home, t3Env), "userdata") : join(home, ".t3", "userdata");
+}
+
+// Disabled T3 provider instance ids (`enabled === false`). Read/parse failure = none disabled.
+export function t3DisabledInstanceIds() {
+  try {
+    return t3DisabledInstanceIdsFrom(JSON.parse(readFileSync(join(t3UserdataDir(homedir()), "settings.json"), "utf8")));
+  } catch {
+    return new Set();
+  }
+}
+
+function discoverT3(home, seen, accounts) {
+  const t3Userdata = t3UserdataDir(home);
   const settingsPath = join(t3Userdata, "settings.json");
   if (!existsSync(settingsPath)) return;
   let json;

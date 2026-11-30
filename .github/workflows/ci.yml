@@ -30,6 +30,9 @@ jobs:
 
       - run: npm run build
 
+      - name: Node server tests (node --test)
+        run: npm test
+
   rust:
     name: Rust backend (cargo test)
     # src-tauri depends on windows-sys (cfg(windows)) and Win32 APIs; test on Windows.
