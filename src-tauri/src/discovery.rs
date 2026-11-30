@@ -304,12 +304,44 @@ pub fn discover_accounts(extra_dirs: &[String]) -> Vec<DiscoveredAccount> {
     accounts
 }
 
-fn discover_t3(home: &Path, seen: &mut Seen, accounts: &mut Vec<DiscoveredAccount>) {
-    let t3_userdata = std::env::var("T3CODE_HOME")
+fn t3_userdata_dir(home: &Path) -> PathBuf {
+    std::env::var("T3CODE_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(|s| expand_tilde(home, &s).join("userdata"))
-        .unwrap_or_else(|| home.join(".t3").join("userdata"));
+        .unwrap_or_else(|| home.join(".t3").join("userdata"))
+}
+
+/// T3 provider instance ids explicitly disabled (`providerInstances.<id>.enabled === false`)
+/// in a parsed T3 `settings.json`. Anything else (missing key, non-bool) counts as enabled.
+pub fn t3_disabled_instance_ids_from(json: &Value) -> HashSet<String> {
+    json.get("providerInstances")
+        .and_then(Value::as_object)
+        .map(|instances| {
+            instances
+                .iter()
+                .filter(|(_, cfg)| cfg.get("enabled").and_then(Value::as_bool) == Some(false))
+                .map(|(id, _)| id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Disabled T3 provider instance ids from `~/.t3/userdata/settings.json`.
+/// Read / parse failures return an empty set so they never block refreshing.
+pub fn t3_disabled_instance_ids() -> HashSet<String> {
+    let Some(home) = dirs::home_dir() else {
+        return HashSet::new();
+    };
+    fs::read_to_string(t3_userdata_dir(&home).join("settings.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .map(|json| t3_disabled_instance_ids_from(&json))
+        .unwrap_or_default()
+}
+
+fn discover_t3(home: &Path, seen: &mut Seen, accounts: &mut Vec<DiscoveredAccount>) {
+    let t3_userdata = t3_userdata_dir(home);
     let Ok(raw) = fs::read_to_string(t3_userdata.join("settings.json")) else {
         return;
     };
@@ -620,6 +652,25 @@ fn sha256_hex(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t3_disabled_instances_only_explicit_false() {
+        let json: Value = serde_json::json!({
+            "providerInstances": {
+                "antigravity_on": { "driver": "antigravity", "enabled": true },
+                "antigravity_off": { "driver": "antigravity", "enabled": false },
+                "antigravity_missing": { "driver": "antigravity" },
+                "antigravity_weird": { "driver": "antigravity", "enabled": "false" },
+                "claudeAgent": { "driver": "claudeAgent", "enabled": false }
+            }
+        });
+        let off = t3_disabled_instance_ids_from(&json);
+        let mut v: Vec<_> = off.into_iter().collect();
+        v.sort();
+        assert_eq!(v, vec!["antigravity_off".to_string(), "claudeAgent".to_string()]);
+        assert!(t3_disabled_instance_ids_from(&serde_json::json!({})).is_empty());
+        assert!(t3_disabled_instance_ids_from(&serde_json::json!({ "providerInstances": [] })).is_empty());
+    }
 
     #[test]
     fn names_from_profile_dirs() {

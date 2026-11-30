@@ -11,6 +11,7 @@
     "build:exe": "tauri build --no-bundle",
     "deploy:local": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/deploy-local.ps1",
     "shot": "node scripts/shot-panel.mjs",
+    "test": "node --test \"server/**/*.test.mjs\"",
     "web": "node server/index.mjs",
     "web:build": "npm run build && node server/index.mjs",
     "hud": "conhost.exe --headless powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File scripts/deskcat-hud.ps1"

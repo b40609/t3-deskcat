@@ -9,7 +9,8 @@ import { arch, homedir, networkInterfaces, platform } from "node:os";
 import { extname, join, resolve } from "node:path";
 import QRCode from "qrcode";
 
-import { credStamp, discoverAccounts, recentActivityTs } from "./discovery.mjs";
+import { credStamp, discoverAccounts, recentActivityTs, t3DisabledInstanceIds } from "./discovery.mjs";
+import { effectiveCredChanged, minIntervalFor, probeGate } from "./probe-policy.mjs";
 import {
   fetchAntigravityQuota,
   fetchClaudeQuota,
@@ -54,12 +55,6 @@ const WEEKLY_IMMINENT_SECS = 48 * 3600;
 const SHORT_IMMINENT_SECS = 90 * 60;
 const WEEKLY_TIME_BUCKET_SECS = 12 * 3600;
 const SHORT_TIME_BUCKET_SECS = 30 * 60;
-
-const INTERVALS = {
-  claude: { active: 300, idle: 900, triggered: 120, manual: 45 },
-  antigravity: { active: 180, idle: 600, triggered: 90, manual: 45 },
-  codex: { active: 120, idle: 600, triggered: 45, manual: 15 },
-};
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -1426,6 +1421,8 @@ async function _doRefresh(reason) {
   const results = new Map();
   const claudeDue = [];
   const otherDue = [];
+  // Read once per refresh; read/parse failure = nothing disabled (never blocks refreshing).
+  const t3Disabled = t3DisabledInstanceIds();
 
   for (const acc of discovered) {
     const placeholder = {
@@ -1461,7 +1458,8 @@ async function _doRefresh(reason) {
       }
     }
 
-    const isChanged = credChanged.has(acc.id);
+    // Antigravity ignores credential rewrites as a probe trigger (see effectiveCredChanged).
+    const isChanged = effectiveCredChanged(acc.provider, credChanged.has(acc.id));
     if (reason === "discover" && !isChanged && (state.cache.last_good[acc.id] || state.cache.isKnownExpired(acc.id))) {
       results.set(acc.id, state.cache.skipped(acc.id, placeholder, now));
       continue;
@@ -1473,21 +1471,28 @@ async function _doRefresh(reason) {
     }
 
     const active = now - recentActivityTs(acc) <= ACTIVE_WINDOW_SECS;
+    const gate = probeGate({
+      provider: acc.provider,
+      active,
+      t3Disabled: Boolean(acc.t3InstanceId && t3Disabled.has(acc.t3InstanceId)),
+    });
+    if (gate !== "proceed") {
+      // No network: keep showing the last cached numbers with their own updatedAt.
+      // Without any cache the card reads "idle, updates on next use".
+      const note = gate === "skip-t3-disabled" ? "T3 已停用這個實例，不查詢額度" : null;
+      const shown = state.cache.skipped(acc.id, { ...placeholder, status: "idle", error: note }, now);
+      results.set(acc.id, shown.error == null && note ? { ...shown, error: note } : shown);
+      continue;
+    }
     const resetPassed = state.cache.hasPassedReset(acc.id, now);
-    const cfgInt = INTERVALS[acc.provider] ?? INTERVALS.codex;
-    let minInterval;
-    if (isChanged) {
-      minInterval = 0;
-    } else if (reason === "manual") {
-      minInterval = cfgInt.manual;
-    } else if (resetPassed) {
-      minInterval = cfgInt.triggered ?? cfgInt.active;
-    } else {
-      minInterval = active ? cfgInt.active : cfgInt.idle;
-    }
-    if (!isChanged && acc.provider === "claude" && state.settings.claudeMinIntervalSecs) {
-      minInterval = Math.max(minInterval, Number(state.settings.claudeMinIntervalSecs));
-    }
+    const minInterval = minIntervalFor({
+      provider: acc.provider,
+      reason,
+      active,
+      credChanged: isChanged,
+      resetPassed,
+      claudeMinIntervalSecs: state.settings.claudeMinIntervalSecs,
+    });
     // Always route through mayFetch so rate-limit/error backoff and minInterval are respected
     // (matches Rust account_min_interval + may_fetch).
     const allowRetryErrors = reason === "manual" || reason === "startup" || isChanged;
