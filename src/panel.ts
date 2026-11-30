@@ -1248,7 +1248,7 @@ function renderPicks(snap: DashboardSnapshot) {
   secPicks.classList.toggle("hidden", snap.settings.showPicks === false || (snap.picks.length === 0 && !agOnly));
   if (snap.picks.length === 0 && agOnly) {
     picksSection.className = "list";
-    picksSection.innerHTML = `<div class="picks-empty">${escapeHtml(t("目前沒有可用的 AG 推薦"))}</div>`;
+    picksSection.innerHTML = `<div class="picks-empty">${escapeHtml(t("目前沒有可用的 Gemini 推薦"))}</div>`;
     return;
   }
   const th = panelTheme();
