@@ -3,7 +3,8 @@
 # Zero unsigned binaries, zero Task Scheduler.
 param(
     [string]$RenderPreviewPng = "",
-    [switch]$SelfTestPanel
+    [switch]$SelfTestPanel,
+    [switch]$SelfTestMultiMonitor
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,6 +38,15 @@ public static class DeskCatWin32 {
     public static extern bool ReleaseCapture();
     [DllImport("user32.dll")]
     public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool GetCursorPos(out POINT lpPoint);
 
     public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
@@ -126,7 +136,7 @@ if ($wv2Info) {
 # ---- Single-instance guard + toggle event
 $mutex = $null
 $toggleEvent = $null
-$isTestMode = [bool]$RenderPreviewPng -or [bool]$SelfTestPanel
+$isTestMode = [bool]$RenderPreviewPng -or [bool]$SelfTestPanel -or [bool]$SelfTestMultiMonitor
 if (-not $isTestMode) {
     $createdNew = $false
     $mutex = New-Object System.Threading.Mutex($true, "Local\T3DeskCatWebHud", [ref]$createdNew)
@@ -319,10 +329,207 @@ function Parse-Hotkey([string]$Combo) {
     return @{ Mods = $mods; Vk = $vk }
 }
 
+function Get-DpiScale($Visual = $null) {
+    if ($null -ne $Visual) {
+        try {
+            $src = [System.Windows.PresentationSource]::FromVisual($Visual)
+            if ($src -and $src.CompositionTarget) {
+                $m = $src.CompositionTarget.TransformToDevice
+                if ($m.M11 -gt 0.1 -and $m.M22 -gt 0.1) {
+                    return @{ X = [double]$m.M11; Y = [double]$m.M22 }
+                }
+            }
+        } catch {}
+    }
+    try {
+        $g = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+        try {
+            $sx = if ($g.DpiX -gt 0) { [double]$g.DpiX / 96.0 } else { 1.0 }
+            $sy = if ($g.DpiY -gt 0) { [double]$g.DpiY / 96.0 } else { 1.0 }
+            return @{ X = $sx; Y = $sy }
+        } finally {
+            $g.Dispose()
+        }
+    } catch {
+        return @{ X = 1.0; Y = 1.0 }
+    }
+}
+
+function Convert-ScreenToWorkAreaDip([System.Windows.Forms.Screen]$Screen, $Scale) {
+    $wa = $Screen.WorkingArea
+    $sx = [double]$Scale.X
+    $sy = [double]$Scale.Y
+    $left = [double]$wa.Left / $sx
+    $top = [double]$wa.Top / $sy
+    $width = [double]$wa.Width / $sx
+    $height = [double]$wa.Height / $sy
+    return [PSCustomObject]@{
+        DeviceName = $Screen.DeviceName
+        Primary    = [bool]$Screen.Primary
+        Left       = $left
+        Top        = $top
+        Width      = $width
+        Height     = $height
+        Right      = $left + $width
+        Bottom     = $top + $height
+    }
+}
+
+function Get-AllScreenWorkAreasDip($Visual = $null) {
+    $scale = Get-DpiScale $Visual
+    $list = @()
+    foreach ($scr in [System.Windows.Forms.Screen]::AllScreens) {
+        $list += (Convert-ScreenToWorkAreaDip $scr $scale)
+    }
+    if ($list.Count -eq 0) {
+        $wa = [System.Windows.SystemParameters]::WorkArea
+        $list += [PSCustomObject]@{
+            DeviceName = "PRIMARY"
+            Primary    = $true
+            Left       = [double]$wa.Left
+            Top        = [double]$wa.Top
+            Width      = [double]$wa.Width
+            Height     = [double]$wa.Height
+            Right      = [double]$wa.Right
+            Bottom     = [double]$wa.Bottom
+        }
+    }
+    return ,$list
+}
+
+function Get-PrimaryWorkAreaDip($Visual = $null) {
+    $screens = Get-AllScreenWorkAreasDip $Visual
+    $pri = $screens | Where-Object { $_.Primary } | Select-Object -First 1
+    if ($pri) { return $pri }
+    return $screens[0]
+}
+
+function Get-WorkAreaForPointDip([double]$DipX, [double]$DipY, $Visual = $null) {
+    $scale = Get-DpiScale $Visual
+    $px = [int][math]::Round($DipX * $scale.X)
+    $py = [int][math]::Round($DipY * $scale.Y)
+    try {
+        $scr = [System.Windows.Forms.Screen]::FromPoint((New-Object System.Drawing.Point($px, $py)))
+        if ($scr) { return (Convert-ScreenToWorkAreaDip $scr $scale) }
+    } catch {}
+    return (Get-PrimaryWorkAreaDip $Visual)
+}
+
+function Get-WorkAreaForWindowDip($Win, [double]$FallbackW = 192.0, [double]$FallbackH = 112.0) {
+    if (-not $Win) { return (Get-PrimaryWorkAreaDip $null) }
+    $w = if ($Win.ActualWidth -gt 0) { [double]$Win.ActualWidth } elseif (-not [double]::IsNaN($Win.Width) -and $Win.Width -gt 0) { [double]$Win.Width } else { $FallbackW }
+    $h = if ($Win.ActualHeight -gt 0) { [double]$Win.ActualHeight } elseif (-not [double]::IsNaN($Win.Height) -and $Win.Height -gt 0) { [double]$Win.Height } else { $FallbackH }
+    $cx = [double]$Win.Left + ($w / 2.0)
+    $cy = [double]$Win.Top + ($h / 2.0)
+    return (Get-WorkAreaForPointDip $cx $cy $Win)
+}
+
+function Get-WorkAreaForCursorDip($Visual = $null) {
+    $pt = New-Object DeskCatWin32+POINT
+    if ([DeskCatWin32]::GetCursorPos([ref]$pt)) {
+        $scale = Get-DpiScale $Visual
+        try {
+            $scr = [System.Windows.Forms.Screen]::FromPoint((New-Object System.Drawing.Point($pt.X, $pt.Y)))
+            if ($scr) { return (Convert-ScreenToWorkAreaDip $scr $scale) }
+        } catch {}
+    }
+    return (Get-PrimaryWorkAreaDip $Visual)
+}
+
+function Test-RectVisibleOnAnyScreenDip([double]$X, [double]$Y, [double]$W, [double]$H, $Screens) {
+    $minOverlapW = [math]::Min(48.0, [math]::Max(16.0, $W * 0.25))
+    $minOverlapH = [math]::Min(36.0, [math]::Max(16.0, $H * 0.25))
+    foreach ($wa in $Screens) {
+        $ow = [math]::Min($X + $W, $wa.Right) - [math]::Max($X, $wa.Left)
+        $oh = [math]::Min($Y + $H, $wa.Bottom) - [math]::Max($Y, $wa.Top)
+        if ($ow -ge $minOverlapW -and $oh -ge $minOverlapH) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Clamp-RectToWorkAreaDip([double]$X, [double]$Y, [double]$W, [double]$H, $Wa, [double]$Margin = 0.0) {
+    $effW = [math]::Min($W, [math]::Max(1.0, $Wa.Width - ($Margin * 2.0)))
+    $effH = [math]::Min($H, [math]::Max(1.0, $Wa.Height - ($Margin * 2.0)))
+    $minX = $Wa.Left + $Margin
+    $maxX = [math]::Max($minX, $Wa.Right - $effW - $Margin)
+    $minY = $Wa.Top + $Margin
+    $maxY = [math]::Max($minY, $Wa.Bottom - $effH - $Margin)
+    $nx = [math]::Max($minX, [math]::Min($X, $maxX))
+    $ny = [math]::Max($minY, [math]::Min($Y, $maxY))
+    return @{ X = [math]::Round($nx); Y = [math]::Round($ny); W = [math]::Round($effW); H = [math]::Round($effH) }
+}
+
+function Compute-PanelRectInWorkAreaDip([string]$Mode, $Wa, [double]$PanelW, [double]$PanelH, [double]$Margin = 12.0) {
+    $effW = [math]::Max(320.0, [math]::Min($PanelW, [math]::Max(320.0, $Wa.Width - ($Margin * 2.0))))
+    $effH = [math]::Max(320.0, [math]::Min($PanelH, [math]::Max(320.0, $Wa.Height - ($Margin * 2.0))))
+    switch ($Mode) {
+        "top_left"     { $rawX = $Wa.Left + $Margin;                  $rawY = $Wa.Top + $Margin }
+        "bottom_left"  { $rawX = $Wa.Left + $Margin;                  $rawY = $Wa.Bottom - $effH - $Margin }
+        "top_right"    { $rawX = $Wa.Right - $effW - $Margin;         $rawY = $Wa.Top + $Margin }
+        "bottom_right" { $rawX = $Wa.Right - $effW - $Margin;         $rawY = $Wa.Bottom - $effH - $Margin }
+        "center"       { $rawX = $Wa.Left + ($Wa.Width - $effW) / 2;  $rawY = $Wa.Top + ($Wa.Height - $effH) / 2 }
+        default        { $rawX = $Wa.Right - $effW - $Margin;         $rawY = $Wa.Top + $Margin }
+    }
+    return (Clamp-RectToWorkAreaDip $rawX $rawY $effW $effH $Wa $Margin)
+}
+
+function Compute-PanelRectNearHudDip($Wa, [double]$HudLeft, [double]$HudTop, [double]$HudW, [double]$HudH, [double]$PanelW, [double]$PanelH, [double]$Gap = 8.0, [double]$Margin = 8.0) {
+    $effW = [math]::Max(320.0, [math]::Min($PanelW, [math]::Max(320.0, $Wa.Width - ($Margin * 2.0))))
+    $effH = [math]::Max(320.0, [math]::Min($PanelH, [math]::Max(320.0, $Wa.Height - ($Margin * 2.0))))
+    $minX = $Wa.Left + $Margin
+    $maxX = [math]::Max($minX, $Wa.Right - $effW - $Margin)
+    $minY = $Wa.Top + $Margin
+    $maxY = [math]::Max($minY, $Wa.Bottom - $effH - $Margin)
+
+    $hudCx = $HudLeft + ($HudW / 2.0)
+    $waCx = $Wa.Left + ($Wa.Width / 2.0)
+    $alignedX = if ($hudCx -lt $waCx) { $HudLeft } else { $HudLeft + $HudW - $effW }
+    $clampedX = [math]::Max($minX, [math]::Min($alignedX, $maxX))
+
+    $spaceBelow = $Wa.Bottom - ($HudTop + $HudH + $Gap)
+    $spaceAbove = ($HudTop - $Gap) - $Wa.Top
+    $fitsBelow = ($spaceBelow -ge $effH)
+    $fitsAbove = ($spaceAbove -ge $effH)
+    $hudCy = $HudTop + ($HudH / 2.0)
+    $waCy = $Wa.Top + ($Wa.Height / 2.0)
+
+    if ($fitsBelow -and (-not $fitsAbove -or $hudCy -lt $waCy)) {
+        $y = [math]::Max($minY, [math]::Min($HudTop + $HudH + $Gap, $maxY))
+        return @{ X = [math]::Round($clampedX); Y = [math]::Round($y); W = [math]::Round($effW); H = [math]::Round($effH) }
+    }
+    if ($fitsAbove) {
+        $y = [math]::Max($minY, [math]::Min($HudTop - $Gap - $effH, $maxY))
+        return @{ X = [math]::Round($clampedX); Y = [math]::Round($y); W = [math]::Round($effW); H = [math]::Round($effH) }
+    }
+
+    # Neither below nor above fits: place beside HUD on the roomier side
+    $spaceRight = $Wa.Right - ($HudLeft + $HudW + $Gap)
+    $spaceLeft = ($HudLeft - $Gap) - $Wa.Left
+    $sideY = [math]::Max($minY, [math]::Min($HudTop, $maxY))
+    if ($spaceRight -ge $effW -and ($spaceRight -ge $spaceLeft -or $hudCx -lt $waCx)) {
+        $sx = [math]::Max($minX, [math]::Min($HudLeft + $HudW + $Gap, $maxX))
+        return @{ X = [math]::Round($sx); Y = [math]::Round($sideY); W = [math]::Round($effW); H = [math]::Round($effH) }
+    }
+    if ($spaceLeft -ge $effW) {
+        $sx = [math]::Max($minX, [math]::Min($HudLeft - $Gap - $effW, $maxX))
+        return @{ X = [math]::Round($sx); Y = [math]::Round($sideY); W = [math]::Round($effW); H = [math]::Round($effH) }
+    }
+
+    $fallbackY = if ($spaceAbove -ge $spaceBelow) {
+        [math]::Max($minY, [math]::Min($HudTop - $Gap - $effH, $maxY))
+    } else {
+        [math]::Max($minY, [math]::Min($HudTop + $HudH + $Gap, $maxY))
+    }
+    return @{ X = [math]::Round($clampedX); Y = [math]::Round($fallbackY); W = [math]::Round($effW); H = [math]::Round($effH) }
+}
+
 function Get-InitialPosition {
-    $wa = [System.Windows.SystemParameters]::WorkArea
-    $x = $wa.Right - 210
-    $y = $wa.Top + 16
+    $screens = Get-AllScreenWorkAreasDip $null
+    $pri = Get-PrimaryWorkAreaDip $null
+    $x = $pri.Right - 210.0
+    $y = $pri.Top + 16.0
     if (Test-Path $posPath) {
         try {
             $p = Get-Content $posPath -Raw | ConvertFrom-Json
@@ -331,16 +538,20 @@ function Get-InitialPosition {
     } elseif (Test-Path $settingsPath) {
         try {
             $s = Get-Content $settingsPath -Raw | ConvertFrom-Json
-            if ($null -ne $s.petX -and $null -ne $s.petY) { $x = [double]$s.petX; $y = [double]$s.petY }
+            if ($null -ne $s.petX -and $null -ne $s.petY) {
+                $scale = Get-DpiScale $null
+                $x = [double]$s.petX / $scale.X
+                $y = [double]$s.petY / $scale.Y
+            }
         } catch {}
     }
-    $vl = [System.Windows.SystemParameters]::VirtualScreenLeft
-    $vt = [System.Windows.SystemParameters]::VirtualScreenTop
-    $vr = $vl + [System.Windows.SystemParameters]::VirtualScreenWidth
-    $vb = $vt + [System.Windows.SystemParameters]::VirtualScreenHeight
-    if ($x -lt $vl -or $x -gt ($vr - 60)) { $x = $wa.Right - 210 }
-    if ($y -lt $vt -or $y -gt ($vb - 40)) { $y = $wa.Top + 16 }
-    return @{ X = $x; Y = $y }
+    if (-not (Test-RectVisibleOnAnyScreenDip $x $y 192.0 112.0 $screens)) {
+        $wa = Get-WorkAreaForPointDip $x $y $null
+        $clamped = Clamp-RectToWorkAreaDip $x $y 192.0 112.0 $wa 8.0
+        $x = $clamped.X
+        $y = $clamped.Y
+    }
+    return @{ X = [math]::Round($x); Y = [math]::Round($y) }
 }
 
 function Save-HudPosition([double]$X, [double]$Y) {
@@ -357,13 +568,17 @@ function Load-PanelGeom {
     if (Test-Path $settingsPath) {
         try {
             $s = Get-Content $settingsPath -Raw | ConvertFrom-Json
-            return @{ x = $s.panelX; y = $s.panelY; w = $s.panelWidth; h = $s.panelHeight }
+            $scale = Get-DpiScale $null
+            $px = if ($null -ne $s.panelX) { [double]$s.panelX / $scale.X } else { $null }
+            $py = if ($null -ne $s.panelY) { [double]$s.panelY / $scale.Y } else { $null }
+            return @{ x = $px; y = $py; w = $s.panelWidth; h = $s.panelHeight }
         } catch {}
     }
     return $null
 }
 
 function Save-PanelGeom([double]$X, [double]$Y, [double]$W, [double]$H) {
+    if ($script:suppressPanelGeomSave) { return }
     try {
         New-Item -ItemType Directory -Force -Path $appDataDir | Out-Null
         @{ x = [math]::Round($X); y = [math]::Round($Y); w = [math]::Round($W); h = [math]::Round($H) } | ConvertTo-Json | Set-Content -Path $panelGeomPath -Encoding UTF8
@@ -419,10 +634,12 @@ $script:panelOpacity = 100
 $script:isDark = $true
 $script:baseHudOpacity = 1.0
 $script:petIdleFade = $false
+$script:petSnapEdge = $false
 $script:hoveringHud = $false
-$script:dragStart = $null
+$script:dragStartPx = $null
 $script:dragOrigin = $null
 $script:didDrag = $false
+$script:suppressPanelGeomSave = $false
 $script:lastPanelToggleUtc = [DateTime]::MinValue
 $script:panelWin = $null
 $script:webView = $null
@@ -488,7 +705,7 @@ function Ensure-PopupPanel {
     $pw.Width = $script:panelW
     $pw.Height = $script:panelH
     $pw.MinWidth = 320
-    $pw.MinHeight = 420
+    $pw.MinHeight = 320
     $pw.MaxWidth = 680
     $pw.MaxHeight = 1080
     $pw.WindowStyle = [System.Windows.WindowStyle]::None
@@ -518,14 +735,14 @@ function Ensure-PopupPanel {
 
     $pw.Add_LocationChanged({
         param($s, $e)
-        if ($s.IsVisible -and $s.Left -gt -10000) {
+        if (-not $script:suppressPanelGeomSave -and $s.IsVisible -and $s.Left -gt -30000 -and $s.Top -gt -30000) {
             Save-PanelGeom $s.Left $s.Top $s.Width $s.Height
         }
     })
 
     $pw.Add_SizeChanged({
         param($s, $e)
-        if ($s.IsVisible -and $s.Width -ge 320 -and $s.Height -ge 420) {
+        if (-not $script:suppressPanelGeomSave -and $s.IsVisible -and $s.Width -ge 320 -and $s.Height -ge 320) {
             $script:panelW = $s.Width
             $script:panelH = $s.Height
             Save-PanelGeom $s.Left $s.Top $s.Width $s.Height
@@ -642,61 +859,65 @@ function Start-WebView2Init([scriptblock]$OnReady) {
     $script:wv2PollTimer.Start()
 }
 
+function Ensure-HudOnScreen {
+    $screens = Get-AllScreenWorkAreasDip $window
+    $hudW = if ($window.ActualWidth -gt 0) { [double]$window.ActualWidth } elseif ($card.DesiredSize.Width -gt 0) { [double]$card.DesiredSize.Width } else { 192.0 }
+    $hudH = if ($window.ActualHeight -gt 0) { [double]$window.ActualHeight } elseif ($card.DesiredSize.Height -gt 0) { [double]$card.DesiredSize.Height } else { 112.0 }
+    if (-not (Test-RectVisibleOnAnyScreenDip $window.Left $window.Top $hudW $hudH $screens)) {
+        $wa = Get-WorkAreaForPointDip ($window.Left + $hudW / 2.0) ($window.Top + $hudH / 2.0) $window
+        $c = Clamp-RectToWorkAreaDip $window.Left $window.Top $hudW $hudH $wa 8.0
+        $window.Left = $c.X
+        $window.Top = $c.Y
+        Save-HudPosition $window.Left $window.Top
+    }
+}
+
 function Position-Panel {
     if (-not $script:panelWin) { return }
-    $wa = [System.Windows.SystemParameters]::WorkArea
-    $gap = 8.0
-    $pw = $script:panelWin.Width
-    $ph = $script:panelWin.Height
+    $screens = Get-AllScreenWorkAreasDip $window
+    $desiredW = if ($script:panelW -ge 320 -and $script:panelW -le 680) { [double]$script:panelW } else { 390.0 }
+    $desiredH = if ($script:panelH -ge 320 -and $script:panelH -le 1080) { [double]$script:panelH } else { 666.0 }
     $mode = if ($script:panelPosition) { $script:panelPosition } else { "pet" }
+    $hudVisible = [bool]$window.IsVisible
 
-    $x = $wa.Right - $pw - 12
-    $y = $wa.Top + 12
-
+    $rect = $null
     if ($mode -eq "remember") {
         $g = Load-PanelGeom
         if ($g -and $null -ne $g.x -and $null -ne $g.y) {
-            $x = [math]::Max($wa.Left + 8, [math]::Min([double]$g.x, $wa.Right - $pw - 8))
-            $y = [math]::Max($wa.Top + 8, [math]::Min([double]$g.y, $wa.Bottom - $ph - 8))
+            $gx = [double]$g.x
+            $gy = [double]$g.y
+            if (Test-RectVisibleOnAnyScreenDip $gx $gy $desiredW $desiredH $screens) {
+                $wa = Get-WorkAreaForPointDip ($gx + $desiredW / 2.0) ($gy + [math]::Min($desiredH / 2.0, 120.0)) $window
+                $rect = Clamp-RectToWorkAreaDip $gx $gy $desiredW $desiredH $wa 8.0
+            }
         }
-    } elseif ($mode -eq "top_right") {
-        $x = $wa.Right - $pw - 12; $y = $wa.Top + 12
-    } elseif ($mode -eq "bottom_right") {
-        $x = $wa.Right - $pw - 12; $y = $wa.Bottom - $ph - 12
-    } elseif ($mode -eq "top_left") {
-        $x = $wa.Left + 12; $y = $wa.Top + 12
-    } elseif ($mode -eq "bottom_left") {
-        $x = $wa.Left + 12; $y = $wa.Bottom - $ph - 12
-    } elseif ($mode -eq "center") {
-        $x = $wa.Left + ($wa.Width - $pw) / 2; $y = $wa.Top + ($wa.Height - $ph) / 2
-    } else {
-        # "pet" (default): adjacent to HUD, never overlapping when space allows
-        $hudLeft = $window.Left
-        $hudTop = $window.Top
-        $hudW = if ($window.ActualWidth -gt 0) { $window.ActualWidth } else { 192.0 }
-        $hudH = if ($window.ActualHeight -gt 0) { $window.ActualHeight } else { 112.0 }
-        $x = $hudLeft + $hudW - $pw
-        if ($x -lt $wa.Left + 8) { $x = $hudLeft }
-        if ($x + $pw -gt $wa.Right - 8) { $x = $wa.Right - $pw - 8 }
-        if ($x -lt $wa.Left + 8) { $x = $wa.Left + 8 }
-
-        $spaceBelow = $wa.Bottom - ($hudTop + $hudH + $gap)
-        $spaceAbove = ($hudTop - $gap) - $wa.Top
-        if ($spaceBelow -ge $ph) {
-            $y = $hudTop + $hudH + $gap
-        } elseif ($spaceAbove -ge $ph) {
-            $y = $hudTop - $gap - $ph
-        } else {
-            $spaceLeft = ($hudLeft - $gap) - $wa.Left
-            $spaceRight = $wa.Right - ($hudLeft + $hudW + $gap)
-            if ($spaceLeft -ge $pw) { $x = $hudLeft - $gap - $pw }
-            elseif ($spaceRight -ge $pw) { $x = $hudLeft + $hudW + $gap }
-            $y = [math]::Max($wa.Top + 8, [math]::Min($hudTop, $wa.Bottom - $ph - 8))
+        if ($null -eq $rect) {
+            $mode = if ($hudVisible) { "pet" } else { "bottom_right" }
         }
     }
 
-    $script:panelWin.Left = [math]::Round($x)
-    $script:panelWin.Top = [math]::Round($y)
+    if ($null -eq $rect) {
+        if ($mode -eq "pet" -and $hudVisible) {
+            $hudW = if ($window.ActualWidth -gt 0) { [double]$window.ActualWidth } elseif ($card.DesiredSize.Width -gt 0) { [double]$card.DesiredSize.Width } else { 192.0 }
+            $hudH = if ($window.ActualHeight -gt 0) { [double]$window.ActualHeight } elseif ($card.DesiredSize.Height -gt 0) { [double]$card.DesiredSize.Height } else { 112.0 }
+            $wa = Get-WorkAreaForWindowDip $window $hudW $hudH
+            $rect = Compute-PanelRectNearHudDip $wa $window.Left $window.Top $hudW $hudH $desiredW $desiredH 8.0 8.0
+        } else {
+            $targetMode = if ($mode -eq "pet") { "bottom_right" } else { $mode }
+            $wa = if ($hudVisible) { Get-WorkAreaForWindowDip $window } else { Get-WorkAreaForCursorDip $window }
+            $rect = Compute-PanelRectInWorkAreaDip $targetMode $wa $desiredW $desiredH 12.0
+        }
+    }
+
+    $script:suppressPanelGeomSave = $true
+    try {
+        if ([math]::Abs($script:panelWin.Width - $rect.W) -ge 1) { $script:panelWin.Width = $rect.W }
+        if ([math]::Abs($script:panelWin.Height - $rect.H) -ge 1) { $script:panelWin.Height = $rect.H }
+        $script:panelWin.Left = [math]::Round($rect.X)
+        $script:panelWin.Top = [math]::Round($rect.Y)
+    } finally {
+        $script:suppressPanelGeomSave = $false
+    }
 }
 
 function Toggle-AdjacentPanel {
@@ -711,8 +932,80 @@ function Toggle-AdjacentPanel {
     }
     Position-Panel
     $script:panelWin.Show()
+    # Re-verify position after Show() in case WPF adjusted bounds on first cross-monitor show
+    Position-Panel
     [void]$script:panelWin.Activate()
     Start-WebView2Init $null
+}
+
+# ---- Multi-monitor geometry self-test mode
+if ($SelfTestMultiMonitor) {
+    $failures = New-Object System.Collections.Generic.List[string]
+    function Assert-True([bool]$Cond, [string]$Msg) {
+        if (-not $Cond) { $failures.Add($Msg) }
+    }
+
+    $realScreens = Get-AllScreenWorkAreasDip $null
+    Write-Host "DETECTED_SCREENS=$($realScreens.Count)"
+    foreach ($sc in $realScreens) {
+        Write-Host ("  {0} Primary={1} WA=({2},{3},{4}x{5})" -f $sc.DeviceName, $sc.Primary, $sc.Left, $sc.Top, $sc.Width, $sc.Height)
+    }
+
+    # 1. Secondary monitor on right (e.g. DISPLAY2: 1920,4,1920x1032) - HUD at (3400, 332)
+    $waPrimary = [PSCustomObject]@{ DeviceName = "M1"; Primary = $true;  Left = 0.0;     Top = 0.0;  Width = 1920.0; Height = 1032.0; Right = 1920.0; Bottom = 1032.0 }
+    $waRight   = [PSCustomObject]@{ DeviceName = "M2"; Primary = $false; Left = 1920.0;  Top = 4.0;  Width = 1920.0; Height = 1032.0; Right = 3840.0; Bottom = 1036.0 }
+    $waLeftNeg = [PSCustomObject]@{ DeviceName = "M0"; Primary = $false; Left = -1920.0; Top = 0.0;  Width = 1920.0; Height = 1032.0; Right = 0.0;    Bottom = 1032.0 }
+    $waShort   = [PSCustomObject]@{ DeviceName = "M3"; Primary = $false; Left = 1920.0;  Top = 0.0;  Width = 1280.0; Height = 640.0;  Right = 3200.0; Bottom = 640.0 }
+
+    $r1 = Compute-PanelRectNearHudDip $waRight 3400 332 192 112 390 666 8 8
+    Assert-True ($r1.X -ge $waRight.Left -and ($r1.X + $r1.W) -le $waRight.Right) "RightMonitor: panel X ($($r1.X)) escaped right monitor"
+    Assert-True ($r1.Y -ge $waRight.Top -and ($r1.Y + $r1.H) -le $waRight.Bottom) "RightMonitor: panel Y ($($r1.Y)) escaped right monitor"
+    # Should not overlap HUD when placed beside it (HUD at 3400..3592, 332..444)
+    $ovX = [math]::Min($r1.X + $r1.W, 3400 + 192) - [math]::Max($r1.X, 3400)
+    $ovY = [math]::Min($r1.Y + $r1.H, 332 + 112) - [math]::Max($r1.Y, 332)
+    Assert-True ($ovX -le 0 -or $ovY -le 0) "RightMonitor: panel overlapped HUD ($ovX x $ovY)"
+
+    # 2. Secondary monitor on left with negative X (-1920..0)
+    $r2 = Compute-PanelRectNearHudDip $waLeftNeg -1800 50 192 112 390 666 8 8
+    Assert-True ($r2.X -ge $waLeftNeg.Left -and ($r2.X + $r2.W) -le $waLeftNeg.Right) "LeftNegMonitor: panel X ($($r2.X)) escaped negative monitor"
+    Assert-True ($r2.Y -ge 162 -and ($r2.Y + $r2.H) -le $waLeftNeg.Bottom) "LeftNegMonitor: panel Y ($($r2.Y)) should open below HUD"
+
+    # 3. Short secondary monitor (height 640 < panel 666) should auto-fit height
+    $r3 = Compute-PanelRectNearHudDip $waShort 2800 20 192 112 390 666 8 8
+    Assert-True ($r3.H -le ($waShort.Height - 16)) "ShortMonitor: panel H ($($r3.H)) not clamped to work area height"
+    Assert-True ($r3.Y -ge $waShort.Top -and ($r3.Y + $r3.H) -le $waShort.Bottom) "ShortMonitor: panel escaped bottom"
+
+    # 4. Corner presets on secondary monitor stay on secondary monitor
+    foreach ($preset in @("top_left", "top_right", "bottom_left", "bottom_right", "center")) {
+        $rp = Compute-PanelRectInWorkAreaDip $preset $waRight 390 666 12
+        Assert-True ($rp.X -ge $waRight.Left -and ($rp.X + $rp.W) -le $waRight.Right) "Preset($preset): X escaped M2"
+        Assert-True ($rp.Y -ge $waRight.Top -and ($rp.Y + $rp.H) -le $waRight.Bottom) "Preset($preset): Y escaped M2"
+    }
+
+    # 5. Staggered dead-zone detection (M1 0..1032, M3 1920..3200 height 640 -> point (2500, 800) is in VirtualScreen bbox but NOT on any screen)
+    $staggered = @($waPrimary, $waShort)
+    Assert-True (-not (Test-RectVisibleOnAnyScreenDip 2500 800 192 112 $staggered)) "DeadZone: (2500,800) should not be visible"
+    Assert-True (Test-RectVisibleOnAnyScreenDip 2500 200 192 112 $staggered) "VisibleZone: (2500,200) should be visible"
+
+    # 6. Live check on real monitors of this machine
+    if ($realScreens.Count -ge 2) {
+        $sec = $realScreens | Where-Object { -not $_.Primary } | Select-Object -First 1
+        $midX = $sec.Left + $sec.Width * 0.75
+        $midY = $sec.Top + $sec.Height * 0.25
+        $pickedWa = Get-WorkAreaForPointDip $midX $midY $null
+        Assert-True ($pickedWa.DeviceName -eq $sec.DeviceName) "RealSecondary: Get-WorkAreaForPointDip returned $($pickedWa.DeviceName) instead of $($sec.DeviceName)"
+        $rl = Compute-PanelRectNearHudDip $pickedWa $midX $midY 192 112 390 666 8 8
+        Assert-True ($rl.X -ge $sec.Left -and ($rl.X + $rl.W) -le $sec.Right) "RealSecondary: panel X ($($rl.X)) escaped $($sec.DeviceName)"
+        Assert-True ($rl.Y -ge $sec.Top -and ($rl.Y + $rl.H) -le $sec.Bottom) "RealSecondary: panel Y ($($rl.Y)) escaped $($sec.DeviceName)"
+        Write-Host ("REAL_SECONDARY_CHECK=OK Device={0} Panel=({1},{2},{3}x{4})" -f $sec.DeviceName, $rl.X, $rl.Y, $rl.W, $rl.H)
+    }
+
+    if ($failures.Count -gt 0) {
+        $failures | ForEach-Object { Write-Error "MULTIMON_FAIL: $_" }
+        exit 1
+    }
+    Write-Host "SELFTEST_MULTIMONITOR=PASS"
+    exit 0
 }
 
 # ---- Self-test mode
@@ -721,6 +1014,7 @@ if ($SelfTestPanel) {
         Write-Error "Signed Microsoft.Web.WebView2.Wpf.dll not found."
         exit 1
     }
+    $script:suppressPanelGeomSave = $true
     [void](Ensure-PopupPanel)
     $script:panelWin.Left = -32000
     $script:panelWin.Top = -32000
@@ -861,21 +1155,36 @@ if (-not $isTestMode) {
     $script:trayIcon = $ni
 }
 
-# ---- Drag vs Click handling
+# ---- Drag vs Click handling (Win32 GetCursorPos + DPI scale for drift-free multi-monitor drag)
 $card.Add_MouseLeftButtonDown({
     param($s, $e)
     $script:didDrag = $false
-    $script:dragStart = $window.PointToScreen($e.GetPosition($window))
+    $pt = New-Object DeskCatWin32+POINT
+    if ([DeskCatWin32]::GetCursorPos([ref]$pt)) {
+        $script:dragStartPx = @{ X = [double]$pt.X; Y = [double]$pt.Y }
+    } else {
+        $p = $window.PointToScreen($e.GetPosition($window))
+        $script:dragStartPx = @{ X = [double]$p.X; Y = [double]$p.Y }
+    }
     $script:dragOrigin = New-Object System.Windows.Point($window.Left, $window.Top)
     $card.CaptureMouse() | Out-Null
 })
 
 $card.Add_MouseMove({
     param($s, $e)
-    if ($card.IsMouseCaptured -and -not $script:locked -and $null -ne $script:dragStart) {
-        $cur = $window.PointToScreen($e.GetPosition($window))
-        $dx = $cur.X - $script:dragStart.X
-        $dy = $cur.Y - $script:dragStart.Y
+    if ($card.IsMouseCaptured -and -not $script:locked -and $null -ne $script:dragStartPx) {
+        $pt = New-Object DeskCatWin32+POINT
+        if ([DeskCatWin32]::GetCursorPos([ref]$pt)) {
+            $curX = [double]$pt.X
+            $curY = [double]$pt.Y
+        } else {
+            $p = $window.PointToScreen($e.GetPosition($window))
+            $curX = [double]$p.X
+            $curY = [double]$p.Y
+        }
+        $scale = Get-DpiScale $window
+        $dx = ($curX - $script:dragStartPx.X) / $scale.X
+        $dy = ($curY - $script:dragStartPx.Y) / $scale.Y
         if ([math]::Abs($dx) -ge 4 -or [math]::Abs($dy) -ge 4) { $script:didDrag = $true }
         if ($script:didDrag) {
             $window.Left = $script:dragOrigin.X + $dx
@@ -891,11 +1200,29 @@ $card.Add_MouseLeftButtonUp({
     param($s, $e)
     if ($card.IsMouseCaptured) { $card.ReleaseMouseCapture() }
     if ($script:didDrag) {
+        $hudW = if ($window.ActualWidth -gt 0) { [double]$window.ActualWidth } else { 192.0 }
+        $hudH = if ($window.ActualHeight -gt 0) { [double]$window.ActualHeight } else { 112.0 }
+        $wa = Get-WorkAreaForWindowDip $window $hudW $hudH
+        $nx = [double]$window.Left
+        $ny = [double]$window.Top
+        if ($script:petSnapEdge) {
+            $snapTh = 28.0
+            if ([math]::Abs($nx - $wa.Left) -lt $snapTh) { $nx = $wa.Left }
+            elseif ([math]::Abs($wa.Right - ($nx + $hudW)) -lt $snapTh) { $nx = $wa.Right - $hudW }
+            if ([math]::Abs($ny - $wa.Top) -lt $snapTh) { $ny = $wa.Top }
+            elseif ([math]::Abs($wa.Bottom - ($ny + $hudH)) -lt $snapTh) { $ny = $wa.Bottom - $hudH }
+        }
+        $clamped = Clamp-RectToWorkAreaDip $nx $ny $hudW $hudH $wa 0.0
+        $window.Left = $clamped.X
+        $window.Top = $clamped.Y
+        if ($script:panelWin -and $script:panelWin.IsVisible -and $script:panelPosition -eq "pet") {
+            Position-Panel
+        }
         Save-HudPosition $window.Left $window.Top
     } else {
         Toggle-AdjacentPanel
     }
-    $script:dragStart = $null
+    $script:dragStartPx = $null
     $script:didDrag = $false
 })
 
@@ -1014,6 +1341,7 @@ function Update-HudView($data) {
     $script:panelOpacity = if ($null -ne $s.panelOpacity) { [int]$s.panelOpacity } else { 100 }
     $script:baseHudOpacity = if ($s.petOpacity -ge 30 -and $s.petOpacity -le 100) { [double]$s.petOpacity / 100.0 } else { 1.0 }
     $script:petIdleFade = [bool]$s.petIdleFade
+    $script:petSnapEdge = [bool]$s.petSnapEdge
     Apply-HudOpacity
     if ($darkChanged -or $script:panelWin) { Apply-PanelVisuals }
 
@@ -1186,10 +1514,28 @@ $sigTimer.Add_Tick({
 })
 $sigTimer.Start()
 
+$script:displayChangedHandler = [System.EventHandler]{
+    param($s, $e)
+    try {
+        $window.Dispatcher.BeginInvoke([System.Action]{
+            Ensure-HudOnScreen
+            if ($script:panelWin -and $script:panelWin.IsVisible) {
+                Position-Panel
+            }
+        }) | Out-Null
+    } catch {}
+}
+if (-not $isTestMode) {
+    try { [Microsoft.Win32.SystemEvents]::add_DisplaySettingsChanged($script:displayChangedHandler) } catch {}
+}
+
 $window.Add_Closed({
     $script:appClosing = $true
     $timer.Stop()
     $sigTimer.Stop()
+    if (-not $isTestMode -and $script:displayChangedHandler) {
+        try { [Microsoft.Win32.SystemEvents]::remove_DisplaySettingsChanged($script:displayChangedHandler) } catch {}
+    }
     if ($script:hudHwnd -ne [IntPtr]::Zero) {
         [void][DeskCatWin32]::UnregisterHotKey($script:hudHwnd, $script:HOTKEY_ID)
     }
