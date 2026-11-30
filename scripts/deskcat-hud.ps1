@@ -15,13 +15,35 @@ $appDataDir = Join-Path $env:APPDATA "t3-deskcat"
 $settingsPath = Join-Path $appDataDir "settings.json"
 $posPath = Join-Path $appDataDir "web-hud-pos.json"
 $panelGeomPath = Join-Path $appDataDir "web-panel-geom.json"
-$wv2UserDataDir = Join-Path $env:LOCALAPPDATA "T3 DeskCat\WebView2Hud"
+$wv2UserDataDir = if ($SelfTestPanel) {
+    Join-Path $env:TEMP ("t3-deskcat-wv2-selftest-" + $PID)
+} else {
+    Join-Path $env:LOCALAPPDATA "T3 DeskCat\WebView2Hud"
+}
 $iconPath = Join-Path $repoRoot "src-tauri\icons\icon.ico"
-$port = 8765
-$baseUrl = "http://127.0.0.1:$port"
-$panelUrl = "$baseUrl/panel.html?host=desktop"
 
-# ---- Win32 helper: DWM dark/light rounded corners, global hotkeys, drag/resize, DLL dir
+function Get-ConfiguredPort {
+    if ($env:DESKCAT_PORT) {
+        $ep = 0
+        if ([int]::TryParse($env:DESKCAT_PORT, [ref]$ep) -and $ep -ge 1024 -and $ep -le 65535) { return $ep }
+    }
+    if (Test-Path $settingsPath) {
+        try {
+            $s = Get-Content $settingsPath -Raw | ConvertFrom-Json
+            if ($null -ne $s.mobilePort) {
+                $p = [int]$s.mobilePort
+                if ($p -ge 1024 -and $p -le 65535) { return $p }
+            }
+        } catch {}
+    }
+    return 8765
+}
+
+$script:port = Get-ConfiguredPort
+$script:baseUrl = "http://127.0.0.1:$($script:port)"
+$script:panelUrl = "$($script:baseUrl)/panel.html?host=desktop"
+
+# ---- Win32 helper: DWM dark/light rounded corners, global hotkeys, mouse state, DLL dir
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -35,9 +57,7 @@ public static class DeskCatWin32 {
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     [DllImport("user32.dll")]
-    public static extern bool ReleaseCapture();
-    [DllImport("user32.dll")]
-    public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+    public static extern short GetAsyncKeyState(int vKey);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT {
@@ -52,10 +72,11 @@ public static class DeskCatWin32 {
     public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     public const int DWMWCP_ROUND = 2;
     public const int WM_HOTKEY = 0x0312;
-    public const int WM_NCLBUTTONDOWN = 0x00A1;
-    public const int HTCAPTION = 2;
-    public const int WM_SYSCOMMAND = 0x0112;
-    public const int SC_SIZE = 0xF000;
+    public const int VK_LBUTTON = 0x01;
+
+    public static bool IsLeftMouseDown() {
+        return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    }
 
     public static void ApplyWindowChrome(IntPtr hwnd, bool dark) {
         if (hwnd == IntPtr.Zero) return;
@@ -63,29 +84,6 @@ public static class DeskCatWin32 {
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref d, sizeof(int));
         int round = DWMWCP_ROUND;
         DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int));
-    }
-
-    public static void StartDrag(IntPtr hwnd) {
-        if (hwnd == IntPtr.Zero) return;
-        ReleaseCapture();
-        SendMessage(hwnd, WM_NCLBUTTONDOWN, new IntPtr(HTCAPTION), IntPtr.Zero);
-    }
-
-    public static void StartResize(IntPtr hwnd, string dir) {
-        if (hwnd == IntPtr.Zero) return;
-        int code = 8; // SE default
-        switch (dir) {
-            case "West":      code = 1; break;
-            case "East":      code = 2; break;
-            case "North":     code = 3; break;
-            case "NorthWest": code = 4; break;
-            case "NorthEast": code = 5; break;
-            case "South":     code = 6; break;
-            case "SouthWest": code = 7; break;
-            case "SouthEast": code = 8; break;
-        }
-        ReleaseCapture();
-        SendMessage(hwnd, WM_SYSCOMMAND, new IntPtr(SC_SIZE + code), IntPtr.Zero);
     }
 }
 "@
@@ -148,10 +146,21 @@ if (-not $isTestMode) {
     }
 }
 
+function Set-ServerPort([int]$NewPort) {
+    if ($NewPort -lt 1024 -or $NewPort -gt 65535) { return }
+    if ($NewPort -eq $script:port) { return }
+    $script:port = $NewPort
+    $script:baseUrl = "http://127.0.0.1:$($script:port)"
+    $script:panelUrl = "$($script:baseUrl)/panel.html?host=desktop"
+    if ($script:webView -and $script:webView.CoreWebView2) {
+        try { $script:webView.Source = [Uri]$script:panelUrl } catch {}
+    }
+}
+
 function Test-PortOpen {
     try {
         $client = New-Object System.Net.Sockets.TcpClient
-        $iar = $client.BeginConnect("127.0.0.1", $port, $null, $null)
+        $iar = $client.BeginConnect("127.0.0.1", $script:port, $null, $null)
         $ok = $iar.AsyncWaitHandle.WaitOne(250, $false)
         if ($ok) { $client.EndConnect($iar) }
         $client.Close()
@@ -183,12 +192,12 @@ function Open-InBrowser {
             -ArgumentList "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$openScript`"" `
             -WindowStyle Hidden
     } else {
-        Start-Process $baseUrl
+        Start-Process $script:baseUrl
     }
 }
 
 function Invoke-DeskCatApi([string]$Cmd, $Payload = $null) {
-    $uri = "$baseUrl/api/invoke/$Cmd"
+    $uri = "$($script:baseUrl)/api/invoke/$Cmd"
     $req = [System.Net.HttpWebRequest]::Create($uri)
     $req.Method = "POST"
     $req.ContentType = "application/json"
@@ -319,10 +328,28 @@ function Parse-Hotkey([string]$Combo) {
             "^F([1-9]|1[0-2])$" { $vk = [uint32](0x6F + [int]$Matches[1]); continue }
             "^Space$"           { $vk = 0x20; continue }
             "^Tab$"             { $vk = 0x09; continue }
+            "^Enter$"           { $vk = 0x0D; continue }
             "^Up$"              { $vk = 0x26; continue }
             "^Down$"            { $vk = 0x28; continue }
             "^Left$"            { $vk = 0x25; continue }
             "^Right$"           { $vk = 0x27; continue }
+            "^Insert$"          { $vk = 0x2D; continue }
+            "^Delete$"          { $vk = 0x2E; continue }
+            "^Home$"            { $vk = 0x24; continue }
+            "^End$"             { $vk = 0x23; continue }
+            "^PageUp$"          { $vk = 0x21; continue }
+            "^PageDown$"        { $vk = 0x22; continue }
+            "^Backquote$"       { $vk = 0xC0; continue }
+            "^Minus$"           { $vk = 0xBD; continue }
+            "^Equal$"           { $vk = 0xBB; continue }
+            "^BracketLeft$"     { $vk = 0xDB; continue }
+            "^BracketRight$"    { $vk = 0xDD; continue }
+            "^Backslash$"       { $vk = 0xDC; continue }
+            "^Semicolon$"       { $vk = 0xBA; continue }
+            "^Quote$"           { $vk = 0xDE; continue }
+            "^Comma$"           { $vk = 0xBC; continue }
+            "^Period$"          { $vk = 0xBE; continue }
+            "^Slash$"           { $vk = 0xBF; continue }
         }
     }
     if ($vk -eq 0) { return $null }
@@ -525,6 +552,54 @@ function Compute-PanelRectNearHudDip($Wa, [double]$HudLeft, [double]$HudTop, [do
     return @{ X = [math]::Round($clampedX); Y = [math]::Round($fallbackY); W = [math]::Round($effW); H = [math]::Round($effH) }
 }
 
+function Compute-ResizedPanelRectDip(
+    [double]$StartX, [double]$StartY, [double]$StartW, [double]$StartH,
+    [string]$Dir, [double]$Dx, [double]$Dy, $Wa,
+    [double]$MinW = 320.0, [double]$MinH = 320.0, [double]$MaxW = 860.0, [double]$MaxH = 1600.0
+) {
+    $effMaxW = [math]::Max($MinW, [math]::Min($MaxW, $Wa.Width - 16.0))
+    $effMaxH = [math]::Max($MinH, [math]::Min($MaxH, $Wa.Height - 16.0))
+
+    $left = $StartX
+    $right = $StartX + $StartW
+    $top = $StartY
+    $bottom = $StartY + $StartH
+
+    $newX = $StartX
+    $newY = $StartY
+    $newW = $StartW
+    $newH = $StartH
+
+    $d = if ($Dir) { $Dir } else { "SouthEast" }
+
+    if ($d -match "East") {
+        $capW = [math]::Max($MinW, [math]::Min($effMaxW, $Wa.Right - $left))
+        $newW = [math]::Max($MinW, [math]::Min($capW, $StartW + $Dx))
+        $newX = $left
+    } elseif ($d -match "West") {
+        $capW = [math]::Max($MinW, [math]::Min($effMaxW, $right - $Wa.Left))
+        $newW = [math]::Max($MinW, [math]::Min($capW, $StartW - $Dx))
+        $newX = $right - $newW
+    }
+
+    if ($d -match "South") {
+        $capH = [math]::Max($MinH, [math]::Min($effMaxH, $Wa.Bottom - $top))
+        $newH = [math]::Max($MinH, [math]::Min($capH, $StartH + $Dy))
+        $newY = $top
+    } elseif ($d -match "North") {
+        $capH = [math]::Max($MinH, [math]::Min($effMaxH, $bottom - $Wa.Top))
+        $newH = [math]::Max($MinH, [math]::Min($capH, $StartH - $Dy))
+        $newY = $bottom - $newH
+    }
+
+    return @{
+        X = [math]::Round($newX)
+        Y = [math]::Round($newY)
+        W = [math]::Round($newW)
+        H = [math]::Round($newH)
+    }
+}
+
 function Get-InitialPosition {
     $screens = Get-AllScreenWorkAreasDip $null
     $pri = Get-PrimaryWorkAreaDip $null
@@ -641,6 +716,10 @@ $script:dragOrigin = $null
 $script:didDrag = $false
 $script:suppressPanelGeomSave = $false
 $script:lastPanelToggleUtc = [DateTime]::MinValue
+$script:lastInteractionEndUtc = [DateTime]::MinValue
+$script:panelInteraction = $null
+$script:panelInteractTimer = $null
+$script:lastResizeMsgDir = $null
 $script:panelWin = $null
 $script:webView = $null
 $script:wv2InitStarted = $false
@@ -650,8 +729,8 @@ $script:trayIcon = $null
 $script:HOTKEY_ID = 0x4443
 
 $initGeom = Load-PanelGeom
-$script:panelW = if ($initGeom -and $initGeom.w -ge 320 -and $initGeom.w -le 680) { [double]$initGeom.w } else { 390.0 }
-$script:panelH = if ($initGeom -and $initGeom.h -ge 420 -and $initGeom.h -le 1080) { [double]$initGeom.h } else { 666.0 }
+$script:panelW = if ($initGeom -and $initGeom.w -ge 320 -and $initGeom.w -le 860) { [double]$initGeom.w } else { 390.0 }
+$script:panelH = if ($initGeom -and $initGeom.h -ge 320 -and $initGeom.h -le 1600) { [double]$initGeom.h } else { 666.0 }
 
 function Apply-HudOpacity {
     $op = $script:baseHudOpacity
@@ -706,8 +785,8 @@ function Ensure-PopupPanel {
     $pw.Height = $script:panelH
     $pw.MinWidth = 320
     $pw.MinHeight = 320
-    $pw.MaxWidth = 680
-    $pw.MaxHeight = 1080
+    $pw.MaxWidth = 860
+    $pw.MaxHeight = 1600
     $pw.WindowStyle = [System.Windows.WindowStyle]::None
     $pw.ResizeMode = [System.Windows.ResizeMode]::NoResize
     $pw.Topmost = $true
@@ -756,9 +835,11 @@ function Ensure-PopupPanel {
 
     $pw.Add_Deactivated({
         param($s, $e)
-        if ($script:panelPinned) { return }
+        if ($script:panelPinned -or $null -ne $script:panelInteraction) { return }
         $elapsedMs = ([DateTime]::UtcNow - $script:lastPanelToggleUtc).TotalMilliseconds
         if ($elapsedMs -lt 320) { return }
+        $afterInteractMs = ([DateTime]::UtcNow - $script:lastInteractionEndUtc).TotalMilliseconds
+        if ($afterInteractMs -lt 250) { return }
         if ($s.IsVisible) { $s.Hide() }
     })
 
@@ -766,6 +847,7 @@ function Ensure-PopupPanel {
         param($s, $e)
         if (-not $script:appClosing) {
             $e.Cancel = $true
+            Stop-PanelInteraction $false
             $s.Hide()
         }
     })
@@ -776,11 +858,122 @@ function Ensure-PopupPanel {
     return $true
 }
 
+function Stop-PanelInteraction([bool]$Persist = $true) {
+    if ($script:panelInteractTimer) {
+        try { $script:panelInteractTimer.Stop() } catch {}
+    }
+    $inter = $script:panelInteraction
+    $script:panelInteraction = $null
+    if ($null -eq $inter) { return }
+    $script:lastInteractionEndUtc = [DateTime]::UtcNow
+
+    $pw = $script:panelWin
+    if (-not $pw) {
+        $script:suppressPanelGeomSave = $false
+        return
+    }
+    try {
+        if ($inter.Mode -eq "drag" -and $pw.IsVisible) {
+            $curW = if ($pw.Width -ge 320) { [double]$pw.Width } else { $script:panelW }
+            $curH = if ($pw.Height -ge 320) { [double]$pw.Height } else { $script:panelH }
+            $wa = Get-WorkAreaForWindowDip $pw $curW $curH
+            $clamped = Clamp-RectToWorkAreaDip $pw.Left $pw.Top $curW $curH $wa 0.0
+            $pw.Left = $clamped.X
+            $pw.Top = $clamped.Y
+        }
+        if ($pw.Width -ge 320) { $script:panelW = [double]$pw.Width }
+        if ($pw.Height -ge 320) { $script:panelH = [double]$pw.Height }
+    } finally {
+        $script:suppressPanelGeomSave = $false
+    }
+
+    if ($Persist -and $pw.Left -gt -30000 -and $pw.Top -gt -30000) {
+        Save-PanelGeom $pw.Left $pw.Top $script:panelW $script:panelH
+        if ($inter.Mode -eq "resize") {
+            $newW = [int][math]::Round($script:panelW)
+            $newH = [int][math]::Round($script:panelH)
+            if ($newW -ne [int][math]::Round($inter.StartW) -or $newH -ne [int][math]::Round($inter.StartH)) {
+                try {
+                    [void](Invoke-DeskCatApi "update_settings" @{
+                        newSettings = @{ panelWidth = $newW; panelHeight = $newH }
+                    })
+                } catch {}
+            }
+        }
+    }
+}
+
+function Start-PanelInteraction([string]$Mode, [string]$Dir = "SouthEast") {
+    $pw = $script:panelWin
+    if (-not $pw -or -not $pw.IsVisible) { return }
+    Stop-PanelInteraction $false
+
+    $pt = New-Object DeskCatWin32+POINT
+    if (-not [DeskCatWin32]::GetCursorPos([ref]$pt)) { return }
+    if (-not [DeskCatWin32]::IsLeftMouseDown()) { return }
+
+    $curW = if ($pw.ActualWidth -ge 320) { [double]$pw.ActualWidth } elseif ($pw.Width -ge 320) { [double]$pw.Width } else { $script:panelW }
+    $curH = if ($pw.ActualHeight -ge 320) { [double]$pw.ActualHeight } elseif ($pw.Height -ge 320) { [double]$pw.Height } else { $script:panelH }
+    $scale = Get-DpiScale $pw
+    $wa = Get-WorkAreaForWindowDip $pw $curW $curH
+
+    $script:suppressPanelGeomSave = $true
+    $script:panelInteraction = @{
+        Mode     = $Mode
+        Dir      = if ($Dir) { $Dir } else { "SouthEast" }
+        StartPxX = [double]$pt.X
+        StartPxY = [double]$pt.Y
+        StartX   = [double]$pw.Left
+        StartY   = [double]$pw.Top
+        StartW   = $curW
+        StartH   = $curH
+        ScaleX   = [double]$scale.X
+        ScaleY   = [double]$scale.Y
+        WorkArea = $wa
+    }
+
+    if ($null -eq $script:panelInteractTimer) {
+        $t = New-Object System.Windows.Threading.DispatcherTimer
+        $t.Interval = [TimeSpan]::FromMilliseconds(16)
+        $t.Add_Tick({
+            $inter = $script:panelInteraction
+            $win = $script:panelWin
+            if ($null -eq $inter -or $null -eq $win -or -not $win.IsVisible) {
+                Stop-PanelInteraction $false
+                return
+            }
+            if (-not [DeskCatWin32]::IsLeftMouseDown()) {
+                Stop-PanelInteraction $true
+                return
+            }
+            $curPt = New-Object DeskCatWin32+POINT
+            if (-not [DeskCatWin32]::GetCursorPos([ref]$curPt)) { return }
+            $dx = ([double]$curPt.X - $inter.StartPxX) / $inter.ScaleX
+            $dy = ([double]$curPt.Y - $inter.StartPxY) / $inter.ScaleY
+            if ($inter.Mode -eq "drag") {
+                $win.Left = [math]::Round($inter.StartX + $dx)
+                $win.Top = [math]::Round($inter.StartY + $dy)
+            } elseif ($inter.Mode -eq "resize") {
+                $r = Compute-ResizedPanelRectDip $inter.StartX $inter.StartY $inter.StartW $inter.StartH $inter.Dir $dx $dy $inter.WorkArea 320.0 320.0 860.0 1600.0
+                if ([math]::Abs($win.Left - $r.X) -ge 1) { $win.Left = $r.X }
+                if ([math]::Abs($win.Top - $r.Y) -ge 1) { $win.Top = $r.Y }
+                if ([math]::Abs($win.Width - $r.W) -ge 1) { $win.Width = $r.W }
+                if ([math]::Abs($win.Height - $r.H) -ge 1) { $win.Height = $r.H }
+                $script:panelW = [double]$r.W
+                $script:panelH = [double]$r.H
+            }
+        })
+        $script:panelInteractTimer = $t
+    }
+    $script:panelInteractTimer.Start()
+}
+
 function Handle-HostWebMessage([string]$RawJson) {
     try { $msg = $RawJson | ConvertFrom-Json } catch { return }
     if (-not $msg -or -not $msg.type) { return }
     switch ([string]$msg.type) {
         "hide_panel" {
+            Stop-PanelInteraction $false
             if ($script:panelWin -and $script:panelWin.IsVisible) { $script:panelWin.Hide() }
         }
         "set_panel_pinned" {
@@ -791,16 +984,15 @@ function Handle-HostWebMessage([string]$RawJson) {
             Refresh-Once
         }
         "start_drag" {
-            if ($script:panelWin) {
-                $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($script:panelWin)).Handle
-                [DeskCatWin32]::StartDrag($hwnd)
-            }
+            Start-PanelInteraction "drag" ""
         }
         "start_resize" {
-            if ($script:panelWin) {
-                $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($script:panelWin)).Handle
-                [DeskCatWin32]::StartResize($hwnd, [string]$msg.dir)
-            }
+            $dir = if ($msg.dir) { [string]$msg.dir } else { "SouthEast" }
+            $script:lastResizeMsgDir = $dir
+            Start-PanelInteraction "resize" $dir
+        }
+        "end_interaction" {
+            Stop-PanelInteraction $true
         }
     }
 }
@@ -838,22 +1030,30 @@ function Start-WebView2Init([scriptblock]$OnReady) {
                 if ($script:wv2OnReady) { & $script:wv2OnReady $false $err }
                 return
             }
+            try { $script:webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = $false } catch { $script:lastWebMsgErr = "ctx:" + $_.Exception.Message }
+            try { $script:webView.CoreWebView2.Settings.IsStatusBarEnabled = $false } catch { $script:lastWebMsgErr = "sb:" + $_.Exception.Message }
+            try { $script:webView.CoreWebView2.Settings.AreDevToolsEnabled = $false } catch { $script:lastWebMsgErr = "dt:" + $_.Exception.Message }
+            try { $script:webView.CoreWebView2.Settings.IsWebMessageEnabled = $true } catch { $script:lastWebMsgErr = "wm:" + $_.Exception.Message }
             try {
-                $script:webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = $false
-                $script:webView.CoreWebView2.Settings.AreStatusBarEnabled = $false
-                $script:webView.CoreWebView2.Settings.AreDevToolsEnabled = $false
-                $script:webView.CoreWebView2.Settings.IsWebMessageEnabled = $true
-                $script:webView.CoreWebView2.Add_WebMessageReceived({
+                $script:webView.Add_WebMessageReceived({
                     param($sender, $ev)
                     try {
-                        $raw = $ev.TryGetWebMessageAsString()
+                        $raw = $null
+                        try { $raw = $ev.TryGetWebMessageAsString() } catch {}
+                        if (-not $raw) {
+                            try { $raw = $ev.WebMessageAsJson } catch {}
+                        }
                         if ($raw) { Handle-HostWebMessage $raw }
-                    } catch {}
+                    } catch {
+                        $script:lastWebMsgErr = "rx:" + $_.Exception.Message
+                    }
                 })
-            } catch {}
+            } catch {
+                $script:lastWebMsgErr = "add:" + $_.Exception.Message
+            }
             $script:wv2Stage = "ready"
             if ($script:wv2OnReady) { & $script:wv2OnReady $true $null }
-            $script:webView.Source = [Uri]$panelUrl
+            $script:webView.Source = [Uri]$script:panelUrl
         }
     })
     $script:wv2PollTimer.Start()
@@ -875,8 +1075,8 @@ function Ensure-HudOnScreen {
 function Position-Panel {
     if (-not $script:panelWin) { return }
     $screens = Get-AllScreenWorkAreasDip $window
-    $desiredW = if ($script:panelW -ge 320 -and $script:panelW -le 680) { [double]$script:panelW } else { 390.0 }
-    $desiredH = if ($script:panelH -ge 320 -and $script:panelH -le 1080) { [double]$script:panelH } else { 666.0 }
+    $desiredW = if ($script:panelW -ge 320 -and $script:panelW -le 860) { [double]$script:panelW } else { 390.0 }
+    $desiredH = if ($script:panelH -ge 320 -and $script:panelH -le 1600) { [double]$script:panelH } else { 666.0 }
     $mode = if ($script:panelPosition) { $script:panelPosition } else { "pet" }
     $hudVisible = [bool]$window.IsVisible
 
@@ -987,7 +1187,31 @@ if ($SelfTestMultiMonitor) {
     Assert-True (-not (Test-RectVisibleOnAnyScreenDip 2500 800 192 112 $staggered)) "DeadZone: (2500,800) should not be visible"
     Assert-True (Test-RectVisibleOnAnyScreenDip 2500 200 192 112 $staggered) "VisibleZone: (2500,200) should be visible"
 
-    # 6. Live check on real monitors of this machine
+    # 6. 8-direction panel resize geometry & bounds clamping (including secondary monitor)
+    $rsSE = Compute-ResizedPanelRectDip 2400 200 390 666 "SouthEast" 110 84 $waRight
+    Assert-True ($rsSE.X -eq 2400 -and $rsSE.Y -eq 200 -and $rsSE.W -eq 500 -and $rsSE.H -eq 750) "Resize(SE): got ($($rsSE.X),$($rsSE.Y),$($rsSE.W)x$($rsSE.H))"
+
+    # NorthWest shrink past minimum (320x320) must keep right/bottom edges anchored (no drift!)
+    $rsNWMin = Compute-ResizedPanelRectDip 2400 200 390 666 "NorthWest" 250 500 $waRight
+    Assert-True ($rsNWMin.W -eq 320 -and $rsNWMin.H -eq 320) "Resize(NW-min): expected 320x320 got $($rsNWMin.W)x$($rsNWMin.H)"
+    Assert-True (($rsNWMin.X + $rsNWMin.W) -eq 2790 -and ($rsNWMin.Y + $rsNWMin.H) -eq 866) "Resize(NW-min): right/bottom anchor drifted ($($rsNWMin.X + $rsNWMin.W),$($rsNWMin.Y + $rsNWMin.H))"
+
+    # East/West/North/South/NE/SW single-axis & diagonal checks
+    $rsW = Compute-ResizedPanelRectDip 2400 200 390 666 "West" -90 40 $waRight
+    Assert-True ($rsW.X -eq 2310 -and $rsW.W -eq 480 -and $rsW.Y -eq 200 -and $rsW.H -eq 666) "Resize(W): got ($($rsW.X),$($rsW.Y),$($rsW.W)x$($rsW.H))"
+    $rsN = Compute-ResizedPanelRectDip 2400 200 390 666 "North" 30 -50 $waRight
+    Assert-True ($rsN.Y -eq 150 -and $rsN.H -eq 716 -and $rsN.X -eq 2400 -and $rsN.W -eq 390) "Resize(N): got ($($rsN.X),$($rsN.Y),$($rsN.W)x$($rsN.H))"
+    $rsNE = Compute-ResizedPanelRectDip 2400 200 390 666 "NorthEast" 60 -40 $waRight
+    Assert-True ($rsNE.X -eq 2400 -and $rsNE.Y -eq 160 -and $rsNE.W -eq 450 -and $rsNE.H -eq 706) "Resize(NE): got ($($rsNE.X),$($rsNE.Y),$($rsNE.W)x$($rsNE.H))"
+    $rsSW = Compute-ResizedPanelRectDip 2400 200 390 666 "SouthWest" -50 60 $waRight
+    Assert-True ($rsSW.X -eq 2350 -and $rsSW.Y -eq 200 -and $rsSW.W -eq 440 -and $rsSW.H -eq 726) "Resize(SW): got ($($rsSW.X),$($rsSW.Y),$($rsSW.W)x$($rsSW.H))"
+
+    # Clamp against work area edge & MaxWidth (860)
+    $rsMax = Compute-ResizedPanelRectDip 3200 200 390 666 "SouthEast" 1200 1200 $waRight
+    Assert-True (($rsMax.X + $rsMax.W) -le $waRight.Right -and ($rsMax.Y + $rsMax.H) -le $waRight.Bottom) "Resize(MaxClamp): escaped monitor ($($rsMax.X + $rsMax.W),$($rsMax.Y + $rsMax.H))"
+    Assert-True ($rsMax.W -le 860) "Resize(MaxClamp): W ($($rsMax.W)) exceeded 860"
+
+    # 7. Live check on real monitors of this machine
     if ($realScreens.Count -ge 2) {
         $sec = $realScreens | Where-Object { -not $_.Primary } | Select-Object -First 1
         $midX = $sec.Left + $sec.Width * 0.75
@@ -1021,6 +1245,8 @@ if ($SelfTestPanel) {
     $script:panelWin.Opacity = 0
     $script:testDone = $false
     $script:testResult = "TIMEOUT"
+    $script:testScriptTask = $null
+    $script:testProbeTimer = $null
 
     $script:panelWin.Add_Loaded({
         Start-WebView2Init {
@@ -1033,21 +1259,66 @@ if ($SelfTestPanel) {
             }
             $script:webView.CoreWebView2.Add_NavigationCompleted({
                 param($sender, $navArgs)
-                $script:testResult = "NAV_OK=$($navArgs.IsSuccess) STATUS=$($navArgs.WebErrorStatus) URL=$($sender.Source)"
-                $script:testDone = $true
-                $script:appClosing = $true
-                $script:panelWin.Close()
+                if (-not $navArgs.IsSuccess) {
+                    $script:testResult = "NAV_OK=False STATUS=$($navArgs.WebErrorStatus) URL=$($sender.Source)"
+                    $script:testDone = $true
+                    $script:appClosing = $true
+                    $script:panelWin.Close()
+                    return
+                }
+                # Verify resize handles exist, are visible, and WebView2 postMessage reaches host
+                $js = @'
+(() => {
+  const se = document.querySelector('.resize-se');
+  const rect = se ? se.getBoundingClientRect() : null;
+  const hasHost = Boolean(window.chrome && window.chrome.webview && window.chrome.webview.postMessage);
+  if (hasHost) {
+    window.chrome.webview.postMessage(JSON.stringify({ type: 'start_resize', dir: 'SouthEast' }));
+    window.chrome.webview.postMessage(JSON.stringify({ type: 'end_interaction' }));
+  }
+  return JSON.stringify({
+    hasHost,
+    edgeCount: document.querySelectorAll('.resize-edge[data-resize]').length,
+    seW: rect ? Math.round(rect.width) : 0,
+    seH: rect ? Math.round(rect.height) : 0
+  });
+})()
+'@
+                $script:testNavSummary = "NAV_OK=True STATUS=$($navArgs.WebErrorStatus) URL=$($sender.Source)"
+                $script:testScriptTask = $script:webView.CoreWebView2.ExecuteScriptAsync($js)
+                $script:testWaitTicks = 0
+                $script:testProbeTimer = New-Object System.Windows.Threading.DispatcherTimer
+                $script:testProbeTimer.Interval = [TimeSpan]::FromMilliseconds(40)
+                $script:testProbeTimer.Add_Tick({
+                    if (-not $script:testScriptTask -or -not $script:testScriptTask.IsCompleted) { return }
+                    $script:testWaitTicks++
+                    if (-not $script:lastResizeMsgDir -and $script:testWaitTicks -lt 15) { return }
+                    $script:testProbeTimer.Stop()
+                    $raw = if ($script:testScriptTask.IsFaulted) { "SCRIPT_ERR" } else { [string]$script:testScriptTask.Result }
+                    $script:testResult = "$($script:testNavSummary) PROBE=$raw HOST_RX_DIR=$($script:lastResizeMsgDir) ERR=$($script:lastWebMsgErr)"
+                    $script:testDone = $true
+                    $script:appClosing = $true
+                    $script:panelWin.Close()
+                })
+                $script:testProbeTimer.Start()
             })
         }
     })
 
     $timeoutTimer = New-Object System.Windows.Threading.DispatcherTimer
-    $timeoutTimer.Interval = [TimeSpan]::FromSeconds(12)
+    $timeoutTimer.Interval = [TimeSpan]::FromSeconds(14)
     $timeoutTimer.Add_Tick({ $timeoutTimer.Stop(); $script:appClosing = $true; $script:panelWin.Close() })
     $timeoutTimer.Start()
     [void]$script:panelWin.ShowDialog()
+    if ($script:testProbeTimer) { try { $script:testProbeTimer.Stop() } catch {} }
+    try {
+        if ($wv2UserDataDir -like "*t3-deskcat-wv2-selftest-*" -and (Test-Path $wv2UserDataDir)) {
+            Remove-Item -Path $wv2UserDataDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
     Write-Host "SELFTEST_PANEL: $script:testResult"
-    if (-not $script:testDone -or -not $script:testResult.StartsWith("NAV_OK=True")) { exit 1 }
+    $passed = $script:testDone -and $script:testResult.StartsWith("NAV_OK=True") -and ($script:lastResizeMsgDir -eq "SouthEast") -and ($script:testResult -match 'edgeCount\\":8') -and ([string]::IsNullOrEmpty($script:lastWebMsgErr))
+    if (-not $passed) { exit 1 }
     exit 0
 }
 
@@ -1065,6 +1336,12 @@ $script:miPin.IsCheckable = $true
 $script:miPin.Add_Click({
     $script:panelPinned = $script:miPin.IsChecked
     try { [void](Invoke-DeskCatApi "set_panel_pinned" @{ pinned = $script:panelPinned }) } catch {}
+    if ($script:webView -and $script:webView.CoreWebView2) {
+        try {
+            $payload = (@{ type = "panel_pinned_changed"; pinned = $script:panelPinned } | ConvertTo-Json -Compress)
+            $script:webView.CoreWebView2.PostWebMessageAsString($payload)
+        } catch {}
+    }
 })
 [void]$ctx.Items.Add($script:miPin)
 
@@ -1337,13 +1614,20 @@ function Update-HudView($data) {
 
     $script:panelPinned = [bool]$s.panelPinned
     if ($script:miPin) { $script:miPin.IsChecked = $script:panelPinned }
+    $prevPanelPos = $script:panelPosition
     $script:panelPosition = if ($s.panelPosition) { [string]$s.panelPosition } else { "pet" }
     $script:panelOpacity = if ($null -ne $s.panelOpacity) { [int]$s.panelOpacity } else { 100 }
+    if ($null -ne $s.mobilePort) {
+        try { Set-ServerPort ([int]$s.mobilePort) } catch {}
+    }
     $script:baseHudOpacity = if ($s.petOpacity -ge 30 -and $s.petOpacity -le 100) { [double]$s.petOpacity / 100.0 } else { 1.0 }
     $script:petIdleFade = [bool]$s.petIdleFade
     $script:petSnapEdge = [bool]$s.petSnapEdge
     Apply-HudOpacity
     if ($darkChanged -or $script:panelWin) { Apply-PanelVisuals }
+    if ($script:panelWin -and $script:panelWin.IsVisible -and $prevPanelPos -ne $script:panelPosition -and $null -eq $script:panelInteraction) {
+        Position-Panel
+    }
 
     # Sync global hotkey and showPet visibility
     Sync-GlobalHotkey ([string]$s.hotkey)
@@ -1420,6 +1704,14 @@ function Update-HudView($data) {
         $script:trayIcon.Text = "T3 DeskCat · 剩餘 $($data.overallScore)%"
     }
     $card.ToolTip = "T3 DeskCat（左鍵彈出面板 · 拖曳移動 · 右鍵選單）"
+    if (-not $isTestMode -and $script:hudStarted) {
+        $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Loaded, [System.Action]{
+            Ensure-HudOnScreen
+            if ($script:panelWin -and $script:panelWin.IsVisible -and $script:panelPosition -eq "pet" -and $null -eq $script:panelInteraction) {
+                Position-Panel
+            }
+        }) | Out-Null
+    }
 }
 
 $script:lastServerRestart = [DateTime]::MinValue
@@ -1531,8 +1823,10 @@ if (-not $isTestMode) {
 
 $window.Add_Closed({
     $script:appClosing = $true
+    Stop-PanelInteraction $false
     $timer.Stop()
     $sigTimer.Stop()
+    if ($script:panelInteractTimer) { try { $script:panelInteractTimer.Stop() } catch {} }
     if (-not $isTestMode -and $script:displayChangedHandler) {
         try { [Microsoft.Win32.SystemEvents]::remove_DisplaySettingsChanged($script:displayChangedHandler) } catch {}
     }

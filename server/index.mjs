@@ -2,7 +2,7 @@
 // Serves the exact built panel/analytics frontend (dist/) on loopback (127.0.0.1)
 // and this PC's Tailscale IPv4 (100.64.0.0/10), sharing %APPDATA%\t3-deskcat\ state.
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, homedir, networkInterfaces, platform } from "node:os";
@@ -27,6 +27,7 @@ const CONFIG_DIR = join(process.env.APPDATA ?? join(homedir(), ".config"), "t3-d
 const SETTINGS_PATH = join(CONFIG_DIR, "settings.json");
 const CACHE_PATH = join(CONFIG_DIR, "quota_cache.json");
 const HISTORY_PATH = join(CONFIG_DIR, "history.json");
+const NOTIFY_STATE_PATH = join(CONFIG_DIR, "notify_state.json");
 const CONTRACT_PATH = join(CONFIG_DIR, "quota_v1.json");
 const LEDGER_PATH = join(CONFIG_DIR, "usage-ledger.json");
 const LOG_PATH = join(CONFIG_DIR, "deskcat-web.log");
@@ -900,6 +901,90 @@ function writeQuotaContract(accounts, discoveredById, cache, now) {
 }
 
 // ============================================================================
+// Persistent NotifyState (JSON-compatible with src-tauri/src/notify_state.rs)
+// ============================================================================
+
+const QUIET_BACKLOG_MAX = 30;
+
+class NotifyStateStore {
+  constructor() {
+    this.low_notified = {};
+    this.zero_notified = {};
+    this.prev_effective = {};
+    this.pending_resets = {};
+    this.quiet_backlog = [];
+    this.dirty = false;
+    this._load();
+  }
+
+  _load() {
+    if (!existsSync(NOTIFY_STATE_PATH)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(NOTIFY_STATE_PATH, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        if (parsed.low_notified && typeof parsed.low_notified === "object") this.low_notified = parsed.low_notified;
+        if (parsed.zero_notified && typeof parsed.zero_notified === "object") this.zero_notified = parsed.zero_notified;
+        if (parsed.prev_effective && typeof parsed.prev_effective === "object") this.prev_effective = parsed.prev_effective;
+        if (parsed.pending_resets && typeof parsed.pending_resets === "object") this.pending_resets = parsed.pending_resets;
+        if (Array.isArray(parsed.quiet_backlog)) this.quiet_backlog = parsed.quiet_backlog;
+      }
+    } catch {}
+  }
+
+  save() {
+    if (!this.dirty) return;
+    writeJsonAtomic(NOTIFY_STATE_PATH, {
+      low_notified: this.low_notified,
+      zero_notified: this.zero_notified,
+      prev_effective: this.prev_effective,
+      pending_resets: this.pending_resets,
+      quiet_backlog: this.quiet_backlog,
+    });
+    this.dirty = false;
+  }
+
+  defer(items) {
+    if (!items.length) return;
+    for (const [title, body] of items) {
+      this.quiet_backlog = this.quiet_backlog.filter(([t]) => t !== title);
+      this.quiet_backlog.push([title, body]);
+    }
+    if (this.quiet_backlog.length > QUIET_BACKLOG_MAX) {
+      this.quiet_backlog = this.quiet_backlog.slice(this.quiet_backlog.length - QUIET_BACKLOG_MAX);
+    }
+    this.dirty = true;
+  }
+
+  takeBacklogSummary() {
+    if (!this.quiet_backlog.length) return null;
+    const items = this.quiet_backlog;
+    this.quiet_backlog = [];
+    this.dirty = true;
+    if (items.length === 1) {
+      const [t, b] = items[0];
+      return [`🌙 勿擾期間：${t}`, b];
+    }
+    const stripEmoji = (s) => {
+      const sp = String(s).indexOf(" ");
+      if (sp > 0 && !/[A-Za-z0-9]/.test(String(s).slice(0, sp))) return String(s).slice(sp + 1);
+      return String(s);
+    };
+    const lines = [];
+    let len = 0;
+    for (const [t] of items) {
+      const line = stripEmoji(t);
+      if (len + line.length > 180) {
+        lines.push(`…等 ${items.length} 則`);
+        break;
+      }
+      lines.push(line);
+      len += line.length;
+    }
+    return [`🌙 勿擾期間有 ${items.length} 則通知`, lines.join("\n")];
+  }
+}
+
+// ============================================================================
 // App runtime & refresh engine
 // ============================================================================
 
@@ -907,13 +992,12 @@ const state = {
   settings: loadSettings(),
   cache: new QuotaCache(),
   history: new HistoryStore(),
+  notifyState: new NotifyStateStore(),
   ledger: new UsageLedger(LEDGER_PATH),
   credStamps: new Map(),
   discovered: [],
   activeAccountId: null,
   hotkeyError: null,
-  lowAlerted: new Set(),
-  lowWindows: new Set(),
   snapshot: null,
   usageToday: {},
   lastUsageScan: 0,
@@ -986,37 +1070,102 @@ function sendDesktopNotification(title, body) {
   }
 }
 
-function evaluateNotifications(accounts) {
+function evaluateNotifications(accounts, now = nowSec()) {
   const s = state.settings;
-  if (inQuietHours(s)) return;
+  const ns = state.notifyState;
+  const pendingAlerts = [];
+  const nameById = new Map(accounts.map((a) => [a.id, displayName(s, a)]));
+
   for (const acc of accounts) {
     if (isHidden(s, acc.id) || acc.status !== "ok") continue;
     const name = displayName(s, acc);
     const danger = Number(s.accountPrefs?.[acc.id]?.notifyThreshold ?? s.sleepingThreshold ?? 20);
+    const eff = Math.max(0, Math.min(100, Number(acc.effectiveRemaining ?? 0)));
+
+    if (ns.prev_effective[acc.id] !== eff) {
+      ns.prev_effective[acc.id] = eff;
+      ns.dirty = true;
+    }
+
     if (s.notifyEnabled !== false) {
-      if (acc.effectiveRemaining < danger) {
-        if (!state.lowAlerted.has(acc.id)) {
-          state.lowAlerted.add(acc.id);
-          sendDesktopNotification("T3 DeskCat 額度偏低", `${name} 剩餘 ${acc.effectiveRemaining}%（低於危險線 ${danger}%）`);
+      if (eff <= 0) {
+        if (!ns.zero_notified[acc.id]) {
+          ns.zero_notified[acc.id] = true;
+          ns.low_notified[acc.id] = true;
+          ns.dirty = true;
+          pendingAlerts.push([`⚠️ ${name} 額度已用盡`, `${name} 目前剩餘 0%，建議切換其他帳號`]);
         }
-      } else if (acc.effectiveRemaining >= danger + 5) {
-        state.lowAlerted.delete(acc.id);
+      } else {
+        if (ns.zero_notified[acc.id]) {
+          ns.zero_notified[acc.id] = false;
+          ns.dirty = true;
+        }
+        if (eff < danger) {
+          if (!ns.low_notified[acc.id]) {
+            ns.low_notified[acc.id] = true;
+            ns.dirty = true;
+            pendingAlerts.push([`⚠️ ${name} 額度偏低`, `${name} 剩餘 ${eff}%（低於危險線 ${danger}%）`]);
+          }
+        } else if (eff >= danger + 5 && ns.low_notified[acc.id]) {
+          ns.low_notified[acc.id] = false;
+          ns.dirty = true;
+        }
       }
     }
-    if (s.notifyOnReset === true) {
+
+    if (s.notifyOnReset !== false) {
       for (const w of acc.primaryWindows ?? []) {
         if (w.label.includes(" ")) continue;
         const key = `${acc.id}|${w.label}`;
-        if (w.remainingPercent < 50) {
-          state.lowWindows.add(key);
-        } else if (w.remainingPercent >= 95 && state.lowWindows.has(key)) {
-          state.lowWindows.delete(key);
-          const lbl = w.label === "Wk" ? "每週" : w.label;
-          sendDesktopNotification("T3 DeskCat 額度已重設", `${name} 的 ${lbl} 額度已恢復至 ${w.remainingPercent}%`);
+        if (w.remainingPercent < 50 && w.resetAt != null && w.resetAt > now) {
+          const cur = ns.pending_resets[key];
+          if (!cur || cur[0] !== w.resetAt) {
+            ns.pending_resets[key] = [w.resetAt, acc.id, w.label];
+            ns.dirty = true;
+          }
+        } else if (w.remainingPercent >= 95 && Object.prototype.hasOwnProperty.call(ns.pending_resets, key)) {
+          delete ns.pending_resets[key];
+          ns.dirty = true;
+          const lbl = w.label === "Wk" ? "每週" : w.label === "5h" ? "5 小時" : w.label;
+          pendingAlerts.push([`✨ ${name} 的 ${lbl} 額度已重設`, `${name} 的 ${lbl} 限制已恢復至 ${w.remainingPercent}%`]);
         }
       }
     }
   }
+
+  // Fire resets whose scheduled resetAt timestamp has passed
+  if (s.notifyOnReset !== false) {
+    for (const [key, entry] of Object.entries(ns.pending_resets)) {
+      if (!Array.isArray(entry) || entry.length < 3) continue;
+      const [resetAt, accId, label] = entry;
+      if (Number(resetAt) <= now) {
+        delete ns.pending_resets[key];
+        ns.dirty = true;
+        if (!isHidden(s, accId)) {
+          const name = nameById.get(accId) ?? accId;
+          const lbl = label === "Wk" ? "每週" : label === "5h" ? "5 小時" : label;
+          pendingAlerts.push([`✨ ${name} 的 ${lbl} 額度已重設`, `${name} 的 ${lbl} 限制已重設，可以繼續使用`]);
+        }
+      }
+    }
+  } else {
+    if (Object.keys(ns.pending_resets).length > 0) {
+      ns.pending_resets = {};
+      ns.dirty = true;
+    }
+  }
+
+  if (inQuietHours(s)) {
+    ns.defer(pendingAlerts);
+  } else {
+    const summary = ns.takeBacklogSummary();
+    if (summary) sendDesktopNotification(summary[0], summary[1]);
+    for (const [title, body] of pendingAlerts) {
+      sendDesktopNotification(title, body);
+    }
+  }
+
+  ns.save();
 }
 
 function syncAutostartShortcut(enabled) {
@@ -1076,12 +1225,18 @@ function pickLocalFolder() {
     "$d.ShowNewFolderButton = $false",
     "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.SelectedPath }",
   ].join("; ");
-  const out = execFileSync("powershell.exe", ["-STA", "-NoProfile", "-Command", ps], {
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: 120_000,
-  }).trim();
-  return out || null;
+  return new Promise((resolveFolder, rejectFolder) => {
+    execFile(
+      "powershell.exe",
+      ["-STA", "-NoProfile", "-Command", ps],
+      { encoding: "utf8", windowsHide: true, timeout: 120_000 },
+      (err, stdout) => {
+        if (err) return rejectFolder(err);
+        const out = String(stdout ?? "").trim();
+        resolveFolder(out || null);
+      },
+    );
+  });
 }
 
 function launchAddAccountLogin(provider, name) {
@@ -1126,10 +1281,10 @@ function launchAddAccountLogin(provider, name) {
 function buildDiagnosticsText() {
   const ts = getTailscaleState();
   const tsIp = getTailscaleIp();
-  const port = state.settings.mobilePort || 8765;
+  const activePort = currentPort;
   const mobileDesc = state.settings.mobileEnabled === false
     ? "off"
-    : (tsIp ? `http://${tsIp}:${port}` : `http://127.0.0.1:${port} (no Tailscale)`);
+    : (tsIp ? `http://${tsIp}:${activePort}` : `http://127.0.0.1:${activePort} (no Tailscale)`);
   const lines = [
     `T3 DeskCat 0.2.0 (Web Edition · node ${process.version})`,
     `OS: ${platform()} ${arch()}`,
@@ -1407,7 +1562,7 @@ async function _doRefresh(reason) {
   state.history.save();
   writeQuotaContract(accounts, discoveredById, state.cache, doneTs);
   state.activeAccountId = detectActiveAccountId(discovered, doneTs);
-  evaluateNotifications(accounts);
+  evaluateNotifications(accounts, doneTs);
 
   state.snapshot = buildSnapshot(accounts, doneTs);
   return state.snapshot;
@@ -1520,9 +1675,8 @@ async function handleInvoke(cmd, args, ctx = {}) {
       return { url: null, error: null };
     }
     const ts = getTailscaleIp();
-    const port = state.settings.mobilePort || 8765;
     return {
-      url: ts ? `http://${ts}:${port}` : null,
+      url: ts ? `http://${ts}:${currentPort}` : null,
       error: ts ? null : "找不到 Tailscale：請確認已安裝並登入 Tailscale",
     };
   }
@@ -1554,7 +1708,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
   }
   if (cmd === "pick_folder") {
     requireLoopback();
-    return pickLocalFolder();
+    return await pickLocalFolder();
   }
   if (cmd === "add_account_login") {
     requireLoopback();
@@ -1635,6 +1789,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
     }
     const prevAutostart = Boolean(state.settings.launchAtStartup);
     const prevMobile = state.settings.mobileEnabled !== false;
+    const prevPort = validPort(state.settings.mobilePort, currentPort);
     const merged = { ...state.settings, ...next };
     if (!isLoopback) {
       for (const k of DESKTOP_ONLY_KEYS) {
@@ -1643,6 +1798,9 @@ async function handleInvoke(cmd, args, ctx = {}) {
         }
       }
     }
+    if (Object.prototype.hasOwnProperty.call(merged, "mobilePort")) {
+      merged.mobilePort = validPort(merged.mobilePort, prevPort);
+    }
     state.settings = merged;
     setPriceOverrides(merged.modelPrices);
     writeJsonAtomic(SETTINGS_PATH, merged, true);
@@ -1650,7 +1808,12 @@ async function handleInvoke(cmd, args, ctx = {}) {
       if (Boolean(merged.launchAtStartup) !== prevAutostart) {
         syncAutostartShortcut(Boolean(merged.launchAtStartup));
       }
-      if ((merged.mobileEnabled !== false) !== prevMobile) {
+      const nextPort = validPort(merged.mobilePort, currentPort);
+      if (nextPort !== currentPort && !process.env.DESKCAT_PORT) {
+        setTimeout(() => {
+          void rebindListeners(nextPort);
+        }, 60);
+      } else if ((merged.mobileEnabled !== false) !== prevMobile) {
         syncTailscaleListener();
       }
     }
@@ -1731,54 +1894,106 @@ async function handleRequest(req, res) {
 }
 
 // ============================================================================
-// Multi-interface listener supervisor (127.0.0.1 + Tailscale IP)
+// Multi-interface listener supervisor (127.0.0.1 + Tailscale IP, hot-rebindable)
 // ============================================================================
 
-const port = Number(process.env.DESKCAT_PORT || state.settings.mobilePort || 8765);
-const localServer = createServer(handleRequest);
+function validPort(val, fallback = 8765) {
+  const n = Math.trunc(Number(val));
+  return Number.isFinite(n) && n >= 1024 && n <= 65535 ? n : fallback;
+}
+
+let currentPort = validPort(process.env.DESKCAT_PORT || state.settings.mobilePort, 8765);
+let localServer = null;
 let tsServer = null;
 let boundTsIp = null;
+let boundTsPort = null;
+let rebinding = false;
+
+function listenOn(host, targetPort) {
+  return new Promise((resolveListen, rejectListen) => {
+    const srv = createServer(handleRequest);
+    const onErr = (err) => {
+      try { srv.close(); } catch {}
+      rejectListen(err);
+    };
+    srv.once("error", onErr);
+    srv.listen(targetPort, host, () => {
+      srv.removeListener("error", onErr);
+      resolveListen(srv);
+    });
+  });
+}
 
 function syncTailscaleListener() {
   const wantIp = state.settings.mobileEnabled === false ? null : getTailscaleIp();
-  if (wantIp === boundTsIp) return;
+  if (wantIp === boundTsIp && (wantIp === null || boundTsPort === currentPort)) return;
   if (tsServer) {
     try { tsServer.close(); } catch {}
     tsServer = null;
     boundTsIp = null;
+    boundTsPort = null;
   }
   if (!wantIp) return;
+  const targetPort = currentPort;
   const srv = createServer(handleRequest);
   srv.on("error", (err) => {
-    logLine(`tailscale listener (${wantIp}:${port}) error: ${err.message}`);
-    if (tsServer === srv) { tsServer = null; boundTsIp = null; }
+    logLine(`tailscale listener (${wantIp}:${targetPort}) error: ${err.message}`);
+    if (tsServer === srv) { tsServer = null; boundTsIp = null; boundTsPort = null; }
   });
-  srv.listen(port, wantIp, () => {
+  srv.listen(targetPort, wantIp, () => {
     tsServer = srv;
     boundTsIp = wantIp;
-    logLine(`listening on http://${wantIp}:${port} (Tailscale)`);
+    boundTsPort = targetPort;
+    logLine(`listening on http://${wantIp}:${targetPort} (Tailscale)`);
   });
+}
+
+async function rebindListeners(nextPort) {
+  const target = validPort(nextPort, currentPort);
+  if (target === currentPort || rebinding) return false;
+  rebinding = true;
+  try {
+    const nextLocal = await listenOn("127.0.0.1", target);
+    const prevLocal = localServer;
+    const prevPort = currentPort;
+    localServer = nextLocal;
+    currentPort = target;
+    logLine(`hot-rebound loopback listener http://127.0.0.1:${prevPort} -> http://127.0.0.1:${target}`);
+    if (prevLocal) {
+      try { prevLocal.close(); } catch {}
+    }
+    syncTailscaleListener();
+    return true;
+  } catch (err) {
+    logLine(`hot-rebind to port ${target} failed (keeping ${currentPort}): ${err.message}`);
+    return false;
+  } finally {
+    rebinding = false;
+  }
 }
 
 async function main() {
   mkdirSync(CONFIG_DIR, { recursive: true });
   writeFileSync(PID_PATH, String(process.pid), "utf8");
-  logLine(`start deskcat-web v0.2.0 node=${process.version} port=${port}`);
+  logLine(`start deskcat-web v0.2.0 node=${process.version} port=${currentPort}`);
 
-  await new Promise((resolveListen, rejectListen) => {
-    localServer.on("error", rejectListen);
-    localServer.listen(port, "127.0.0.1", () => {
-      logLine(`listening on http://127.0.0.1:${port} (loopback)`);
-      resolveListen();
-    });
-  });
+  localServer = await listenOn("127.0.0.1", currentPort);
+  logLine(`listening on http://127.0.0.1:${currentPort} (loopback)`);
+
+  // Ensure Windows Startup shortcut matches launchAtStartup on every launch
+  syncAutostartShortcut(Boolean(state.settings.launchAtStartup));
 
   syncTailscaleListener();
   await runRefresh("startup");
   logLine(`initial refresh complete: ${state.snapshot?.accounts?.length ?? 0} account(s)`);
 
   setInterval(() => {
-    syncTailscaleListener();
+    const cfgPort = validPort(state.settings.mobilePort, currentPort);
+    if (!process.env.DESKCAT_PORT && cfgPort !== currentPort) {
+      void rebindListeners(cfgPort);
+    } else {
+      syncTailscaleListener();
+    }
     void runRefresh("scheduled").catch((e) => logLine(`scheduled refresh error: ${e.message}`));
   }, SCHEDULER_TICK_MS);
 }

@@ -1,7 +1,20 @@
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$settingsPath = Join-Path (Join-Path $env:APPDATA "t3-deskcat") "settings.json"
 $port = 8765
+if ($env:DESKCAT_PORT) {
+    $ep = 0
+    if ([int]::TryParse($env:DESKCAT_PORT, [ref]$ep) -and $ep -ge 1024 -and $ep -le 65535) { $port = $ep }
+} elseif (Test-Path $settingsPath) {
+    try {
+        $s = Get-Content $settingsPath -Raw | ConvertFrom-Json
+        if ($null -ne $s.mobilePort) {
+            $p = [int]$s.mobilePort
+            if ($p -ge 1024 -and $p -le 65535) { $port = $p }
+        }
+    } catch {}
+}
 $url = "http://127.0.0.1:$port"
 
 function Test-PortOpen {
@@ -18,8 +31,9 @@ function Test-PortOpen {
 }
 
 if (-not (Test-PortOpen)) {
-    Start-Process -FilePath "node" `
-        -ArgumentList "server/index.mjs" `
+    $conhost = Join-Path $env:SystemRoot "System32\conhost.exe"
+    Start-Process -FilePath $conhost `
+        -ArgumentList "--headless node server/index.mjs" `
         -WorkingDirectory $repoRoot `
         -WindowStyle Hidden
 

@@ -1802,10 +1802,18 @@ if (isTauri) {
     });
   });
 } else if (hasWebViewHost) {
+  let hostInteracting = false;
+  const endHostInteraction = () => {
+    if (!hostInteracting) return;
+    hostInteracting = false;
+    postHostMessage({ type: "end_interaction" });
+  };
   document.querySelectorAll<HTMLElement>(".resize-edge[data-resize]").forEach((el) => {
     el.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
       e.preventDefault();
+      e.stopPropagation();
+      hostInteracting = true;
       postHostMessage({ type: "start_resize", dir: el.dataset.resize ?? "SouthEast" });
     });
   });
@@ -1813,10 +1821,31 @@ if (isTauri) {
     el.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
       const target = e.target as HTMLElement;
-      if (target.closest("button, input, select, a, .segmented")) return;
+      if (target.closest("button, input, select, a, .segmented, .resize-edge")) return;
       e.preventDefault();
+      e.stopPropagation();
+      hostInteracting = true;
       postHostMessage({ type: "start_drag" });
     });
+  });
+  window.addEventListener("pointerup", endHostInteraction, true);
+  window.addEventListener("pointercancel", endHostInteraction, true);
+
+  const wv = (window as unknown as {
+    chrome?: { webview?: { addEventListener?: (ev: string, fn: (e: { data?: unknown }) => void) => void } };
+  }).chrome?.webview;
+  wv?.addEventListener?.("message", (ev) => {
+    try {
+      const msg = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data;
+      if (msg && msg.type === "panel_pinned_changed") {
+        pinned = Boolean(msg.pinned);
+        btnPin.classList.toggle("active", pinned);
+        btnPin.title = pinned ? t("已釘選常駐（點此恢復自動收合）") : t("釘選為桌面常駐視窗");
+        if (currentSettings) currentSettings = { ...currentSettings, panelPinned: pinned };
+      }
+    } catch {
+      // ignore malformed host message
+    }
   });
 }
 
