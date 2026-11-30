@@ -1410,6 +1410,25 @@ html.remote .grip {
   text-decoration: underline;
 }
 
+.link-btn.danger {
+  color: var(--bad-ink);
+  font-weight: 500;
+}
+
+.acc-remove-row > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ignored-row {
+  gap: 10px;
+}
+
+.ignored-row .row-main {
+  min-width: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

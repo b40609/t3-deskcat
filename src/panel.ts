@@ -113,6 +113,8 @@ const btnHotkey = $<HTMLButtonElement>("btn-hotkey");
 const btnHotkeyClear = $<HTMLButtonElement>("btn-hotkey-clear");
 const hotkeyHint = $("hotkey-hint");
 const accSettingsEl = $("acc-settings");
+const secIgnoredAccounts = $("sec-ignored-accounts");
+const ignoredAccountsList = $("ignored-accounts-list");
 const inpNotifyReset = $<HTMLInputElement>("inp-notify-reset");
 const inpQuiet = $<HTMLInputElement>("inp-quiet");
 const rowQuietTimes = $("row-quiet-times");
@@ -273,7 +275,7 @@ function displayOrder(list: AccountQuota[], snap: DashboardSnapshot): AccountQuo
 
 const PROVIDERS: { kind: ProviderKind; label: string; color: string }[] = [
   { kind: "claude", label: "Claude", color: "var(--claude)" },
-  { kind: "antigravity", label: "Antigravity", color: "var(--ag)" },
+  { kind: "antigravity", label: "Gemini", color: "var(--ag)" },
   { kind: "codex", label: "ChatGPT", color: "var(--codex)" },
 ];
 
@@ -594,7 +596,7 @@ function accountNameTitle(acc: AccountQuota): string {
   return acc.status === "idle" && acc.error ? `${base}\n${acc.error}` : base;
 }
 
-function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, dupNames: Set<string>): string {
+function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?: Set<string>): string {
   const showExtra = snap.settings.showAntigravityExtra;
   const isStale = acc.status === "stale";
   const isCooldown = acc.status === "cooldown";
@@ -605,10 +607,7 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, dupNames: 
   const hasIdleData = isIdle && acc.primaryWindows.length > 0;
   const isExpiredLastKnown = isExpired && acc.primaryWindows.length > 0;
   const isErr = acc.status !== "ok" && !isStale && !isCooldown && !isExpiredLastKnown && !isIdle;
-  const nameKey = displayName(acc).trim().toLowerCase();
-  const provChip = dupNames.has(nameKey)
-    ? `<span class="prov-chip ${acc.provider}">${providerBadgeLabel(acc.provider)}</span>`
-    : "";
+  const provChip = `<span class="prov-chip ${acc.provider}">${providerBadgeLabel(acc.provider)}</span>`;
   const plan = acc.plan ? `<span class="plan">${escapeHtml(acc.plan)}</span>` : "";
   const extras = forecastHtml(snap.forecasts?.[acc.id], acc.provider) + usageHtml(snap.usageToday?.[acc.id]);
 
@@ -791,7 +790,7 @@ function exhaustedChip(acc: AccountQuota, wins: AccountQuota["primaryWindows"]):
   return `<span class="exhausted-chip" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
 }
 
-function renderDenseAccountRow(acc: AccountQuota, snap: DashboardSnapshot, dupNames: Set<string>): string {
+function renderDenseAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?: Set<string>): string {
   const showExtra = snap.settings.showAntigravityExtra;
   const isStale = acc.status === "stale";
   const isCooldown = acc.status === "cooldown";
@@ -802,9 +801,8 @@ function renderDenseAccountRow(acc: AccountQuota, snap: DashboardSnapshot, dupNa
   const isErr = acc.status !== "ok" && !isStale && !isCooldown && !isExpiredLastKnown && !isIdle;
   // Out of quota (same rule as the "out of quota" sort tier): keep full brightness and show an explicit pill.
   const isExhausted = !isErr && !isCooldown && acc.primaryWindows.length > 0 && acc.effectiveRemaining <= 0;
-  const nameKey = displayName(acc).trim().toLowerCase();
   const provChip =
-    dupNames.has(nameKey) && providerFilter === "all"
+    providerFilter === "all"
       ? `<span class="prov-chip ${acc.provider}">${providerBadgeLabel(acc.provider)}</span>`
       : "";
 
@@ -893,7 +891,7 @@ function renderIosRing(
     </div>`;
 }
 
-function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, dupNames: Set<string>): string {
+function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?: Set<string>): string {
   const showExtra = snap.settings.showAntigravityExtra;
   const showUsed = (cfg().usageDisplay ?? "used") === "used";
   const isStale = acc.status === "stale";
@@ -903,9 +901,8 @@ function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, dupName
   const hasIdleData = isIdle && acc.primaryWindows.length > 0;
   const isExpiredLastKnown = isExpired && acc.primaryWindows.length > 0;
   const isErr = acc.status !== "ok" && !isStale && !isCooldown && !isExpiredLastKnown && !isIdle;
-  const nameKey = displayName(acc).trim().toLowerCase();
   const provChip =
-    dupNames.has(nameKey) && providerFilter === "all"
+    providerFilter === "all"
       ? `<span class="prov-chip ${acc.provider}">${providerBadgeLabel(acc.provider)}</span>`
       : "";
   const costChip = denseUsageChip(snap.usageToday?.[acc.id]);
@@ -989,7 +986,7 @@ function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, dupName
 function renderGlassAccountCard(
   acc: AccountQuota,
   snap: DashboardSnapshot,
-  dupNames: Set<string>,
+  _dupNames: Set<string>,
   wide: boolean,
 ): string {
   const showExtra = snap.settings.showAntigravityExtra;
@@ -1001,9 +998,8 @@ function renderGlassAccountCard(
   const hasIdleData = isIdle && acc.primaryWindows.length > 0;
   const isExpiredLastKnown = isExpired && acc.primaryWindows.length > 0;
   const isErr = acc.status !== "ok" && !isStale && !isCooldown && !isExpiredLastKnown && !isIdle;
-  const nameKey = displayName(acc).trim().toLowerCase();
   const provChip =
-    dupNames.has(nameKey) && providerFilter === "all"
+    providerFilter === "all"
       ? `<span class="prov-chip ${acc.provider}">${providerBadgeLabel(acc.provider)}</span>`
       : "";
   const costChip = denseUsageChip(snap.usageToday?.[acc.id]);
@@ -1169,7 +1165,7 @@ function renderAccounts(snap: DashboardSnapshot) {
     secAccounts.classList.remove("hidden");
     secExpired.classList.add("hidden");
     accountsSection.className = "list";
-    accountsSection.innerHTML = `<div class="empty">${t("尚未找到 Claude / Antigravity / ChatGPT 的登入憑證")}</div>`;
+    accountsSection.innerHTML = `<div class="empty">${t("尚未找到 Claude / Gemini / ChatGPT 的登入憑證")}</div>`;
     return;
   }
   if (visible.length === 0) {
@@ -1467,7 +1463,7 @@ function syncSettingsForm(s: AppSettings) {
     detailMode === "compact"
       ? t("精簡：每個帳號只顯示最吃緊的 1 條額度（5 小時或每週中剩餘最低者）")
       : detailMode === "all"
-        ? t("全部：顯示主要額度，外加 Antigravity 次要池（Claude/GPT 共用池、Argon）")
+        ? t("全部：顯示主要額度，外加 Gemini 次要池（Claude/GPT 共用池、Argon）")
         : t("標準：顯示每個帳號的主要額度（5 小時、每週及單模型限制）");
   inpShowForecast.checked = s.showForecast !== false;
   inpShowUsage.checked = s.showUsageStats === true;
@@ -1481,6 +1477,7 @@ function syncSettingsForm(s: AppSettings) {
   if (document.activeElement !== inpQuietStart) inpQuietStart.value = minToTime(s.quietStartMin ?? 23 * 60);
   if (document.activeElement !== inpQuietEnd) inpQuietEnd.value = minToTime(s.quietEndMin ?? 9 * 60);
   if (currentSnapshot) renderAccountSettings(currentSnapshot.accounts);
+  renderIgnoredAccounts();
 
   inpShowPicks.checked = s.showPicks !== false;
   const showPicks = s.showPicks !== false;
@@ -1568,6 +1565,7 @@ function accSettingRow(acc: AccountQuota): string {
         <div class="row"><span>${t("顯示名稱")}</span><input class="text-input" data-f="alias" maxlength="40" placeholder="${escapeHtml(acc.name)}" value="${escapeHtml(p.alias ?? "")}" /></div>
         <div class="row"><span>${t("危險線")}</span><select class="select" data-f="th">${thOpts}</select></div>
         <div class="row"><span>${t("頭像")}</span><span class="av-actions">${p.avatar ? `<button class="link-btn" data-act="av-clear">${t("還原預設")}</button>` : ""}<label class="link-btn">${t("選擇圖片")}<input type="file" accept="image/*" class="hidden-file-input" data-f="avatar" /></label></span></div>
+        <div class="row acc-remove-row desktop-only"><span><span>${t("從 DeskCat 移除")}</span><small class="row-hint">${t("僅從清單忽略，不刪除本機登入檔")}</small></span><button type="button" class="link-btn danger" data-act="ignore">${t("移除")}</button></div>
       </div>`
     : "";
   return `
@@ -2104,7 +2102,10 @@ function showTab(name: string) {
   });
   document.querySelectorAll<HTMLElement>(".pane").forEach((p) => p.classList.toggle("hidden", p.dataset.pane !== name));
   settingsScroll.scrollTop = 0;
-  if (name === "accounts") void loadSources();
+  if (name === "accounts") {
+    void loadSources();
+    void loadIgnoredAccounts();
+  }
 }
 document.querySelectorAll<HTMLElement>(".tab").forEach((t) =>
   t.addEventListener("click", () => showTab(t.dataset.tab ?? "general")),
@@ -2133,7 +2134,69 @@ async function loadSources() {
   }
   accSettingsSig = "";
   if (currentSnapshot) renderAccountSettings(currentSnapshot.accounts);
+  renderIgnoredAccounts();
 }
+
+interface IgnoredAccountMeta {
+  id: string;
+  provider: ProviderKind;
+  name: string;
+  source: string | null;
+}
+let ignoredMetaById: Record<string, IgnoredAccountMeta> = {};
+
+function renderIgnoredAccounts() {
+  const ids = cfg().ignoredAccounts ?? [];
+  secIgnoredAccounts.classList.toggle("hidden", isRemote || ids.length === 0);
+  if (isRemote || ids.length === 0) {
+    ignoredAccountsList.innerHTML = "";
+    return;
+  }
+  ignoredAccountsList.innerHTML = ids
+    .map((id) => {
+      const meta = ignoredMetaById[id];
+      const prov: ProviderKind =
+        meta?.provider ?? (id.startsWith("codex:") ? "codex" : id.startsWith("ag:") ? "antigravity" : "claude");
+      const name = meta?.name ?? prefOf(id).alias?.trim() ?? id.replace(/^[^:]+:/, "");
+      const src = meta?.source ?? accountSources[id];
+      return `
+        <div class="row ignored-row" data-restore-id="${escapeHtml(id)}">
+          ${avatarHtml(id, prov)}
+          <div class="row-main">
+            <div class="row-title"><span class="name">${escapeHtml(name)}</span></div>
+            <span class="row-sub">${escapeHtml(providerLabel(prov))}${src ? ` · ${escapeHtml(sourceLabel(src))}` : ""}</span>
+          </div>
+          <button type="button" class="link-btn" data-act="restore">${t("還原")}</button>
+        </div>`;
+    })
+    .join("");
+}
+
+async function loadIgnoredAccounts() {
+  if (isRemote) return;
+  try {
+    const list = await invoke<IgnoredAccountMeta[]>("ignored_accounts");
+    if (Array.isArray(list)) {
+      ignoredMetaById = Object.fromEntries(list.map((x) => [x.id, x]));
+    }
+  } catch {
+    // fallback to id-derived labels
+  }
+  renderIgnoredAccounts();
+}
+
+ignoredAccountsList.addEventListener("click", (e) => {
+  const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-act='restore']");
+  if (!btn) return;
+  const id = btn.closest<HTMLElement>("[data-restore-id]")?.dataset.restoreId;
+  if (!id) return;
+  const nextIgnored = (cfg().ignoredAccounts ?? []).filter((x) => x !== id);
+  commitSettings({ ignoredAccounts: nextIgnored }, true);
+  window.setTimeout(() => {
+    void loadSources();
+    void loadIgnoredAccounts();
+  }, 350);
+});
 
 const dirList = $("dir-list");
 let dirSig = "";
@@ -2482,6 +2545,33 @@ accSettingsEl.addEventListener("click", (e) => {
   const clear = target.closest<HTMLElement>("[data-act='av-clear']");
   if (clear) {
     setPref(clear.closest<HTMLElement>(".acc-set")!.dataset.id!, { avatar: null });
+    return;
+  }
+  const ignoreBtn = target.closest<HTMLElement>("[data-act='ignore']");
+  if (ignoreBtn) {
+    const id = ignoreBtn.closest<HTMLElement>(".acc-set")!.dataset.id!;
+    const s = cfg();
+    const nextIgnored = Array.from(new Set([...(s.ignoredAccounts ?? []), id]));
+    const nextOrder = (s.accountOrder ?? []).filter((x) => x !== id);
+    const nextPicksPin = (s.picksPinnedIds ?? []).filter((x) => x !== id);
+    const nextHudPin = (s.hudPinnedIds ?? []).filter((x) => x !== id);
+    if (expandedAcc === id) expandedAcc = null;
+    if (currentSnapshot) {
+      currentSnapshot = {
+        ...currentSnapshot,
+        accounts: currentSnapshot.accounts.filter((a) => a.id !== id),
+      };
+    }
+    commitSettings(
+      {
+        ignoredAccounts: nextIgnored,
+        accountOrder: nextOrder,
+        picksPinnedIds: nextPicksPin,
+        hudPinnedIds: nextHudPin,
+      },
+      true,
+    );
+    void loadIgnoredAccounts();
     return;
   }
   const head = target.closest<HTMLElement>("[data-act='toggle']");

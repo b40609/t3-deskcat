@@ -244,6 +244,9 @@ pub struct AppSettings {
     /// Display order of account ids (unknown ids go last).
     #[serde(default)]
     pub account_order: Vec<String>,
+    /// Account ids ignored/removed from DeskCat (read-only: never deletes credential files).
+    #[serde(default)]
+    pub ignored_accounts: Vec<String>,
 
     // ---- Notifications
     /// Notify when a used-up window resets.
@@ -464,6 +467,7 @@ impl Default for AppSettings {
             pet_effects: true,
             account_prefs: HashMap::new(),
             account_order: Vec::new(),
+            ignored_accounts: Vec::new(),
             notify_on_reset: true,
             quiet_hours_enabled: false,
             quiet_start_min: default_quiet_start(),

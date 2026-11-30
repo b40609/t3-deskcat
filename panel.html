@@ -140,7 +140,7 @@
               <div class="an-prices" id="an-prices"></div>
             </details>
 
-            <p class="an-foot" data-i18n>費用是照 API 牌價換算的等值金額，訂閱方案實際不會這樣收費。資料只來自這台電腦上的 Claude Code、Antigravity 與 Codex 紀錄，保留 90 天</p>
+            <p class="an-foot" data-i18n>費用是照 API 牌價換算的等值金額，訂閱方案實際不會這樣收費。資料只來自這台電腦上的 Claude Code、Gemini 與 Codex 紀錄，保留 90 天</p>
           </div>
         </section>
 
@@ -233,6 +233,11 @@
                 </div>
                 <div class="group-footer" data-i18n>拖曳排序，點眼睛切換顯示，點帳號展開編輯</div>
               </section>
+              <section class="group hidden desktop-only" id="sec-ignored-accounts">
+                <div class="group-header" data-i18n>已移除的帳號</div>
+                <div class="list" id="ignored-accounts-list"></div>
+                <div class="group-footer" data-i18n>這些帳號僅從 DeskCat 清單忽略，未刪除本機登入檔，可隨時還原</div>
+              </section>
             </div>
 
             <!-- ===== 面板 ===== -->
@@ -277,7 +282,7 @@
                     <div class="segmented" id="seg-acc-detail">
                       <button data-value="compact" class="seg-btn" data-i18n data-i18n-attr="title" title="精簡：每個帳號只顯示最吃緊的 1 條額度（5 小時或每週中剩餘最低者）">精簡</button>
                       <button data-value="standard" class="seg-btn" data-i18n data-i18n-attr="title" title="標準：顯示每個帳號的主要額度（5 小時、每週及單模型限制）">標準</button>
-                      <button data-value="all" class="seg-btn" data-i18n data-i18n-attr="title" title="全部：顯示主要額度，外加 Antigravity 次要池（Claude/GPT 共用池、Argon）">全部</button>
+                      <button data-value="all" class="seg-btn" data-i18n data-i18n-attr="title" title="全部：顯示主要額度，外加 Gemini 次要池（Claude/GPT 共用池、Argon）">全部</button>
                     </div>
                   </div>
                 </div>
@@ -578,7 +583,7 @@
                   <button class="row row-button" id="btn-add-dir" data-i18n>新增資料夾</button>
                   <button class="row row-button" id="btn-rescan" data-i18n>重新掃描帳號</button>
                 </div>
-                <div class="group-footer" data-i18n>會自動找 Claude Code、Codex、Antigravity 的登入。帳號放在其他位置（例如設了 CLAUDE_CONFIG_DIR）時，才需要新增資料夾</div>
+                <div class="group-footer" data-i18n>會自動找 Claude Code、Codex、Gemini 的登入。帳號放在其他位置（例如設了 CLAUDE_CONFIG_DIR）時，才需要新增資料夾</div>
               </section>
               <section class="group desktop-only">
                 <div class="group-header" data-i18n>診斷</div>
@@ -597,7 +602,7 @@
                 <div class="provider-picker" id="provider-picker">
                   <button class="provider-btn" data-provider="claude"><span class="p-icon claude"><svg><use href="#m-claude" /></svg></span><span>Claude</span></button>
                   <button class="provider-btn" data-provider="codex"><span class="p-icon codex"><svg><use href="#m-codex" /></svg></span><span>ChatGPT · Codex</span></button>
-                  <button class="provider-btn" data-provider="antigravity"><span class="p-icon antigravity"><svg><use href="#m-antigravity" /></svg></span><span>Antigravity</span></button>
+                  <button class="provider-btn" data-provider="antigravity"><span class="p-icon antigravity"><svg><use href="#m-antigravity" /></svg></span><span>Gemini</span></button>
                 </div>
               </section>
               <section class="group" id="add-acc-form">

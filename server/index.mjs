@@ -172,6 +172,7 @@ const DEFAULT_SETTINGS = {
   hudPinnedIds: [],
   accountPrefs: {},
   accountOrder: [],
+  ignoredAccounts: [],
   panelLayout: "classic",
   panelTheme: "glass",
   panelOpacity: 100,
@@ -189,7 +190,7 @@ const DESKTOP_ONLY_KEYS = [
   "launchAtStartup", "showPet", "hotkey", "panelPosition", "panelPinned",
   "panelX", "panelY", "panelWidth", "panelHeight", "petX", "petY",
   "hudCount", "hudLayout", "hudStrategy", "hudScope", "hudPinActive", "hudPinnedIds",
-  "extraAccountDirs", "mobileEnabled", "mobilePort",
+  "extraAccountDirs", "ignoredAccounts", "mobileEnabled", "mobilePort",
   "customImageWorking", "customImageSweating", "customImageSleeping",
 ];
 
@@ -995,6 +996,7 @@ const state = {
   notifyState: new NotifyStateStore(),
   ledger: new UsageLedger(LEDGER_PATH),
   credStamps: new Map(),
+  allDiscovered: [],
   discovered: [],
   activeAccountId: null,
   hotkeyError: null,
@@ -1380,7 +1382,10 @@ async function _doRefresh(reason) {
   state.settings = loadSettings();
   setPriceOverrides(state.settings.modelPrices);
 
-  const discovered = discoverAccounts(state.settings.extraAccountDirs);
+  const allDiscovered = discoverAccounts(state.settings.extraAccountDirs);
+  state.allDiscovered = allDiscovered;
+  const ignoredSet = new Set(Array.isArray(state.settings.ignoredAccounts) ? state.settings.ignoredAccounts : []);
+  const discovered = allDiscovered.filter((a) => !ignoredSet.has(a.id));
   state.discovered = discovered;
   const discoveredById = new Map(discovered.map((a) => [a.id, a]));
 
@@ -1667,8 +1672,27 @@ async function handleInvoke(cmd, args, ctx = {}) {
   }
   if (cmd === "account_sources") {
     const out = {};
-    for (const a of state.discovered) out[a.id] = shortenHome(a.filePath);
+    for (const a of state.allDiscovered.length ? state.allDiscovered : state.discovered) {
+      out[a.id] = shortenHome(a.filePath);
+    }
     return out;
+  }
+  if (cmd === "ignored_accounts") {
+    requireLoopback();
+    const ids = Array.isArray(state.settings.ignoredAccounts) ? state.settings.ignoredAccounts : [];
+    const byId = new Map((state.allDiscovered.length ? state.allDiscovered : state.discovered).map((a) => [a.id, a]));
+    return ids.map((id) => {
+      const d = byId.get(id);
+      const prov = d?.provider ?? (id.startsWith("codex:") ? "codex" : id.startsWith("ag:") ? "antigravity" : "claude");
+      const rawName = d?.name ?? id.replace(/^[^:]+:/, "");
+      const alias = state.settings?.accountPrefs?.[id]?.alias;
+      return {
+        id,
+        provider: prov,
+        name: typeof alias === "string" && alias.trim() ? alias.trim() : rawName,
+        source: d ? shortenHome(d.filePath) : null,
+      };
+    });
   }
   if (cmd === "mobile_status") {
     if (state.settings.mobileEnabled === false) {
@@ -1790,6 +1814,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
     const prevAutostart = Boolean(state.settings.launchAtStartup);
     const prevMobile = state.settings.mobileEnabled !== false;
     const prevPort = validPort(state.settings.mobilePort, currentPort);
+    const prevIgnored = new Set(Array.isArray(state.settings.ignoredAccounts) ? state.settings.ignoredAccounts : []);
     const merged = { ...state.settings, ...next };
     if (!isLoopback) {
       for (const k of DESKTOP_ONLY_KEYS) {
@@ -1797,6 +1822,11 @@ async function handleInvoke(cmd, args, ctx = {}) {
           merged[k] = state.settings[k];
         }
       }
+    }
+    if (Array.isArray(merged.ignoredAccounts)) {
+      merged.ignoredAccounts = Array.from(new Set(merged.ignoredAccounts.map((x) => String(x ?? "").trim()).filter(Boolean)));
+    } else {
+      merged.ignoredAccounts = [];
     }
     if (Object.prototype.hasOwnProperty.call(merged, "mobilePort")) {
       merged.mobilePort = validPort(merged.mobilePort, prevPort);
@@ -1816,6 +1846,21 @@ async function handleInvoke(cmd, args, ctx = {}) {
       } else if ((merged.mobileEnabled !== false) !== prevMobile) {
         syncTailscaleListener();
       }
+    }
+    const nextIgnored = new Set(merged.ignoredAccounts);
+    const restoredAny = Array.from(prevIgnored).some((id) => !nextIgnored.has(id));
+    const addedAny = Array.from(nextIgnored).some((id) => !prevIgnored.has(id));
+    if (restoredAny) {
+      return await runRefresh("discover");
+    }
+    if (addedAny && state.snapshot) {
+      const kept = state.snapshot.accounts.filter((a) => !nextIgnored.has(a.id));
+      state.discovered = state.discovered.filter((a) => !nextIgnored.has(a.id));
+      const byId = new Map(state.discovered.map((a) => [a.id, a]));
+      const now = nowSec();
+      writeQuotaContract(kept, byId, state.cache, now);
+      state.snapshot = buildSnapshot(kept, now);
+      return state.snapshot;
     }
     if (state.snapshot) {
       state.snapshot = buildSnapshot(state.snapshot.accounts, nowSec());

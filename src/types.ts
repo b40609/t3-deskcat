@@ -127,6 +127,8 @@ export interface AppSettings {
   // accounts
   accountPrefs?: Record<string, AccountPref>;
   accountOrder?: string[];
+  /** Account IDs ignored/removed from DeskCat without deleting local credential files. */
+  ignoredAccounts?: string[];
   // notifications
   notifyOnReset?: boolean;
   quietHoursEnabled?: boolean;

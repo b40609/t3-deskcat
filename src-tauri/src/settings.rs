@@ -127,6 +127,8 @@ pub fn sanitize(s: &mut AppSettings) {
     s.account_prefs.retain(|_, p| *p != AccountPref::default());
     let mut seen = std::collections::HashSet::new();
     s.account_order.retain(|id| seen.insert(id.clone()));
+    let mut seen_ign = std::collections::HashSet::new();
+    s.ignored_accounts.retain(|id| !id.trim().is_empty() && seen_ign.insert(id.clone()));
 }
 
 #[cfg(test)]
