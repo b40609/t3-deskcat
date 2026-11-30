@@ -1019,7 +1019,7 @@ function Update-HudView($data) {
 
     # Sync global hotkey and showPet visibility
     Sync-GlobalHotkey ([string]$s.hotkey)
-    if (-not $isTestMode) {
+    if (-not $isTestMode -and $script:hudStarted) {
         $wantPet = ($s.showPet -ne $false)
         if ($wantPet -and -not $window.IsVisible) { $window.Show() }
         elseif (-not $wantPet -and $window.IsVisible) { $window.Hide() }
@@ -1095,6 +1095,7 @@ function Update-HudView($data) {
 }
 
 $script:lastServerRestart = [DateTime]::MinValue
+$script:hudStarted = $false
 
 function Refresh-Once {
     try {
@@ -1121,6 +1122,7 @@ function Refresh-Once {
 # Register WM_HOTKEY hook once the HUD HWND exists
 $window.Add_SourceInitialized({
     param($s, $e)
+    $script:hudStarted = $true
     $script:hudHwnd = (New-Object System.Windows.Interop.WindowInteropHelper($s)).Handle
     $src = [System.Windows.Interop.HwndSource]::FromHwnd($script:hudHwnd)
     if ($src) {
