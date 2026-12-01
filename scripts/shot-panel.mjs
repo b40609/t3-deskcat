@@ -215,7 +215,7 @@ let failed = false;
   if (errors.length || badLocalAlert || report.checks.desktopWarroom.pageOverflowX > 0 || report.checks.desktopWarroom.cardOverflowX > 0) failed = true;
   // Scroll inner panel container so local-usage Antigravity cards are visible in a dedicated shot.
   await page.evaluate(() => {
-    const el = document.querySelector(".local-usage");
+    const el = document.querySelector(".local-usage, .lu-ios");
     if (el) el.scrollIntoView({ block: "center" });
   });
   await page.waitForTimeout(150);

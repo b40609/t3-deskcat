@@ -8,12 +8,13 @@
 // - Aborts and kills the process tree immediately if stderr prints interactive sign-in prompts.
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 
 const PROBE_TIMEOUT_MS = 30_000;
 const VERSION_TIMEOUT_MS = 5_000;
+const PIPE_DRAIN_TIMEOUT_MS = 2_000;
 const MAX_OUTPUT_BYTES = 512 * 1024;
 const MIN_VALID_RESET_TS = 946_684_800; // 2000-01-01T00:00:00Z
 export const MIN_STANDALONE_VERSION = [1, 1, 11];
@@ -41,7 +42,69 @@ const SIGNED_OUT_PHRASES = [
 
 const versionCache = new Map();
 const latchedModelTurnExes = new Set();
+let latchLoadedFrom = null;
 let keyringCache = { checkedAt: 0, ok: false };
+
+function defaultLatchFilePath() {
+  if (process.env.DESKCAT_AGY_LATCH_FILE) return process.env.DESKCAT_AGY_LATCH_FILE;
+  const base =
+    process.platform === "win32"
+      ? process.env.APPDATA || join(homedir(), "AppData", "Roaming")
+      : process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  return join(base, "t3-deskcat", "agy-cli-latched.json");
+}
+
+function readLatchedSet(latchFile) {
+  if (latchFile && latchFile !== latchLoadedFrom) {
+    try {
+      const parsed = JSON.parse(readFileSync(latchFile, "utf8"));
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === "string" && item) latchedModelTurnExes.add(item);
+        }
+      }
+    } catch {}
+    latchLoadedFrom = latchFile;
+  }
+  return latchedModelTurnExes;
+}
+
+function isLatchedModelTurn(fp, latchFile = defaultLatchFilePath()) {
+  if (latchFile && latchFile !== defaultLatchFilePath()) {
+    try {
+      const parsed = JSON.parse(readFileSync(latchFile, "utf8"));
+      if (Array.isArray(parsed) && parsed.includes(fp)) return true;
+    } catch {}
+    return false;
+  }
+  return readLatchedSet(latchFile).has(fp);
+}
+
+function latchModelTurn(fp, latchFile = defaultLatchFilePath()) {
+  const customFile = Boolean(latchFile && latchFile !== defaultLatchFilePath());
+  let list;
+  if (customFile) {
+    let existing = [];
+    try {
+      const parsed = JSON.parse(readFileSync(latchFile, "utf8"));
+      if (Array.isArray(parsed)) existing = parsed.filter((x) => typeof x === "string" && x);
+    } catch {}
+    const next = new Set(existing);
+    next.add(fp);
+    list = Array.from(next);
+  } else {
+    const set = readLatchedSet(latchFile);
+    set.add(fp);
+    list = Array.from(set);
+  }
+  if (!latchFile) return;
+  try {
+    mkdirSync(dirname(latchFile), { recursive: true });
+    const tmp = `${latchFile}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(list, null, 2), "utf8");
+    renameSync(tmp, latchFile);
+  } catch {}
+}
 
 function nowSec() {
   return Math.floor(Date.now() / 1000);
@@ -67,9 +130,10 @@ function agyExeName() {
 
 /** `ANTIGRAVITY_CLI_PATH`, the default install folder, or `agy` on PATH. */
 export function findAgy(env = process.env) {
-  const explicit = env.ANTIGRAVITY_CLI_PATH?.trim();
-  if (explicit !== undefined && explicit !== "") {
-    return isFile(explicit) ? explicit : null;
+  if (env.ANTIGRAVITY_CLI_PATH !== undefined) {
+    const explicit = String(env.ANTIGRAVITY_CLI_PATH).trim();
+    // An explicit override is authoritative, even when wrong or empty (matches Rust find_agy).
+    return explicit !== "" && isFile(explicit) ? explicit : null;
   }
   const exe = agyExeName();
   if (process.platform === "win32" && env.LOCALAPPDATA) {
@@ -351,40 +415,29 @@ function probeWorkDir() {
   return dir;
 }
 
-function checkAgyVersion(exe, fp, workDir) {
-  if (versionCache.has(fp)) return Promise.resolve({ ok: true, ver: versionCache.get(fp) });
+function checkAgyVersion(exe, fp, workDir, opts = {}) {
+  const skipCache = Boolean(opts.skipVersionCache);
+  if (!skipCache && versionCache.has(fp)) return Promise.resolve({ ok: true, ver: versionCache.get(fp) });
+  const timeoutMs = opts.versionTimeoutMs ?? VERSION_TIMEOUT_MS;
+  const drainMs = opts.drainTimeoutMs ?? PIPE_DRAIN_TIMEOUT_MS;
+  const spawnArgs = [...(opts.prefixArgs ?? []), "--version"];
   return new Promise((resolve) => {
     let done = false;
     let combined = "";
+    let exitCode = null;
+    let timer = null;
+    let drainTimer = null;
+    let child = null;
     const finish = (res) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      clearTimeout(drainTimer);
+      try { child?.stdout?.destroy(); } catch {}
+      try { child?.stderr?.destroy(); } catch {}
       resolve(res);
     };
-    let child;
-    try {
-      child = spawn(exe, ["--version"], {
-        cwd: workDir,
-        env: probeEnv(),
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch (err) {
-      finish({ ok: false, error: `無法執行 agy：${err.message}` });
-      return;
-    }
-    const timer = setTimeout(() => {
-      killChildTree(child);
-      finish({ ok: false, error: "無法確認 agy CLI 版本，請稍後重試" });
-    }, VERSION_TIMEOUT_MS);
-    const onData = (d) => {
-      if (combined.length < 4096) combined += String(d);
-    };
-    child.stdout?.on("data", onData);
-    child.stderr?.on("data", onData);
-    child.on("error", (err) => finish({ ok: false, error: `無法執行 agy：${err.message}` }));
-    child.on("close", (code) => {
+    const settleVersion = (code) => {
       if (code !== 0) {
         finish({ ok: false, error: "無法確認 agy CLI 版本，請稍後重試" });
         return;
@@ -394,28 +447,11 @@ function checkAgyVersion(exe, fp, workDir) {
         finish({ ok: false, error: "無法確認 agy CLI 版本，請稍後重試" });
         return;
       }
-      versionCache.set(fp, ver);
+      if (!skipCache) versionCache.set(fp, ver);
       finish({ ok: true, ver });
-    });
-  });
-}
-
-function spawnUsageSubprocess(exe, workDir) {
-  return new Promise((resolve) => {
-    let done = false;
-    let stdout = "";
-    let stderr = "";
-    let authHit = false;
-    let timedOut = false;
-    const finish = (res) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve(res);
     };
-    let child;
     try {
-      child = spawn(exe, ["-p", "/usage", "--output-format", "json"], {
+      child = spawn(exe, spawnArgs, {
         cwd: workDir,
         env: probeEnv(),
         windowsHide: true,
@@ -425,21 +461,89 @@ function spawnUsageSubprocess(exe, workDir) {
       finish({ ok: false, error: `無法執行 agy：${err.message}` });
       return;
     }
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
+      killChildTree(child);
+      finish({ ok: false, error: "無法確認 agy CLI 版本，請稍後重試" });
+    }, timeoutMs);
+    const onData = (d) => {
+      if (combined.length < 4096) combined += String(d);
+    };
+    child.stdout?.on("data", onData);
+    child.stderr?.on("data", onData);
+    child.on("error", (err) => finish({ ok: false, error: `無法執行 agy：${err.message}` }));
+    child.on("exit", (code) => {
+      exitCode = code;
+      if (!done && !drainTimer) {
+        drainTimer = setTimeout(() => settleVersion(exitCode), drainMs);
+      }
+    });
+    child.on("close", (code) => settleVersion(code ?? exitCode));
+  });
+}
+
+function spawnUsageSubprocess(exe, workDir, opts = {}) {
+  const timeoutMs = opts.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
+  const drainMs = opts.drainTimeoutMs ?? PIPE_DRAIN_TIMEOUT_MS;
+  const spawnArgs = [...(opts.prefixArgs ?? []), "-p", "/usage", "--output-format", "json"];
+  return new Promise((resolve) => {
+    let done = false;
+    let stdout = "";
+    let stderr = "";
+    let authHit = false;
+    let timedOut = false;
+    let timer = null;
+    let drainTimer = null;
+    let child = null;
+    const finish = (res) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearTimeout(drainTimer);
+      try { child?.stdout?.destroy(); } catch {}
+      try { child?.stderr?.destroy(); } catch {}
+      resolve(res);
+    };
+    const scheduleDrain = () => {
+      if (done || drainTimer) return;
+      // Bounded drain prevents inherited grandchild pipes from blocking `close` forever.
+      drainTimer = setTimeout(
+        () => finish({ ok: true, stdout, stderr, authHit, timedOut }),
+        drainMs,
+      );
+    };
+    try {
+      child = spawn(exe, spawnArgs, {
+        cwd: workDir,
+        env: probeEnv(),
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      finish({ ok: false, error: `無法執行 agy：${err.message}` });
+      return;
+    }
+    timer = setTimeout(() => {
       timedOut = true;
       killChildTree(child);
-    }, PROBE_TIMEOUT_MS);
+      scheduleDrain();
+    }, timeoutMs);
+    const checkAuth = (text) => {
+      if (!authHit && containsInteractiveSignin(text)) {
+        authHit = true;
+        killChildTree(child);
+        scheduleDrain();
+      }
+    };
     child.stdout?.on("data", (d) => {
       if (stdout.length < MAX_OUTPUT_BYTES) stdout += String(d).slice(0, MAX_OUTPUT_BYTES - stdout.length);
+      checkAuth(stdout);
     });
     child.stderr?.on("data", (d) => {
       if (stderr.length < MAX_OUTPUT_BYTES) stderr += String(d).slice(0, MAX_OUTPUT_BYTES - stderr.length);
-      if (!authHit && containsInteractiveSignin(stderr)) {
-        authHit = true;
-        killChildTree(child);
-      }
+      checkAuth(stderr);
     });
     child.on("error", (err) => finish({ ok: false, error: `無法執行 agy：${err.message}` }));
+    child.on("exit", () => scheduleDrain());
     child.on("close", () => finish({ ok: true, stdout, stderr, authHit, timedOut }));
   });
 }
@@ -460,7 +564,7 @@ function errorAccount(id, name, now, status, msg) {
 }
 
 /** Runs `agy -p /usage --output-format json` in the user's native environment (no token copy). */
-export async function fetchAntigravityCliQuota(acc) {
+export async function fetchAntigravityCliQuota(acc, opts = {}) {
   const now = nowSec();
   const exe = acc.exe ?? findAgy();
   if (!exe) {
@@ -470,16 +574,17 @@ export async function fetchAntigravityCliQuota(acc) {
       retryAfterSecs: null,
     };
   }
-  const fp = exeFingerprint(exe);
-  if (latchedModelTurnExes.has(fp)) {
+  const latchFile = opts.latchFile ?? defaultLatchFilePath();
+  const fp = opts.fingerprint ?? exeFingerprint(exe);
+  if (isLatchedModelTurn(fp, latchFile)) {
     return {
       quota: errorAccount(acc.id, acc.name, now, "error", "agy CLI 未將 /usage 視為額度查詢，已停用背景輪詢以避免扣費"),
       networkHit: false,
       retryAfterSecs: null,
     };
   }
-  const workDir = probeWorkDir();
-  const vRes = await checkAgyVersion(exe, fp, workDir);
+  const workDir = opts.workDir ?? probeWorkDir();
+  const vRes = await checkAgyVersion(exe, fp, workDir, opts);
   if (!vRes.ok) {
     return {
       quota: errorAccount(acc.id, acc.name, now, "error", vRes.error),
@@ -501,7 +606,7 @@ export async function fetchAntigravityCliQuota(acc) {
     };
   }
 
-  const run = await spawnUsageSubprocess(exe, workDir);
+  const run = await spawnUsageSubprocess(exe, workDir, opts);
   if (!run.ok) {
     return {
       quota: errorAccount(acc.id, acc.name, now, "error", run.error),
@@ -510,7 +615,7 @@ export async function fetchAntigravityCliQuota(acc) {
     };
   }
   if (outputShowsModelTurn(run.stdout)) {
-    latchedModelTurnExes.add(fp);
+    latchModelTurn(fp, latchFile);
     return {
       quota: errorAccount(acc.id, acc.name, now, "error", "agy CLI 未將 /usage 視為額度查詢，已停用背景輪詢以避免扣費"),
       networkHit: true,

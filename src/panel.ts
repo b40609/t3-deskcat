@@ -238,8 +238,8 @@ function isLocalUsageOnly(a: AccountQuota): boolean {
 
 function accountTier(a: AccountQuota, snap: DashboardSnapshot): number {
   if (a.status === "error" || a.status === "expired") return 4;
-  if (isLocalUsageOnly(a)) return 3;
-  if (a.status === "cooldown" || a.effectiveRemaining <= 0) return 2;
+  if (isLocalUsageOnly(a)) return 2;
+  if (a.status === "cooldown" || a.effectiveRemaining <= 0) return 3;
   const s = cfg();
   const danger = s.accountPrefs?.[a.id]?.notifyThreshold || s.sleepingThreshold;
   const fc = snap.forecasts?.[a.id];
@@ -285,7 +285,7 @@ function accountSortHintText(mode: AccountSortMode, grouped: boolean): string {
     case "name":
       return t("固定依帳號顯示名稱排序，列表位置不隨用量變動") + groupNote;
     default:
-      return t("可用優先 → 偏低 → 用完（最快恢復優先）→ 異常；同級距維持下方手動順序") + groupNote;
+      return t("可用優先 → 偏低 → 本機統計 → 用完（最快恢復優先）→ 異常；同級距維持下方手動順序") + groupNote;
   }
 }
 
@@ -357,9 +357,6 @@ function displayOrder(list: AccountQuota[], snap: DashboardSnapshot): AccountQuo
     const ty = accountTier(y, snap);
     if (tx !== ty) return tx - ty;
     if (tx === 2) {
-      const r = recoverAt(x) - recoverAt(y);
-      if (r) return r;
-    } else if (tx === 3) {
       // Local-usage-only accounts (no official %): lighter 7-day usage first (25M buckets prevent jitter),
       // then quiet 5h window first, then manual order.
       const sx = snap.usageSummary?.[x.id];
@@ -370,6 +367,9 @@ function displayOrder(list: AccountQuota[], snap: DashboardSnapshot): AccountQuo
       const hx = (sx?.tokens5h ?? 0) > 0 ? 1 : 0;
       const hy = (sy?.tokens5h ?? 0) > 0 ? 1 : 0;
       if (hx !== hy) return hx - hy;
+    } else if (tx === 3) {
+      const r = recoverAt(x) - recoverAt(y);
+      if (r) return r;
     } else if (tx < 2) {
       const b = Math.floor(y.effectiveRemaining / 10) - Math.floor(x.effectiveRemaining / 10);
       if (b) return b;
@@ -680,16 +680,6 @@ function ageLabel(ts: number): string {
   return t("{d} 天前", { d: Math.floor(hours / 24) });
 }
 
-function maxLocalWeekTokens(snap: DashboardSnapshot): number {
-  let max = 0;
-  for (const a of snap.accounts) {
-    if (!isLocalUsageOnly(a)) continue;
-    const w = snap.usageSummary?.[a.id]?.tokensWeek ?? 0;
-    if (w > max) max = w;
-  }
-  return Math.max(1, max);
-}
-
 function localUsageTip(acc: AccountQuota, u: UsageSummary | undefined): string {
   const lines = [
     acc.error ?? t("T3 目前不提供 Antigravity 額度（等官方 ACP 開放）"),
@@ -730,8 +720,6 @@ function renderLocalUsageBody(
     return `<span class="status stale lu-empty" title="${tip}">${escapeHtml(emptyText)}</span>`;
   }
 
-  const maxWeek = maxLocalWeekTokens(snap);
-  const ratio = Math.max(4, Math.min(100, Math.round((u!.tokensWeek / maxWeek) * 100)));
   const weekStr = fmtTokens(u!.tokensWeek);
   const h5Str = u!.tokens5h > 0 ? fmtTokens(u!.tokens5h) : t("靜置");
   const metaParts = [t("{n} 次", { n: u!.requestsWeek })];
@@ -751,7 +739,6 @@ function renderLocalUsageBody(
             <span class="g-main-reset">${escapeHtml(u!.tokens5h > 0 ? `5h ${h5Str}` : t("5h 靜置"))}</span>
           </span>
         </div>
-        <div class="lu-track" aria-hidden="true"><span style="width:${ratio}%"></span></div>
         <div class="lu-meta"><span>${escapeHtml(meta)}</span><span class="lu-pill">${escapeHtml(t("本機"))}</span></div>
       </div>`;
   }
@@ -762,7 +749,6 @@ function renderLocalUsageBody(
         <span class="lu-stat"><span class="lu-lbl">${escapeHtml(t("5小時"))}</span><strong class="lu-val${u!.tokens5h > 0 ? "" : " quiet"}">${escapeHtml(h5Str)}</strong></span>
         <span class="lu-pill">${escapeHtml(t("本機"))}</span>
       </div>
-      <div class="lu-track" aria-hidden="true"><span style="width:${ratio}%"></span></div>
       <div class="lu-meta">${escapeHtml(meta)}</div>
     </div>`;
 }

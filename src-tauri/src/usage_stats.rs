@@ -677,7 +677,7 @@ fn build_usage_snapshot(
 ) -> UsageSnapshot {
     let cur_hour = now_ts - now_ts.rem_euclid(HOUR);
     let cut_5h = cur_hour - 4 * HOUR;
-    let cut_week = now_ts - 7 * 24 * HOUR;
+    let cut_week = cur_hour - (7 * 24 - 1) * HOUR;
     let mut today_map: HashMap<String, UsageToday> = HashMap::new();
     let mut summary_map: HashMap<String, UsageSummary> = HashMap::new();
 

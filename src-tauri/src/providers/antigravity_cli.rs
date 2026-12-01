@@ -78,26 +78,78 @@ pub(crate) fn exe_fingerprint(exe: &Path) -> ExeFingerprint {
     }
 }
 
+impl ExeFingerprint {
+    fn as_key(&self) -> String {
+        let raw = self.path.to_string_lossy();
+        let norm = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        format!("{}|{}|{}", norm, self.mtime_secs, self.size)
+    }
+}
+
 fn version_cache() -> &'static Mutex<HashMap<ExeFingerprint, (u64, u64, u64)>> {
     static CACHE: OnceLock<Mutex<HashMap<ExeFingerprint, (u64, u64, u64)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn latched_model_turn_exes() -> &'static Mutex<HashSet<ExeFingerprint>> {
-    static LATCH: OnceLock<Mutex<HashSet<ExeFingerprint>>> = OnceLock::new();
-    LATCH.get_or_init(|| Mutex::new(HashSet::new()))
+fn latch_file_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("DESKCAT_AGY_LATCH_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    dirs::config_dir().map(|d| d.join("t3-deskcat").join("agy-cli-latched.json"))
+}
+
+fn load_latched_keys(path: &Path) -> HashSet<String> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .map(|list| list.into_iter().filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+fn save_latched_keys(path: &Path, keys: &HashSet<String>) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut sorted: Vec<&String> = keys.iter().collect();
+    sorted.sort();
+    let Ok(json) = serde_json::to_string_pretty(&sorted) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if fs::write(&tmp, json).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+fn latched_model_turn_exes() -> &'static Mutex<HashSet<String>> {
+    static LATCH: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    LATCH.get_or_init(|| {
+        let initial = latch_file_path()
+            .map(|p| load_latched_keys(&p))
+            .unwrap_or_default();
+        Mutex::new(initial)
+    })
 }
 
 fn is_latched_model_turn(fp: &ExeFingerprint) -> bool {
+    let key = fp.as_key();
     latched_model_turn_exes()
         .lock()
-        .map(|set| set.contains(fp))
+        .map(|set| set.contains(&key))
         .unwrap_or(false)
 }
 
 fn latch_model_turn(fp: ExeFingerprint) {
+    let key = fp.as_key();
     if let Ok(mut set) = latched_model_turn_exes().lock() {
-        set.insert(fp);
+        if set.insert(key) {
+            if let Some(path) = latch_file_path() {
+                save_latched_keys(&path, &set);
+            }
+        }
     }
 }
 
@@ -167,7 +219,7 @@ fn has_keyring_signin() -> bool {
     };
     let target: Vec<u16> = "gemini:antigravity".encode_utf16().chain(Some(0)).collect();
     let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
-    // Only the existence of the entry is used; its contents are not read.
+    // Existence check via CredReadW followed by immediate CredFree; credential bytes are never inspected or copied.
     let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) } != 0;
     if ok && !cred.is_null() {
         unsafe { CredFree(cred as *const _) };
@@ -336,12 +388,16 @@ async fn spawn_usage_subprocess(
     let auth_hit = Arc::new(AtomicBool::new(false));
     let kill_notify = Arc::new(Notify::new());
 
-    let stdout_task = tokio::spawn(async move {
-        match stdout_pipe {
-            Some(r) => read_capped_stream(r, MAX_OUTPUT_BYTES, None).await,
-            None => String::new(),
-        }
-    });
+    let stdout_task = {
+        let hit = auth_hit.clone();
+        let notify = kill_notify.clone();
+        tokio::spawn(async move {
+            match stdout_pipe {
+                Some(r) => read_capped_stream(r, MAX_OUTPUT_BYTES, Some((hit, notify))).await,
+                None => String::new(),
+            }
+        })
+    };
     let stderr_task = {
         let hit = auth_hit.clone();
         let notify = kill_notify.clone();
@@ -575,7 +631,7 @@ pub(crate) async fn fetch_antigravity_cli_quota_with_mode(
             name,
             now,
             "expired",
-            crate::tr!("憑證已過期：開啟 Antigravity（或 T3 Code）會自動刷新"),
+            crate::tr!("憑證已過期：請在終端機執行 agy 重新登入"),
         ));
     }
 
@@ -616,7 +672,7 @@ pub(crate) async fn fetch_antigravity_cli_quota_with_mode(
                     name,
                     now,
                     "expired",
-                    crate::tr!("憑證已過期：開啟 Antigravity（或 T3 Code）會自動刷新"),
+                    crate::tr!("憑證已過期：請在終端機執行 agy 重新登入"),
                 ));
             }
             let lower_msg = msg.to_ascii_lowercase();
@@ -764,5 +820,23 @@ mod tests {
         assert!(parse_report("").is_err());
         assert!(output_looks_signed_out("Authentication required. Please visit the URL"));
         assert!(output_looks_signed_out(r#"AGY_ERROR: {"status":"UNAUTHENTICATED","error_code":401}"#));
+    }
+
+    #[test]
+    fn latch_keys_persist_and_reload() {
+        let tmp = std::env::temp_dir().join(format!("dc-agy-latch-{}.json", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let fp = ExeFingerprint {
+            path: PathBuf::from(r"\\?\C:\Tools\agy.exe"),
+            mtime_secs: 1_700_000_000,
+            size: 42_000,
+        };
+        assert_eq!(fp.as_key(), r"C:\Tools\agy.exe|1700000000|42000");
+        let mut keys = HashSet::new();
+        keys.insert(fp.as_key());
+        save_latched_keys(&tmp, &keys);
+        let loaded = load_latched_keys(&tmp);
+        assert!(loaded.contains(&fp.as_key()));
+        let _ = fs::remove_file(&tmp);
     }
 }

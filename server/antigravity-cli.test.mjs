@@ -5,6 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
+  fetchAntigravityCliQuota,
+  findAgy,
   forceFileTokenStorage,
   hasAgyFileToken,
   MIN_STANDALONE_VERSION,
@@ -15,7 +17,7 @@ import {
   parseSemver,
   versionLt,
 } from "./antigravity-cli.mjs";
-import { shouldIncludeAgy } from "./discovery.mjs";
+import { recentActivityTs, shouldIncludeAgy } from "./discovery.mjs";
 
 const SAMPLE = JSON.stringify({
   conversation_id: "",
@@ -160,5 +162,128 @@ test("server sources never reference T3 OAuth token transplant filenames", () =>
     if (!name.endsWith(".mjs")) continue;
     const text = readFileSync(join(serverDir, name), "utf8");
     assert.equal(text.includes(banned), false, `${name} must not reference ${banned}`);
+  }
+});
+
+test("findAgy treats explicit empty ANTIGRAVITY_CLI_PATH as authoritative disable", () => {
+  assert.equal(findAgy({ ANTIGRAVITY_CLI_PATH: "", PATH: process.env.PATH }), null);
+  assert.equal(findAgy({ ANTIGRAVITY_CLI_PATH: "   ", PATH: process.env.PATH }), null);
+  assert.equal(findAgy({ ANTIGRAVITY_CLI_PATH: join(tmpdir(), "definitely-missing-agy-xyz") }), null);
+});
+
+test("recentActivityTs scans both antigravity-cli and IDE brain directories for standalone CLI", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dc-agy-act-"));
+  try {
+    const cliDir = join(dir, ".gemini", "antigravity-cli");
+    const ideLogDir = join(dir, ".gemini", "antigravity", "brain", "conv-ide", ".system_generated", "logs");
+    mkdirSync(cliDir, { recursive: true });
+    mkdirSync(ideLogDir, { recursive: true });
+    writeFileSync(join(ideLogDir, "transcript.jsonl"), "{}\n");
+    const ts = recentActivityTs({ kind: "antigravity_cli", provider: "antigravity", configDir: cliDir });
+    assert.ok(ts > 0, "expected IDE brain transcript mtime to count as activity");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fetchAntigravityCliQuota handles spawn errors without TDZ ReferenceError", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dc-agy-tdz-"));
+  try {
+    // On Windows spawning a .cmd directly throws EINVAL synchronously; on Unix missing exe emits error.
+    const badExe = join(dir, process.platform === "win32" ? "fake.cmd" : "missing-agy");
+    if (process.platform === "win32") writeFileSync(badExe, "@echo 1.5.16\r\n");
+    const res = await fetchAntigravityCliQuota(
+      { id: "ag:agy", name: "agy CLI", exe: badExe },
+      { workDir: dir, latchFile: join(dir, "latched.json"), skipVersionCache: true },
+    );
+    assert.equal(res.quota.status, "error");
+    assert.equal(res.networkHit, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fetchAntigravityCliQuota end-to-end: success, persisted latch, stdout auth abort, and grandchild pipe drain", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dc-agy-e2e-"));
+  const latchFile = join(dir, "latched.json");
+  const scriptPath = join(dir, "fake-agy.mjs");
+  const pidFile = join(dir, "grandchild.pid");
+  const writeFake = (body) => writeFileSync(scriptPath, body, "utf8");
+  const acc = { id: "ag:agy", name: "agy CLI", exe: process.execPath };
+  const baseOpts = (fp) => ({
+    workDir: dir,
+    latchFile,
+    prefixArgs: [scriptPath],
+    fingerprint: fp,
+    skipVersionCache: true,
+    probeTimeoutMs: 5000,
+    drainTimeoutMs: 350,
+  });
+
+  try {
+    // 1. Happy path
+    writeFake(`
+      if (process.argv.includes("--version")) { console.log("1.5.16"); process.exit(0); }
+      console.log(${JSON.stringify(SAMPLE)});
+    `);
+    const okRes = await fetchAntigravityCliQuota(acc, baseOpts("fake-ok|1|1"));
+    assert.equal(okRes.quota.status, "ok");
+    assert.equal(okRes.quota.effectiveRemaining, 54);
+    assert.equal(okRes.quota.primaryWindows.length, 2);
+    assert.equal(okRes.quota.extraWindows.length, 2);
+
+    // 2. Model-turn billing latch persists across calls via latchFile
+    writeFake(`
+      if (process.argv.includes("--version")) { console.log("1.5.16"); process.exit(0); }
+      console.log(JSON.stringify({ conversation_id: "conv-billed", num_turns: 1, status: "SUCCESS" }));
+    `);
+    const latchFp = "fake-billed|1|2";
+    const billed1 = await fetchAntigravityCliQuota(acc, baseOpts(latchFp));
+    assert.equal(billed1.quota.status, "error");
+    assert.equal(billed1.networkHit, true);
+    const saved = JSON.parse(readFileSync(latchFile, "utf8"));
+    assert.ok(saved.includes(latchFp), "latched fingerprint persisted to disk");
+    const billed2 = await fetchAntigravityCliQuota(acc, baseOpts(latchFp));
+    assert.equal(billed2.quota.status, "error");
+    assert.equal(billed2.networkHit, false, "persisted latch blocks re-invocation");
+
+    // 3. Interactive sign-in marker on stdout aborts quickly without waiting for probeTimeoutMs
+    writeFake(`
+      if (process.argv.includes("--version")) { console.log("1.5.16"); process.exit(0); }
+      process.stdout.write("Authentication required. Please visit the URL\\n");
+      setTimeout(() => {}, 10000);
+    `);
+    const t0 = Date.now();
+    const authRes = await fetchAntigravityCliQuota(acc, baseOpts("fake-auth-stdout|1|3"));
+    const elapsedAuth = Date.now() - t0;
+    assert.equal(authRes.quota.status, "expired");
+    assert.ok(elapsedAuth < 3000, `stdout auth abort took too long: ${elapsedAuth}ms`);
+
+    // 4. Child exits after printing JSON while a detached grandchild keeps stdout/stderr open
+    writeFake(`
+      import { spawn } from "node:child_process";
+      import { writeFileSync } from "node:fs";
+      if (process.argv.includes("--version")) { console.log("1.5.16"); process.exit(0); }
+      const gc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], {
+        cwd: ${JSON.stringify(tmpdir())},
+        detached: true,
+        stdio: ["ignore", process.stdout, process.stderr],
+        windowsHide: true,
+      });
+      writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid));
+      gc.unref();
+      process.stdout.write(${JSON.stringify(SAMPLE)} + "\\n", () => process.exit(0));
+    `);
+    const t1 = Date.now();
+    const drainRes = await fetchAntigravityCliQuota(acc, baseOpts("fake-grandchild|1|4"));
+    const elapsedDrain = Date.now() - t1;
+    assert.equal(drainRes.quota.status, "ok", `expected ok after pipe drain, got ${drainRes.quota.status}: ${drainRes.quota.error}`);
+    assert.ok(elapsedDrain < 3000, `grandchild pipe drain hung: ${elapsedDrain}ms`);
+  } finally {
+    try {
+      const gcPid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isFinite(gcPid) && gcPid > 0) process.kill(gcPid);
+    } catch {}
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

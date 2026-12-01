@@ -4841,22 +4841,6 @@ html.remote .scroll {
   white-space: nowrap;
 }
 
-.lu-track {
-  position: relative;
-  height: 3px;
-  width: 100%;
-  border-radius: 999px;
-  background: var(--fill-strong, rgba(128, 128, 128, 0.16));
-  overflow: hidden;
-}
-
-.lu-track > span {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: color-mix(in srgb, var(--ag, #8b9cff) 65%, var(--label-2));
-}
-
 .lu-meta {
   display: flex;
   align-items: center;

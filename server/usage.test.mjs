@@ -44,7 +44,18 @@ test("computeSnapshot tracks 5h, today, and 7d rolling local usage for Antigravi
     );
     assert.equal(second.summary["ag:ryan"].tokensWeek, 15700);
     assert.equal(second.summary["ag:ryan"].requestsWeek, 2);
-    assert.equal(today["ag:ryan"]?.requests ?? 0, s.requestsToday);
+    // The 1h-ago line may cross local midnight if the test runs between 00:00 and 00:59;
+    // verify today and summary stay strictly consistent and match the expected bucket count.
+    const ts1hHour = Math.floor((nowSec - 3600) / 3600) * 3600;
+    const d = new Date(nowSec * 1000);
+    d.setHours(0, 0, 0, 0);
+    const midnightSec = Math.floor(d.getTime() / 1000);
+    const expectTodayReqs = ts1hHour + 3600 > midnightSec ? 1 : 0;
+    const expectTodayTokens = expectTodayReqs ? 5200 : 0;
+    assert.equal(s.requestsToday, expectTodayReqs);
+    assert.equal(s.tokensToday, expectTodayTokens);
+    assert.equal(today["ag:ryan"]?.requests ?? 0, expectTodayReqs);
+    assert.equal(today["ag:ryan"]?.totalTokens ?? 0, expectTodayTokens);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

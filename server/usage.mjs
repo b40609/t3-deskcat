@@ -288,7 +288,7 @@ export class UsageLedger {
     } catch {}
   }
 
-  _scanFile(src, filePath) {
+  _scanFile(src, filePath, nowSec = Math.floor(Date.now() / 1000)) {
     let size;
     try { size = statSync(filePath).size; } catch { return; }
     const existing = this.data.files[filePath];
@@ -321,7 +321,7 @@ export class UsageLedger {
       }
     }
 
-    const cut = Math.floor(Date.now() / 1000) - KEEP_DAYS * 24 * HOUR;
+    const cut = nowSec - KEEP_DAYS * 24 * HOUR;
     for (const line of chunk.split("\n")) {
       if (!line) continue;
       let rec = null;
@@ -362,7 +362,7 @@ export class UsageLedger {
           const ts = Math.floor(statSync(f).mtimeMs / 1000);
           if (ts > (lastFileMtime.get(src.accountId) ?? 0)) lastFileMtime.set(src.accountId, ts);
         } catch {}
-        this._scanFile(src, f);
+        this._scanFile(src, f, nowSec);
       }
     }
     this.knownIds = sources.map((s) => s.accountId);
@@ -379,7 +379,7 @@ export class UsageLedger {
 
     const curHour = nowSec - ((nowSec % HOUR) + HOUR) % HOUR;
     const cut5h = curHour - 4 * HOUR;
-    const cutWeek = nowSec - 7 * 24 * HOUR;
+    const cutWeek = curHour - (7 * 24 - 1) * HOUR;
     const idSet = new Set(this.knownIds);
     const byAcc = new Map();
     const summaryByAcc = new Map();

@@ -387,16 +387,21 @@ export function recentActivityTs(acc) {
   // Fast heuristic: check newest log mtime for active vs idle polling interval.
   try {
     if (acc.provider === "antigravity") {
-      const brainDir = join(acc.configDir, "brain");
-      if (!isDir(brainDir)) return 0;
+      const brainDirs =
+        acc.kind === "antigravity_cli"
+          ? [join(acc.configDir, "brain"), join(dirname(acc.configDir), "antigravity", "brain")]
+          : [join(acc.configDir, "brain")];
       let latest = 0;
-      for (const ent of readdirSync(brainDir, { withFileTypes: true })) {
-        if (!ent.isDirectory()) continue;
-        const p = join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
-        try {
-          const t = Math.floor(statSync(p).mtimeMs / 1000);
-          if (t > latest) latest = t;
-        } catch {}
+      for (const brainDir of brainDirs) {
+        if (!isDir(brainDir)) continue;
+        for (const ent of readdirSync(brainDir, { withFileTypes: true })) {
+          if (!ent.isDirectory()) continue;
+          const p = join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
+          try {
+            const t = Math.floor(statSync(p).mtimeMs / 1000);
+            if (t > latest) latest = t;
+          } catch {}
+        }
       }
       return latest;
     }

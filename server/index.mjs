@@ -1552,9 +1552,33 @@ async function _doRefresh(reason) {
   const runAgCli = async () => {
     for (const acc of agCliDue) {
       const ts = nowSec();
-      const out = await fetchAntigravityCliQuota(acc);
-      if (out.networkHit) state.cache.noteAttempt(acc.id, ts);
-      results.set(acc.id, state.cache.reconcile(out.quota, out.retryAfterSecs, ts));
+      try {
+        const out = await fetchAntigravityCliQuota(acc);
+        if (out.networkHit) state.cache.noteAttempt(acc.id, ts);
+        results.set(acc.id, state.cache.reconcile(out.quota, out.retryAfterSecs, ts));
+      } catch (err) {
+        logLine(`agy cli probe error (${acc.id}): ${err?.message ?? err}`);
+        state.cache.noteAttempt(acc.id, ts);
+        results.set(
+          acc.id,
+          state.cache.reconcile(
+            {
+              id: acc.id,
+              provider: "antigravity",
+              name: acc.name,
+              plan: null,
+              effectiveRemaining: 0,
+              primaryWindows: [],
+              extraWindows: [],
+              status: "error",
+              error: `agy 查詢失敗：${err?.message ?? err}`,
+              updatedAt: ts,
+            },
+            null,
+            ts,
+          ),
+        );
+      }
     }
   };
 
