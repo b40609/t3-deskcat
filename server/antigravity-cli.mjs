@@ -10,7 +10,9 @@
 // - Aborts and kills the process tree immediately if stdout/stderr prints interactive sign-in prompts.
 
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -27,8 +29,10 @@ import { delimiter, dirname, join, resolve } from "node:path";
 const PROBE_TIMEOUT_MS = 30_000;
 const VERSION_TIMEOUT_MS = 5_000;
 const PIPE_DRAIN_TIMEOUT_MS = 2_000;
+const LOGIN_LAUNCH_COOLDOWN_MS = 30_000;
 const MAX_OUTPUT_BYTES = 512 * 1024;
 const MIN_VALID_RESET_TS = 946_684_800; // 2000-01-01T00:00:00Z
+const LOGIN_SCRIPT_PATH = resolve(import.meta.dirname, "..", "scripts", "agy-login.ps1");
 export const MIN_STANDALONE_VERSION = [1, 1, 11];
 export const MIN_ISOLATED_VERSION = [1, 5, 16];
 
@@ -57,6 +61,7 @@ const versionCache = new Map();
 // Per-executable isolation canary result: "verified" | "leaked"
 const isolationCanaryCache = new Map();
 const latchedModelTurnExes = new Set();
+const lastLoginLaunchAt = new Map();
 let latchLoadedFrom = null;
 let keyringCache = { checkedAt: 0, ok: false };
 
@@ -109,14 +114,27 @@ export function agyProfilesRoot(env = process.env, home = homedir()) {
   return join(deskcatConfigDir(env, home), "agy-profiles");
 }
 
-/** Deterministic, path-traversal-safe directory slug for an account id (e.g. `ag:antigravity_ryan` -> `antigravity_ryan`). */
+/**
+ * Deterministic, collision-free, path-traversal-safe directory slug for an account id.
+ * Strictly mirrors Rust `profile_slug_for_account`:
+ * - Per-character replace of non-[A-Za-z0-9._-] with `_`
+ * - ASCII lowercase, trim leading/trailing `.`, truncate to 48 chars (fallback `"acct"`)
+ * - Append `-<first 10 hex of sha256(trimmed raw accountId)>` (prevents case/punctuation/CJK collisions
+ *   and Windows reserved device names like CON/NUL/PRN).
+ */
 export function profileSlugForAccount(accountId) {
   const raw = String(accountId ?? "").trim();
   if (!raw || raw === "ag:agy") return null;
   const stripped = raw.startsWith("ag:") ? raw.slice(3) : raw;
-  const slug = stripped.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+|\.+$/g, "");
-  if (!slug || slug === "." || slug === "..") return null;
-  return slug.slice(0, 96);
+  if (!stripped || stripped === "." || stripped === "..") return null;
+  let mapped = "";
+  for (const ch of stripped) {
+    if (/[A-Za-z0-9._-]/.test(ch)) mapped += ch.toLowerCase();
+    else mapped += "_";
+  }
+  const prefix = mapped.replace(/^\.+|\.+$/g, "").slice(0, 48) || "acct";
+  const hash10 = createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 10);
+  return `${prefix}-${hash10}`;
 }
 
 /** Isolated `agy` home directory owned by DeskCat for one Antigravity account. */
@@ -371,8 +389,8 @@ export function exeFingerprint(exe) {
   }
 }
 
-function probeEnv() {
-  const env = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+function probeEnv(baseEnv = process.env) {
+  const env = { ...baseEnv, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
   delete env.BROWSER;
   delete env.ELECTRON_RUN_AS_NODE;
   return env;
@@ -757,6 +775,50 @@ async function ensureIsolatedCanary(exe, fp, opts = {}) {
   }
 }
 
+async function resolveValidatedAgyExe({ explicitExe = null, isolated, env = process.env, home = homedir(), opts = {} }) {
+  const minVer = isolated ? MIN_ISOLATED_VERSION : MIN_STANDALONE_VERSION;
+  const latchFile = opts.latchFile ?? defaultLatchFilePath();
+  const candidates = [];
+  const primary = explicitExe ?? findAgy(env, home);
+  if (primary) candidates.push(primary);
+  // If no explicit override and isolated mode needs >= 1.5.16, allow falling back to T3's managed agy binary.
+  if (isolated && !explicitExe && env.ANTIGRAVITY_CLI_PATH === undefined) {
+    const t3Exe = findT3ManagedAgy(env, home);
+    if (t3Exe && !candidates.includes(t3Exe)) candidates.push(t3Exe);
+  }
+  if (!candidates.length) {
+    return { ok: false, error: "找不到 agy CLI，請先安裝官方 agy CLI 或 T3 Code" };
+  }
+
+  let lastErr = "找不到 agy CLI，請先安裝官方 agy CLI 或 T3 Code";
+  const versionWorkDir = opts.workDir ?? probeWorkDir();
+  for (const exe of candidates) {
+    const fp = opts.fingerprint ?? exeFingerprint(exe);
+    if (isLatchedModelTurn(fp, latchFile)) {
+      lastErr = "agy CLI 未將 /usage 視為額度查詢，已停用背景輪詢以避免扣費";
+      continue;
+    }
+    const vRes = await checkAgyVersion(exe, fp, versionWorkDir, opts);
+    if (!vRes.ok) {
+      lastErr = vRes.error;
+      continue;
+    }
+    if (versionLt(vRes.ver, minVer)) {
+      lastErr = `agy CLI 版本過舊（需要 ${minVer.join(".")} 以上），無法安全讀取額度`;
+      continue;
+    }
+    if (isolated) {
+      const canary = await ensureIsolatedCanary(exe, fp, opts);
+      if (!canary.ok) {
+        lastErr = canary.error;
+        continue;
+      }
+    }
+    return { ok: true, exe, fp, latchFile };
+  }
+  return { ok: false, error: lastErr };
+}
+
 /**
  * Runs `agy -p /usage --output-format json` either in the native environment (`opts.profileHome` omitted)
  * or inside a dedicated user-signed-in profile home (`opts.profileHome` set).
@@ -764,24 +826,7 @@ async function ensureIsolatedCanary(exe, fp, opts = {}) {
  */
 export async function fetchAntigravityCliQuota(acc, opts = {}) {
   const now = nowSec();
-  const exe = acc.exe ?? findAgy();
-  if (!exe) {
-    return {
-      quota: errorAccount(acc.id, acc.name, now, "error", "找不到 agy CLI"),
-      networkHit: false,
-      retryAfterSecs: null,
-    };
-  }
   const isolated = Boolean(opts.profileHome);
-  const latchFile = opts.latchFile ?? defaultLatchFilePath();
-  const fp = opts.fingerprint ?? exeFingerprint(exe);
-  if (isLatchedModelTurn(fp, latchFile)) {
-    return {
-      quota: errorAccount(acc.id, acc.name, now, "error", "agy CLI 未將 /usage 視為額度查詢，已停用背景輪詢以避免扣費"),
-      networkHit: false,
-      retryAfterSecs: null,
-    };
-  }
   const workDir = opts.workDir ?? (isolated ? opts.profileHome : probeWorkDir());
   if (isolated) {
     try {
@@ -789,39 +834,19 @@ export async function fetchAntigravityCliQuota(acc, opts = {}) {
       mkdirSync(join(opts.profileHome, "AppData", "Local"), { recursive: true });
     } catch {}
   }
-  const vRes = await checkAgyVersion(exe, fp, workDir, opts);
-  if (!vRes.ok) {
+  const resolved = await resolveValidatedAgyExe({
+    explicitExe: acc.exe ?? null,
+    isolated,
+    opts: { ...opts, workDir },
+  });
+  if (!resolved.ok) {
     return {
-      quota: errorAccount(acc.id, acc.name, now, "error", vRes.error),
+      quota: errorAccount(acc.id, acc.name, now, "error", resolved.error),
       networkHit: false,
       retryAfterSecs: null,
     };
   }
-  const minVer = isolated ? MIN_ISOLATED_VERSION : MIN_STANDALONE_VERSION;
-  if (versionLt(vRes.ver, minVer)) {
-    return {
-      quota: errorAccount(
-        acc.id,
-        acc.name,
-        now,
-        "error",
-        `agy CLI 版本過舊（需要 ${minVer.join(".")} 以上），無法安全讀取額度`,
-      ),
-      networkHit: false,
-      retryAfterSecs: null,
-    };
-  }
-
-  if (isolated) {
-    const canary = await ensureIsolatedCanary(exe, fp, opts);
-    if (!canary.ok) {
-      return {
-        quota: errorAccount(acc.id, acc.name, now, "error", canary.error),
-        networkHit: false,
-        retryAfterSecs: null,
-      };
-    }
-  }
+  const { exe, fp, latchFile } = resolved;
 
   const run = await spawnUsageSubprocess(exe, workDir, opts);
   if (!run.ok) {
@@ -904,64 +929,65 @@ export async function fetchAntigravityCliQuota(acc, opts = {}) {
 /**
  * Opens an interactive terminal running the official `agy -p /usage` inside the account's
  * isolated DeskCat profile home so the user can complete Google sign-in directly in `agy`.
+ * Validates CLI version, model-turn latch, and fail-closed isolation canary BEFORE launching.
  * DeskCat never touches, reads, or intercepts any OAuth tokens or authorization codes.
  */
-export function launchAgyProfileLogin(accountId, displayName, env = process.env, home = homedir()) {
-  const exe = findAgy(env, home);
-  if (!exe) {
-    throw new Error("找不到 agy CLI，請先安裝官方 agy CLI 或 T3 Code");
-  }
+export async function launchAgyProfileLogin(accountId, displayName, env = process.env, home = homedir(), opts = {}) {
   const isNative = accountId === "ag:agy";
   const pHome = isNative ? null : profileHomeForAccount(accountId, env, home);
   if (!isNative && !pHome) {
     throw new Error("不支援的帳號識別碼");
   }
+  const nowMs = opts.nowMs ?? Date.now();
+  if (!opts.skipCooldown) {
+    const prevLaunch = lastLoginLaunchAt.get(accountId) ?? 0;
+    if (nowMs - prevLaunch < LOGIN_LAUNCH_COOLDOWN_MS) {
+      throw new Error("請稍候再試：此帳號的官方 agy 登入視窗剛開啟過");
+    }
+  }
+
+  const resolved = await resolveValidatedAgyExe({
+    explicitExe: opts.exe ?? null,
+    isolated: !isNative,
+    env,
+    home,
+    opts,
+  });
+  if (!resolved.ok) {
+    throw new Error(resolved.error);
+  }
+  const { exe } = resolved;
+
   if (pHome) {
     mkdirSync(join(pHome, "AppData", "Roaming"), { recursive: true });
     mkdirSync(join(pHome, "AppData", "Local"), { recursive: true });
   }
-  const childEnv = pHome ? buildIsolatedEnv(pHome, env) : probeEnv();
+  const childEnv = pHome ? buildIsolatedEnv(pHome, env) : probeEnv(env);
   childEnv.DESKCAT_LOGIN_EXE = exe;
   childEnv.DESKCAT_LOGIN_LABEL = String(displayName || accountId).slice(0, 80);
   childEnv.DESKCAT_LOGIN_HOME = pHome || "(系統預設環境)";
 
+  if (opts.dryRun) {
+    if (!opts.skipCooldown) lastLoginLaunchAt.set(accountId, nowMs);
+    return { launched: true, profileHome: pHome, exe };
+  }
+
   if (process.platform === "win32") {
-    // Static PowerShell script encoded as UTF-16LE Base64 and reading all dynamic values from
-    // environment variables: avoids cmd.exe quoting/metacharacter quirks and CJK codepage mangling.
-    const psScript = [
-      "$Host.UI.RawUI.WindowTitle = 'T3 DeskCat - 官方 agy 登入：' + $env:DESKCAT_LOGIN_LABEL",
-      "Write-Host '========================================================' -ForegroundColor Cyan",
-      "Write-Host (' T3 DeskCat — 官方 agy 登入：' + $env:DESKCAT_LOGIN_LABEL) -ForegroundColor Cyan",
-      "Write-Host (' 獨立目錄：' + $env:DESKCAT_LOGIN_HOME) -ForegroundColor DarkGray",
-      "Write-Host '========================================================' -ForegroundColor Cyan",
-      "Write-Host ' 1. 請登入對應此卡片的 Google 帳號（可複製下方官方連結到指定瀏覽器設定檔）'",
-      "Write-Host ' 2. 若瀏覽器顯示授權碼，複製貼到這裡按 Enter 即可'",
-      "Write-Host ' 3. 看到額度回報代表成功，回到 DeskCat 點刷新即可看到即時百分比'",
-      "Write-Host ''",
-      "& $env:DESKCAT_LOGIN_EXE -p /usage",
-      "Write-Host ''",
-      "Write-Host '完成後可按任意鍵關閉此視窗...' -ForegroundColor Green",
-      "$null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')",
-    ].join("\n");
-    childEnv.DESKCAT_LOGIN_ENC = Buffer.from(psScript, "utf16le").toString("base64");
-    const launcher = spawn(
-      "powershell.exe",
-      [
-        "-NoProfile",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        "Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$env:DESKCAT_LOGIN_ENC)",
-      ],
-      {
-        cwd: pHome || home,
-        env: childEnv,
-        detached: true,
-        windowsHide: true,
-        stdio: "ignore",
-      },
-    );
+    // Launch visible console directly via signed conhost.exe + static scripts/agy-login.ps1
+    // (no -WindowStyle Hidden, no -EncodedCommand, no -ExecutionPolicy Bypass, no cmd.exe).
+    const conhost = join(env.SystemRoot || env.WINDIR || "C:\\Windows", "System32", "conhost.exe");
+    const spawnArgs = existsSync(LOGIN_SCRIPT_PATH)
+      ? ["powershell.exe", "-NoProfile", "-File", LOGIN_SCRIPT_PATH]
+      : [exe, "-p", "/usage"];
+    const launcher = spawn(conhost, spawnArgs, {
+      cwd: pHome || home,
+      env: childEnv,
+      detached: true,
+      windowsHide: false,
+      stdio: "ignore",
+    });
     launcher.unref();
+    if (!opts.skipCooldown) lastLoginLaunchAt.set(accountId, nowMs);
     return { launched: true, profileHome: pHome };
   }
   throw new Error("此平台請於終端機手動執行 agy 登入");

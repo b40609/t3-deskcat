@@ -58,7 +58,7 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
   }
   const r = await fetch(`/api/invoke/${encodeURIComponent(cmd)}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-DeskCat-Invoke": "1" },
     body: JSON.stringify(args ?? {}),
     cache: "no-store",
   });

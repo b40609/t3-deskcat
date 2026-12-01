@@ -17,6 +17,7 @@ import {
   profileHomeForAccount,
 } from "./antigravity-cli.mjs";
 import { credStamp, discoverAccounts, recentActivityTs, t3DisabledInstanceIds } from "./discovery.mjs";
+import { validateInvokeRequest } from "./http-guard.mjs";
 import { effectiveCredChanged, minIntervalFor, probeGate } from "./probe-policy.mjs";
 import {
   fetchAntigravityQuota,
@@ -35,7 +36,8 @@ function currentBuildId() {
   try {
     return `${SERVER_BOOT_TS}:${Math.floor(statSync(join(DIST_DIR, "panel.html")).mtimeMs)}`;
   } catch {
-    return String(SERVER_BOOT_TS);
+    // Return null while `dist/` is mid-rebuild so open panels never reload into a 404/blank page.
+    return null;
   }
 }
 const ICON_PATH = join(REPO_ROOT, "src-tauri", "icons", "touch-icon.png");
@@ -1026,6 +1028,7 @@ const state = {
   usageSummary: {},
   agyProfileSignedIn: {},
   prevProfileSignedIn: new Set(),
+  profileSigninInitialized: false,
   lastUsageScan: 0,
   refreshPromise: null,
   loggedIds: "",
@@ -1471,11 +1474,14 @@ async function _doRefresh(reason) {
     if (acc.kind !== "antigravity") continue;
     const signed = hasProfileSignin(acc.id);
     nextProfileSignedIn[acc.id] = signed;
-    if (signed && !state.prevProfileSignedIn.has(acc.id)) {
+    // First refresh only records baseline sign-ins; never treat pre-existing logins on restart
+    // as freshly signed-in.
+    if (state.profileSigninInitialized && signed && !state.prevProfileSignedIn.has(acc.id)) {
       newlySignedInProfiles.add(acc.id);
       state.cache.clearExpired(acc.id);
     }
   }
+  state.profileSigninInitialized = true;
   state.agyProfileSignedIn = nextProfileSignedIn;
   state.prevProfileSignedIn = new Set(
     Object.entries(nextProfileSignedIn)
@@ -1587,10 +1593,10 @@ async function _doRefresh(reason) {
       standaloneCli,
       profileCli,
     });
-    // Always route through mayFetch so rate-limit/error backoff and minInterval are respected
-    // (matches Rust account_min_interval + may_fetch).
+    // Always route through mayFetch so rate-limit/error backoff is strictly honored
+    // even when a profile just signed in (`justSignedIn` only zeroes minInterval, never 429 cooldown).
     const allowRetryErrors = reason === "manual" || reason === "startup" || isChanged || justSignedIn;
-    const shouldFetch = justSignedIn || state.cache.mayFetch(acc.id, now, minInterval, allowRetryErrors);
+    const shouldFetch = state.cache.mayFetch(acc.id, now, justSignedIn ? 0 : minInterval, allowRetryErrors);
 
     if (!shouldFetch) {
       results.set(acc.id, state.cache.skipped(acc.id, placeholder, now));
@@ -1953,17 +1959,17 @@ async function handleInvoke(cmd, args, ctx = {}) {
     requireLoopback();
     const accountId = String(args?.accountId ?? "").trim();
     if (!accountId || !accountId.startsWith("ag:")) {
-      throw Object.assign(new Error("invalid accountId"), { code: 400 });
+      throw Object.assign(new Error("不支援的帳號識別碼"), { code: 400 });
     }
     const found = state.allDiscovered.find((a) => a.id === accountId);
     const label = state.settings.accountPrefs?.[accountId]?.alias?.trim() || found?.name || accountId;
-    return launchAgyProfileLogin(accountId, label);
+    return await launchAgyProfileLogin(accountId, label);
   }
   if (cmd === "clear_agy_profile_login") {
     requireLoopback();
     const accountId = String(args?.accountId ?? "").trim();
     if (!accountId || !accountId.startsWith("ag:") || accountId === "ag:agy") {
-      throw Object.assign(new Error("invalid accountId"), { code: 400 });
+      throw Object.assign(new Error("不支援的帳號識別碼"), { code: 400 });
     }
     clearAgyProfileLogin(accountId);
     state.cache.clearLastGood(accountId);
@@ -2072,6 +2078,10 @@ async function handleRequest(req, res) {
   if (req.method === "POST") {
     if (!pathname.startsWith("/api/invoke/")) {
       return send(res, 404, "text/plain", "not found");
+    }
+    const guard = validateInvokeRequest(req.headers, { port: currentPort, tailscaleIp: boundTsIp });
+    if (!guard.ok) {
+      return send(res, guard.status, "text/plain; charset=utf-8", guard.error);
     }
     const cmd = decodeURIComponent(pathname.slice("/api/invoke/".length));
     let raw;

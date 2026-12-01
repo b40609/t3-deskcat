@@ -12,6 +12,7 @@ import {
   forceFileTokenStorage,
   hasAgyFileToken,
   hasProfileSignin,
+  launchAgyProfileLogin,
   MIN_STANDALONE_VERSION,
   outputLooksSignedOut,
   outputShowsModelTurn,
@@ -293,19 +294,35 @@ test("fetchAntigravityCliQuota end-to-end: success, persisted latch, stdout auth
   }
 });
 
-test("profileSlugForAccount / profileHomeForAccount sanitize ids and reject traversal", () => {
+test("profileSlugForAccount / profileHomeForAccount sanitize ids, match Rust vectors, and reject traversal", () => {
+  const vectors = [
+    ["ag:antigravity_ryan", "antigravity_ryan-815b74e36a"],
+    ["ag:a b", "a_b-2a4e809af4"],
+    ["ag:a  b", "a__b-e6472c1763"],
+    ["ag:a_b", "a_b-0a7e1cf4e2"],
+    ["ag:Ryan", "ryan-793094f574"],
+    ["ag:ryan", "ryan-08f31530ef"],
+    ["ag:中文", "__-dd8e6aceb7"],
+    ["ag:CON", "con-c6480f37f8"],
+    ["ag:../a/b", "_a_b-44bf19f202"],
+  ];
+  for (const [input, expected] of vectors) {
+    assert.equal(profileSlugForAccount(input), expected, `slug mismatch for ${input}`);
+  }
+  assert.equal(profileSlugForAccount("ag:agy"), null);
+  assert.equal(profileSlugForAccount(""), null);
+  assert.equal(profileSlugForAccount(".."), null);
+  assert.equal(profileSlugForAccount("ag:.."), null);
+
   const dir = mkdtempSync(join(tmpdir(), "dc-agy-profiles-"));
   try {
     const env = { DESKCAT_AGY_PROFILES_DIR: dir };
-    assert.equal(profileSlugForAccount("ag:antigravity_ryan"), "antigravity_ryan");
-    assert.equal(profileSlugForAccount("ag:agy"), null);
-    assert.equal(profileSlugForAccount(""), null);
-    assert.equal(profileSlugForAccount(".."), null);
     const p = profileHomeForAccount("ag:../weird/name", env);
     assert.ok(p && p.startsWith(dir), `profile path must remain inside root: ${p}`);
 
     // Filename-only sign-in check + clear
     const pRyan = profileHomeForAccount("ag:antigravity_ryan", env);
+    assert.equal(pRyan, join(dir, "antigravity_ryan-815b74e36a"));
     assert.equal(hasProfileSignin("ag:antigravity_ryan", env), false);
     const cliDir = join(pRyan, ".gemini", "antigravity-cli");
     mkdirSync(cliDir, { recursive: true });
@@ -402,6 +419,79 @@ test("isolated profileHome enforces fail-closed canary before probing real profi
     assert.equal(leakRes.quota.status, "error");
     assert.equal(leakRes.networkHit, false);
     assert.match(leakRes.quota.error, /隔離自檢失敗/);
+
+    // 3. launchAgyProfileLogin enforces version >= 1.5.16, fail-closed canary, and 30s per-account cooldown.
+    const profilesRoot = join(dir, "launch-profiles");
+    const env = { ...process.env, DESKCAT_AGY_PROFILES_DIR: profilesRoot };
+    const oldScript = join(dir, "fake-agy-old.mjs");
+    writeFileSync(oldScript, `if (process.argv.includes("--version")) { console.log("1.5.10"); process.exit(0); }`, "utf8");
+    await assert.rejects(
+      () =>
+        launchAgyProfileLogin("ag:launch_test", "LaunchTest", env, dir, {
+          exe: process.execPath,
+          prefixArgs: [oldScript],
+          latchFile,
+          fingerprint: "fake-launch-old|1|1",
+          skipVersionCache: true,
+          skipCanaryCache: true,
+          dryRun: true,
+          nowMs: 100_000,
+        }),
+      /版本過舊/,
+    );
+
+    // Leaky canary rejected BEFORE launching login terminal.
+    await assert.rejects(
+      () =>
+        launchAgyProfileLogin("ag:launch_test", "LaunchTest", env, dir, {
+          exe: process.execPath,
+          prefixArgs: [scriptPath],
+          latchFile,
+          fingerprint: "fake-launch-leak|1|2",
+          skipVersionCache: true,
+          skipCanaryCache: true,
+          dryRun: true,
+          nowMs: 100_000,
+        }),
+      /隔離自檢失敗/,
+    );
+
+    // Properly isolated 1.5.20 succeeds, then immediate repeat hits 30s cooldown.
+    const okScript = join(dir, "fake-agy-login-ok.mjs");
+    writeFileSync(
+      okScript,
+      `
+        if (process.argv.includes("--version")) { console.log("1.5.20"); process.exit(0); }
+        process.stderr.write("Authentication required. Please visit the URL\\n");
+        process.exit(1);
+      `,
+      "utf8",
+    );
+    const launched = await launchAgyProfileLogin("ag:launch_test", "LaunchTest", env, dir, {
+      exe: process.execPath,
+      prefixArgs: [okScript],
+      latchFile,
+      fingerprint: "fake-launch-ok|1|3",
+      skipVersionCache: true,
+      skipCanaryCache: true,
+      dryRun: true,
+      nowMs: 200_000,
+    });
+    assert.equal(launched.launched, true);
+    await assert.rejects(
+      () =>
+        launchAgyProfileLogin("ag:launch_test", "LaunchTest", env, dir, {
+          exe: process.execPath,
+          prefixArgs: [okScript],
+          latchFile,
+          fingerprint: "fake-launch-ok|1|3",
+          skipVersionCache: true,
+          skipCanaryCache: true,
+          dryRun: true,
+          nowMs: 205_000,
+        }),
+      /剛開啟過/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
   }

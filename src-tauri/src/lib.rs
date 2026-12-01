@@ -175,6 +175,8 @@ struct InnerState {
     last_usage_summary: HashMap<String, usage_stats::UsageSummary>,
     /// Tracks which Antigravity accounts had signed-in DeskCat `agy` profiles on the previous pass.
     prev_agy_profile_signed_in: HashSet<String>,
+    /// False until the first refresh records baseline profile sign-ins (so restarts never bypass cooldowns).
+    profile_signin_initialized: bool,
 }
 
 #[derive(Clone, Default, serde::Serialize)]
@@ -932,13 +934,13 @@ async fn refresh_omnikit_warroom(app: AppHandle) -> warroom::WarRoomView {
 
 /// Opens an interactive terminal running official `agy` in the account's isolated DeskCat profile home.
 #[tauri::command]
-fn launch_agy_profile_login(
+async fn launch_agy_profile_login(
     state: tauri::State<'_, SharedState>,
     account_id: String,
 ) -> Result<(), String> {
-    let id = account_id.trim();
+    let id = account_id.trim().to_string();
     if !id.starts_with("ag:") {
-        return Err("invalid accountId".to_string());
+        return Err(crate::tr!("不支援的帳號識別碼"));
     }
     let label = state
         .0
@@ -948,7 +950,7 @@ fn launch_agy_profile_login(
             let alias = g
                 .settings
                 .account_prefs
-                .get(id)
+                .get(&id)
                 .and_then(|p| p.alias.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -960,8 +962,8 @@ fn launch_agy_profile_login(
                     .map(|a| a.name.clone())
             })
         })
-        .unwrap_or_else(|| id.to_string());
-    providers::antigravity_cli::launch_agy_profile_login(id, &label)
+        .unwrap_or_else(|| id.clone());
+    providers::antigravity_cli::launch_agy_profile_login(&id, &label).await
 }
 
 /// Removes an account's dedicated DeskCat `agy` profile home and refreshes back to offline local usage.
@@ -973,7 +975,7 @@ async fn clear_agy_profile_login(
 ) -> Result<DashboardSnapshot, String> {
     let id = account_id.trim().to_string();
     if !id.starts_with("ag:") || id == "ag:agy" {
-        return Err("invalid accountId".to_string());
+        return Err(crate::tr!("不支援的帳號識別碼"));
     }
     providers::antigravity_cli::clear_agy_profile_login(&id)?;
     if let Ok(mut g) = state.0.lock() {
@@ -1547,29 +1549,30 @@ async fn run_refresh(
         discovered_provider(a) == ProviderKind::Antigravity
             && activity::is_account_active(a.id(), now_start, ACTIVE_WINDOW_SECS)
     });
+    // Scan profile sign-in filenames outside the state Mutex (zero lock contention on FS I/O).
     let mut agy_profile_signed_in: HashMap<String, bool> = HashMap::new();
+    for acc in &discovered {
+        if matches!(acc, DiscoveredAccount::Antigravity { .. }) {
+            let id = acc.id().to_string();
+            let signed = providers::antigravity_cli::has_profile_signin(&id);
+            agy_profile_signed_in.insert(id, signed);
+        }
+    }
     let mut newly_signed_in_profiles: HashSet<String> = HashSet::new();
-    {
-        let mut g = state.0.lock().ok();
-        for acc in &discovered {
-            if matches!(acc, DiscoveredAccount::Antigravity { .. }) {
-                let id = acc.id().to_string();
-                let signed = providers::antigravity_cli::has_profile_signin(&id);
-                agy_profile_signed_in.insert(id.clone(), signed);
-                if let Some(ref mut guard) = g {
-                    if signed && !guard.prev_agy_profile_signed_in.contains(&id) {
-                        newly_signed_in_profiles.insert(id.clone());
-                        guard.cache.clear_expired(&id);
-                    }
+    if let Ok(mut guard) = state.0.lock() {
+        if guard.profile_signin_initialized {
+            for (id, &signed) in &agy_profile_signed_in {
+                if signed && !guard.prev_agy_profile_signed_in.contains(id) {
+                    newly_signed_in_profiles.insert(id.clone());
+                    guard.cache.clear_expired(id);
                 }
             }
         }
-        if let Some(ref mut guard) = g {
-            guard.prev_agy_profile_signed_in = agy_profile_signed_in
-                .iter()
-                .filter_map(|(k, &v)| v.then_some(k.clone()))
-                .collect();
-        }
+        guard.profile_signin_initialized = true;
+        guard.prev_agy_profile_signed_in = agy_profile_signed_in
+            .iter()
+            .filter_map(|(k, &v)| v.then_some(k.clone()))
+            .collect();
     }
 
     for acc in discovered {
@@ -1814,12 +1817,12 @@ async fn run_refresh(
         };
         let allow_retry_errors =
             matches!(reason, RefreshReason::Manual | RefreshReason::Startup) || cred_changed || just_signed_in;
-        let allowed = just_signed_in
-            || state
-                .0
-                .lock()
-                .map(|g| g.cache.may_fetch(&id, now_start, min_interval, allow_retry_errors))
-                .unwrap_or(true);
+        let effective_interval = if just_signed_in { 0 } else { min_interval };
+        let allowed = state
+            .0
+            .lock()
+            .map(|g| g.cache.may_fetch(&id, now_start, effective_interval, allow_retry_errors))
+            .unwrap_or(true);
 
         if !allowed {
             let shown = state
@@ -2877,6 +2880,7 @@ pub fn run() {
             last_usage_today: HashMap::new(),
             last_usage_summary: HashMap::new(),
             prev_agy_profile_signed_in: HashSet::new(),
+            profile_signin_initialized: false,
         })),
         Arc::new(RefreshRuntime::new()),
     );

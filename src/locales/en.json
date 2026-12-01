@@ -550,5 +550,14 @@
   "以官方 agy 重新登入…": "Re-sign in via official agy…",
   "移除 agy 獨立登入": "Remove isolated agy sign-in",
   "確定要移除「{name}」的獨立 agy 登入設定並退回本機用量統計嗎？": "Remove isolated agy sign-in for \"{name}\" and fall back to offline local usage stats?",
-  "點擊開啟官方 agy 登入此帳號的獨立設定目錄（不讀取 T3 憑證）": "Open official agy to sign in to this account's isolated profile (never reads T3 credentials)"
+  "點擊開啟官方 agy 登入此帳號的獨立設定目錄（不讀取 T3 憑證）": "Open official agy to sign in to this account's isolated profile (never reads T3 credentials)",
+  "找不到 agy CLI，請先安裝官方 agy CLI 或 T3 Code": "agy CLI not found. Please install the official agy CLI or T3 Code first",
+  "不支援的帳號識別碼": "Unsupported account ID",
+  "不支援清除此帳號的獨立設定目錄": "Cannot clear isolated profile for this account",
+  "請稍候再試：此帳號的官方 agy 登入視窗剛開啟過": "Please wait: an official agy sign-in window was just opened for this account",
+  "此平台請於終端機手動執行 agy 登入": "Please run agy sign-in manually in a terminal on this platform",
+  "無法開啟官方 agy 登入視窗：{err}": "Failed to open official agy sign-in window: {err}",
+  "無法移除獨立設定目錄：{err}": "Failed to remove isolated profile directory: {err}",
+  "agy 隔離自檢失敗：可能讀到系統金鑰圈，已停用隔離探測": "agy isolation self-check failed: may read the shared OS keyring; isolated probing disabled",
+  "agy 隔離自檢未確認拒絕（可能逾時或無回應），稍後重試": "agy isolation self-check did not confirm sign-out (timed out or no response); try again later"
 }

@@ -1580,15 +1580,29 @@ function renderPicks(snap: DashboardSnapshot) {
 }
 
 let initialBuildId: string | null = null;
+const BUILD_RELOAD_KEY = "deskcat_last_build_reload";
+const BUILD_RELOAD_COOLDOWN_MS = 60_000;
 
 function renderDashboard(snap: DashboardSnapshot) {
   if (snap.buildId) {
     if (initialBuildId == null) {
       initialBuildId = snap.buildId;
     } else if (snap.buildId !== initialBuildId) {
-      // Server/frontend bundle updated while this webview stayed open: reload once cleanly.
-      window.location.reload();
-      return;
+      // Server/frontend bundle updated while this webview stayed open: reload at most once per 60s.
+      let mayReload = true;
+      try {
+        const last = Number(window.sessionStorage.getItem(BUILD_RELOAD_KEY) || "0");
+        if (Number.isFinite(last) && Date.now() - last < BUILD_RELOAD_COOLDOWN_MS) {
+          mayReload = false;
+        } else {
+          window.sessionStorage.setItem(BUILD_RELOAD_KEY, String(Date.now()));
+        }
+      } catch {}
+      if (mayReload) {
+        window.location.reload();
+        return;
+      }
+      initialBuildId = snap.buildId;
     }
   }
   currentSnapshot = snap;
@@ -2020,15 +2034,30 @@ async function triggerAgyProfileLogin(accountId: string, triggerBtn?: HTMLButton
     triggerBtn.disabled = true;
     triggerBtn.textContent = t("已開視窗");
   }
+  const wasSignedIn = Boolean(currentSnapshot?.agyProfileSignedIn?.[accountId]);
   try {
     await invoke("launch_agy_profile_login", { accountId });
-    for (const delayMs of [6000, 16000, 32000]) {
+    // Poll lightweight `rescan_accounts` so newly signed-in profiles probe immediately without
+    // forcing unnecessary network hits on other cached accounts.
+    let detected = false;
+    for (const delayMs of [6000, 16000, 32000, 60000]) {
       window.setTimeout(() => {
-        invoke<DashboardSnapshot>("get_snapshot").then(renderDashboard).catch(() => {});
+        if (detected) return;
+        if (!wasSignedIn && currentSnapshot?.agyProfileSignedIn?.[accountId]) {
+          detected = true;
+          return;
+        }
+        invoke<DashboardSnapshot>("rescan_accounts")
+          .then((snap) => {
+            if (!wasSignedIn && snap?.agyProfileSignedIn?.[accountId]) detected = true;
+            renderDashboard(snap);
+          })
+          .catch(() => {});
       }, delayMs);
     }
   } catch (err) {
-    window.alert(String(err));
+    const raw = err instanceof Error ? err.message : String(err);
+    window.alert(t(raw));
   } finally {
     if (triggerBtn) {
       window.setTimeout(() => {
