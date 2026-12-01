@@ -259,17 +259,25 @@ pub fn discover_accounts(extra_dirs: &[String]) -> Vec<DiscoveredAccount> {
         add_codex(&home, &dir, AccountOrigin::extra_dir(), &mut seen, &mut accounts);
     }
 
-    // 5. Antigravity via official `agy` CLI:
-    //    - Always probed when no live (non-legacy) Antigravity token file was found (non-T3 setups).
-    //    - Also coexists alongside T3 Antigravity when the user explicitly opts in via env var,
-    //      adds `~/.gemini/antigravity*` in `extra_dirs`, or has recent standalone `agy` CLI
-    //      activity in `~/.gemini/antigravity-cli/brain`.
+    // 5. Antigravity via official `agy` CLI (native environment only, zero token copying):
+    //    - Always probed when no T3 Antigravity instance has fresh cached limits (e.g. non-T3
+    //      setups, or while T3 does not expose Antigravity limits over ACP).
+    //    - Also coexists alongside live T3 Antigravity caches when explicitly opted in via env
+    //      var, `extra_dirs` pointing to `~/.gemini/antigravity*`, or recent standalone `agy`
+    //      CLI activity in `~/.gemini/antigravity-cli/brain`.
+    let has_t3_ag = accounts
+        .iter()
+        .any(|a| matches!(a, DiscoveredAccount::Antigravity { .. }));
     if should_include_agy(&accounts, extra_dirs, &home, env_include_agy()) {
         if let Some(exe) = crate::providers::antigravity_cli::find_agy() {
             if crate::providers::antigravity_cli::has_signin() {
                 accounts.push(DiscoveredAccount::AntigravityCli {
                     id: "ag:agy".to_string(),
-                    name: "Antigravity".to_string(),
+                    name: if has_t3_ag {
+                        "agy CLI".to_string()
+                    } else {
+                        "Antigravity".to_string()
+                    },
                     exe,
                     origin: AccountOrigin::native_cli(),
                 });
@@ -476,10 +484,16 @@ fn should_include_agy(
     if let Some(flag) = env_override {
         return flag;
     }
-    let has_live_ag = accounts.iter().any(|a| {
-        matches!(a, DiscoveredAccount::Antigravity { .. })
+    let now = chrono::Utc::now().timestamp();
+    let has_fresh_t3_ag_quota = accounts.iter().any(|a| match a {
+        DiscoveredAccount::Antigravity { cache_path, .. } => {
+            crate::providers::antigravity::cache_has_fresh_limits(cache_path, now)
+        }
+        _ => false,
     });
-    if !has_live_ag {
+    // When T3 supplies no fresh Antigravity quota (e.g. non-T3 setup or T3 PR #43026
+    // awaiting ACP limits), include the single native `agy` CLI sign-in automatically.
+    if !has_fresh_t3_ag_quota {
         return true;
     }
     // User explicitly pointed an extra folder at standalone agy / Antigravity IDE.
@@ -686,15 +700,45 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
+        let cache_file = tmp.join("antigravity_ryan.json");
         let t3_ag = vec![DiscoveredAccount::Antigravity {
             id: "ag:antigravity_ryan".into(),
             name: "Ryan".into(),
-            cache_path: tmp.join("antigravity_ryan.json"),
+            cache_path: cache_file.clone(),
             acp_dir: tmp.join("antigravity-acp"),
             origin: AccountOrigin::t3("antigravity_ryan"),
         }];
 
-        // No standalone activity & no override -> skip to avoid duplicate card with T3.
+        // T3 has no fresh cache (current state after T3 PR #43026) -> auto-include standalone agy.
+        assert!(should_include_agy(&t3_ag, &[], &tmp, None));
+        assert!(!should_include_agy(&t3_ag, &[], &tmp, Some(false)));
+
+        // Stale (> 24h) T3 cache -> still auto-include standalone agy.
+        fs::write(
+            &cache_file,
+            serde_json::json!({
+                "usageLimits": {
+                    "checkedAt": "2026-11-23T01:31:50Z",
+                    "windows": [{ "id": "gemini-weekly", "usedPercent": 10 }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(should_include_agy(&t3_ag, &[], &tmp, None));
+
+        // Fresh T3 cache present -> skip standalone agy unless explicitly requested or recently active.
+        fs::write(
+            &cache_file,
+            serde_json::json!({
+                "usageLimits": {
+                    "checkedAt": chrono::Utc::now().to_rfc3339(),
+                    "windows": [{ "id": "gemini-weekly", "usedPercent": 10 }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
         assert!(!should_include_agy(&t3_ag, &[], &tmp, None));
         // Env override true/false takes precedence.
         assert!(should_include_agy(&t3_ag, &[], &tmp, Some(true)));

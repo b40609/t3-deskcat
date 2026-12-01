@@ -74,6 +74,18 @@ export interface UsageToday {
   costUsd: number | null;
 }
 
+export interface UsageSummary {
+  accountId: string;
+  tokens5h: number;
+  requests5h: number;
+  tokensToday: number;
+  requestsToday: number;
+  tokensWeek: number;
+  requestsWeek: number;
+  costWeekUsd: number | null;
+  lastActiveAt: number | null;
+}
+
 export type TrayStyle = "number" | "ring" | "icon";
 
 export interface AccountPref {
@@ -188,6 +200,7 @@ export interface DashboardSnapshot {
   offline?: boolean;
   forecasts?: Record<string, Forecast>;
   usageToday?: Record<string, UsageToday>;
+  usageSummary?: Record<string, UsageSummary>;
   /** Current pace of each account's shortest window, % per hour. */
   burnRates?: Record<string, number>;
 }

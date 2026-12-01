@@ -528,5 +528,19 @@
   "agy 隔離自檢未確認拒絕（可能逾時或無回應），稍後重試": "agy isolation self-check did not confirm rejection (timeout or empty output); will retry later",
   "僅 AG": "AG only",
   "只顯示 Antigravity 推薦": "Show Antigravity recommendations only",
-  "目前沒有可用的 AG 推薦": "No Antigravity recommendations available right now"
+  "目前沒有可用的 AG 推薦": "No Antigravity recommendations available right now",
+  "{d} 天前": "{d}d ago",
+  "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）": "T3 does not expose Antigravity quota right now (awaiting official ACP support)",
+  "此為本機對話紀錄統計，不連網，非官方百分比": "Local conversation log stats only (offline, not an official percentage)",
+  "本週": "7d",
+  "本週換算 API 牌價約 ${usd}（訂閱方案不會另外收費）": "7d API list-price equivalent ~${usd} (included in subscription, no extra charge)",
+  "近 7 天尚無本機用量": "No local usage in the last 7d",
+  "靜置": "Quiet",
+  "本機": "Local",
+  "本週本機": "7d local",
+  "5h 靜置": "5h quiet",
+  "官方 agy CLI 低頻查詢（原環境執行，僅代表 agy 目前登入帳號）": "Low-frequency official agy CLI probe (native environment, reflects the account currently signed into agy)",
+  "可用優先 → 偏低 → 本機統計 → 用完（最快恢復優先）→ 異常；同級距維持下方手動順序": "Usable first → Low → Local stats → Exhausted (soonest recovery first) → Issues; manual order breaks ties",
+  "憑證已過期：請在終端機執行 agy 重新登入": "Credentials expired: run agy in a terminal to sign in again",
+  "找不到 agy CLI": "agy CLI not found"
 }

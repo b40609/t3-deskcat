@@ -43,6 +43,28 @@ pub(crate) fn extract_usage_limits(raw: &str) -> Option<Value> {
     limits.is_object().then_some(limits)
 }
 
+/// True when a T3 provider cache file contains fresh (`<= MAX_CACHE_AGE_SECS`) non-empty
+/// `usageLimits.windows`. Used by discovery to decide whether T3 currently supplies live
+/// Antigravity quotas or standalone `agy` CLI should coexist automatically.
+pub(crate) fn cache_has_fresh_limits(cache_path: &Path, now: i64) -> bool {
+    let Ok(raw) = std::fs::read_to_string(cache_path) else {
+        return false;
+    };
+    let Some(limits) = extract_usage_limits(&raw) else {
+        return false;
+    };
+    let checked_at = limits
+        .get("checkedAt")
+        .and_then(Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp());
+    if checked_at.is_some_and(|ts| now - ts > MAX_CACHE_AGE_SECS) {
+        return false;
+    }
+    let (primary, extra) = parse_t3_windows(&limits, now);
+    !primary.is_empty() || !extra.is_empty()
+}
+
 pub(crate) fn quota_from_cache_text(
     id: String,
     name: String,

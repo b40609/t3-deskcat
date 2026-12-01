@@ -331,6 +331,7 @@ mod tests {
             offline: false,
             forecasts: HashMap::new(),
             usage_today: HashMap::new(),
+            usage_summary: HashMap::new(),
             burn_rates: HashMap::new(),
         };
         let v = view(&snap);
@@ -379,6 +380,7 @@ mod tests {
             offline: false,
             forecasts: HashMap::new(),
             usage_today: HashMap::new(),
+            usage_summary: HashMap::new(),
             burn_rates: HashMap::new(),
         });
         std::sync::Arc::new(Remote {

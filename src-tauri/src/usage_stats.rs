@@ -47,6 +47,29 @@ pub struct UsageToday {
     pub cost_usd: Option<f64>,
 }
 
+/// Rolling local usage summary per account (5h / today / 7d), derived strictly
+/// from local CLI logs and `usage-ledger.json` with zero network calls.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSummary {
+    pub account_id: String,
+    pub tokens_5h: u64,
+    pub requests_5h: u64,
+    pub tokens_today: u64,
+    pub requests_today: u64,
+    pub tokens_week: u64,
+    pub requests_week: u64,
+    pub cost_week_usd: Option<f64>,
+    /// Unix seconds of newest observed log write or usage bucket (None when never seen).
+    pub last_active_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UsageSnapshot {
+    pub today: HashMap<String, UsageToday>,
+    pub summary: HashMap<String, UsageSummary>,
+}
+
 #[derive(Clone)]
 pub enum Source {
     Claude { account_id: String, config_dir: PathBuf },
@@ -589,20 +612,37 @@ fn known() -> &'static Mutex<Vec<String>> {
     K.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Scans recent logs and returns today's usage per source. Blocking (file IO).
-/// The first time (or when an account appears) it also starts a background
-/// backfill of the last `KEEP_DAYS` days.
-pub fn compute(sources: &[Source]) -> Vec<UsageToday> {
+/// Scans recent logs (last 7 days, fast-skipped via saved byte offsets) and returns
+/// both today's breakdown and rolling 5h / today / 7d summaries per account.
+/// Also starts a background backfill of the last `KEEP_DAYS` days on first run or new accounts.
+pub fn compute_snapshot(sources: &[Source]) -> UsageSnapshot {
     let now = Local::now();
+    let now_ts = now.timestamp();
     let midnight_ts = Local
         .from_local_datetime(&now.date_naive().and_hms_opt(0, 0, 0).unwrap())
         .earliest()
         .map(|t| t.timestamp())
         .unwrap_or(0);
-    // Files touched in the last two days cover anything that can still change.
-    let since = SystemTime::now() - Duration::from_secs(2 * 24 * HOUR as u64);
+    // Cover the full 7-day rolling window synchronously (unchanged files skip in O(1) via offset).
+    let since = SystemTime::now() - Duration::from_secs((7 * 24 * HOUR) as u64);
+    let mut last_file_mtime: HashMap<String, i64> = HashMap::new();
     for src in sources {
+        let acc = src.account();
         for p in files_of(src, since) {
+            if let Ok(mtime) = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)))
+            {
+                let ts = mtime.as_secs() as i64;
+                last_file_mtime
+                    .entry(acc.to_string())
+                    .and_modify(|prev| {
+                        if ts > *prev {
+                            *prev = ts;
+                        }
+                    })
+                    .or_insert(ts);
+            }
             scan_file(src, &p);
         }
     }
@@ -618,29 +658,113 @@ pub fn compute(sources: &[Source]) -> Vec<UsageToday> {
         backfill(sources.to_vec());
     }
 
-    let Ok(mut l) = ledger().lock() else { return Vec::new() };
-    prune(&mut l, now.timestamp());
+    let Ok(mut l) = ledger().lock() else {
+        return UsageSnapshot::default();
+    };
+    prune(&mut l, now_ts);
     if !BACKFILLING.load(Ordering::SeqCst) {
         save(&mut l);
     }
-    let mut out: HashMap<String, UsageToday> = HashMap::new();
-    for (k, a) in &l.buckets {
-        let Some((acc, h, model)) = split_key(k) else { continue };
-        if h + HOUR <= midnight_ts || !ids.iter().any(|i| i == acc) {
-            continue;
-        }
-        let t = out.entry(acc.to_string()).or_insert_with(|| UsageToday { account_id: acc.to_string(), ..Default::default() });
-        t.input_tokens += a.input;
-        t.output_tokens += a.output;
-        t.cache_read_tokens += a.cache_read;
-        t.cache_write_tokens += a.cache_write_5m + a.cache_write_1h;
-        t.total_tokens += a.total();
-        t.requests += a.requests;
-        if let Some(c) = cost_of(model, a) {
-            *t.cost_usd.get_or_insert(0.0) += c.input + c.output + c.cache_read + c.cache_write;
+    build_usage_snapshot(&l.buckets, &ids, &last_file_mtime, now_ts, midnight_ts)
+}
+
+fn build_usage_snapshot(
+    buckets: &HashMap<String, Agg>,
+    ids: &[String],
+    last_file_mtime: &HashMap<String, i64>,
+    now_ts: i64,
+    midnight_ts: i64,
+) -> UsageSnapshot {
+    let cur_hour = now_ts - now_ts.rem_euclid(HOUR);
+    let cut_5h = cur_hour - 4 * HOUR;
+    let cut_week = cur_hour - (7 * 24 - 1) * HOUR;
+    let mut today_map: HashMap<String, UsageToday> = HashMap::new();
+    let mut summary_map: HashMap<String, UsageSummary> = HashMap::new();
+
+    for id in ids {
+        if let Some(&ts) = last_file_mtime.get(id) {
+            summary_map.insert(
+                id.clone(),
+                UsageSummary {
+                    account_id: id.clone(),
+                    last_active_at: Some(ts),
+                    ..Default::default()
+                },
+            );
         }
     }
-    ids.into_iter().map(|i| out.remove(&i).unwrap_or(UsageToday { account_id: i, ..Default::default() })).collect()
+
+    for (k, a) in buckets {
+        let Some((acc, h, model)) = split_key(k) else { continue };
+        if !ids.iter().any(|i| i == acc) {
+            continue;
+        }
+        let tot = a.total();
+        let entry = summary_map
+            .entry(acc.to_string())
+            .or_insert_with(|| UsageSummary {
+                account_id: acc.to_string(),
+                ..Default::default()
+            });
+        if a.requests > 0 {
+            let bucket_ts = h;
+            entry.last_active_at = Some(entry.last_active_at.map_or(bucket_ts, |prev| prev.max(bucket_ts)));
+        }
+        if h >= cut_5h {
+            entry.tokens_5h += tot;
+            entry.requests_5h += a.requests;
+        }
+        if h + HOUR > midnight_ts {
+            entry.tokens_today += tot;
+            entry.requests_today += a.requests;
+            let t = today_map
+                .entry(acc.to_string())
+                .or_insert_with(|| UsageToday {
+                    account_id: acc.to_string(),
+                    ..Default::default()
+                });
+            t.input_tokens += a.input;
+            t.output_tokens += a.output;
+            t.cache_read_tokens += a.cache_read;
+            t.cache_write_tokens += a.cache_write_5m + a.cache_write_1h;
+            t.total_tokens += tot;
+            t.requests += a.requests;
+            if let Some(c) = cost_of(model, a) {
+                *t.cost_usd.get_or_insert(0.0) += c.input + c.output + c.cache_read + c.cache_write;
+            }
+        }
+        if h >= cut_week {
+            entry.tokens_week += tot;
+            entry.requests_week += a.requests;
+            if let Some(c) = cost_of(model, a) {
+                *entry.cost_week_usd.get_or_insert(0.0) += c.input + c.output + c.cache_read + c.cache_write;
+            }
+        }
+    }
+
+    today_map.retain(|_, v| v.requests > 0);
+    summary_map.retain(|_, v| v.requests_week > 0 || v.requests_5h > 0 || v.last_active_at.is_some());
+    UsageSnapshot {
+        today: today_map,
+        summary: summary_map,
+    }
+}
+
+/// Scans recent logs and returns today's usage per source. Blocking (file IO).
+/// The first time (or when an account appears) it also starts a background
+/// backfill of the last `KEEP_DAYS` days.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn compute(sources: &[Source]) -> Vec<UsageToday> {
+    let mut snap = compute_snapshot(sources);
+    sources
+        .iter()
+        .map(|s| {
+            let id = s.account().to_string();
+            snap.today
+                .remove(&id)
+                .unwrap_or(UsageToday { account_id: id, ..Default::default() })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -862,6 +986,56 @@ mod tests {
     fn bucket_keys_round_trip() {
         let k = bucket_key("claude:a b", 1_800_000_000, "claude-opus-5-5");
         assert_eq!(split_key(&k), Some(("claude:a b", 1_800_000_000, "claude-opus-5-5")));
+    }
+
+    #[test]
+    fn rolling_summary_splits_5h_today_and_week_windows() {
+        let now_ts: i64 = 1_800_000_000; // aligned to 3600s boundary: 1800000000 % 3600 == 0
+        let cur_hour = now_ts - now_ts.rem_euclid(HOUR);
+        let midnight_ts = cur_hour - 10 * HOUR;
+        let mut buckets = HashMap::new();
+        // Inside 5h + today + week
+        buckets.insert(
+            bucket_key("ag:a", cur_hour - 2 * HOUR, "gemini-4-neon"),
+            Agg { input: 1000, output: 200, cache_read: 5000, cache_write_5m: 0, cache_write_1h: 0, requests: 3 },
+        );
+        // Outside 5h, inside today + week
+        buckets.insert(
+            bucket_key("ag:a", cur_hour - 6 * HOUR, "gemini-4-neon"),
+            Agg { input: 2000, output: 300, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0, requests: 4 },
+        );
+        // 3 days ago: inside week only
+        buckets.insert(
+            bucket_key("ag:a", cur_hour - 72 * HOUR, "gemini-4-neon"),
+            Agg { input: 10_000, output: 1000, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0, requests: 10 },
+        );
+        // 10 days ago: outside week, still sets last_active_at if nothing newer
+        buckets.insert(
+            bucket_key("ag:old", cur_hour - 10 * 24 * HOUR, "gemini-4-neon"),
+            Agg { input: 500, output: 50, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0, requests: 1 },
+        );
+
+        let mut mtimes = HashMap::new();
+        mtimes.insert("ag:a".to_string(), now_ts - 90);
+        let snap = build_usage_snapshot(
+            &buckets,
+            &["ag:a".to_string(), "ag:old".to_string(), "ag:empty".to_string()],
+            &mtimes,
+            now_ts,
+            midnight_ts,
+        );
+        let a = snap.summary.get("ag:a").unwrap();
+        assert_eq!((a.tokens_5h, a.requests_5h), (6200, 3));
+        assert_eq!((a.tokens_today, a.requests_today), (8500, 7));
+        assert_eq!((a.tokens_week, a.requests_week), (19500, 17));
+        assert!(a.cost_week_usd.is_some_and(|c| c > 0.0));
+        assert_eq!(a.last_active_at, Some(now_ts - 90));
+        assert_eq!(snap.today.get("ag:a").unwrap().total_tokens, 8500);
+
+        let old = snap.summary.get("ag:old").unwrap();
+        assert_eq!((old.tokens_week, old.tokens_5h), (0, 0));
+        assert_eq!(old.last_active_at, Some(cur_hour - 10 * 24 * HOUR));
+        assert!(!snap.summary.contains_key("ag:empty"));
     }
 }
 

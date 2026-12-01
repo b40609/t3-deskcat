@@ -80,10 +80,10 @@ const AG_IDLE_SECS: i64 = 300;
 const AG_TRIGGERED_SECS: i64 = 30;
 const AG_MANUAL_SECS: i64 = 15;
 
-const AG_CLI_ACTIVE_SECS: i64 = 180;
-const AG_CLI_IDLE_SECS: i64 = 600;
-const AG_CLI_TRIGGERED_SECS: i64 = 90;
-const AG_CLI_MANUAL_SECS: i64 = 45;
+const AG_CLI_ACTIVE_SECS: i64 = 300;
+const AG_CLI_IDLE_SECS: i64 = 900;
+const AG_CLI_TRIGGERED_SECS: i64 = 180;
+const AG_CLI_MANUAL_SECS: i64 = 60;
 
 const CODEX_ACTIVE_SECS: i64 = 120;
 const CODEX_IDLE_SECS: i64 = 600;
@@ -166,6 +166,8 @@ struct InnerState {
     last_usage_scan: i64,
     /// Cached today's usage map reused when skipping rapid usage rescans.
     last_usage_today: HashMap<String, usage_stats::UsageToday>,
+    /// Cached rolling 5h / today / 7d local usage summary per account.
+    last_usage_summary: HashMap<String, usage_stats::UsageSummary>,
 }
 
 #[derive(Clone, Default, serde::Serialize)]
@@ -1329,6 +1331,7 @@ fn seed_initial_snapshot(state: &SharedState) {
         offline: false,
         forecasts,
         usage_today: HashMap::new(),
+        usage_summary: HashMap::new(),
         burn_rates,
     };
     recompute_snapshot_metrics(&mut snap, &cfg);
@@ -1361,7 +1364,7 @@ async fn run_refresh(
     state.1.busy.store(true, Ordering::Release);
     let _busy_guard = ArcBoolGuard(state.1.clone());
 
-    let (extra_dirs, settings_copy, prev_usage_scan, prev_usage_today) = state
+    let (extra_dirs, settings_copy, prev_usage_scan, prev_usage_today, prev_usage_summary) = state
         .0
         .lock()
         .map(|g| {
@@ -1370,9 +1373,10 @@ async fn run_refresh(
                 g.settings.clone(),
                 g.last_usage_scan,
                 g.last_usage_today.clone(),
+                g.last_usage_summary.clone(),
             )
         })
-        .unwrap_or_else(|_| (Vec::new(), AppSettings::default(), 0, HashMap::new()));
+        .unwrap_or_else(|_| (Vec::new(), AppSettings::default(), 0, HashMap::new(), HashMap::new()));
 
     let discovered = discover_accounts(&extra_dirs);
     log_discovery_changes(&discovered);
@@ -1446,7 +1450,7 @@ async fn run_refresh(
         RefreshReason::Startup | RefreshReason::Scheduled | RefreshReason::Manual
     ) || (now_start - prev_usage_scan >= USAGE_SCAN_MIN_SECS);
     let usage_task = should_scan_usage.then(|| {
-        tokio::task::spawn_blocking(move || usage_stats::compute(&usage_sources))
+        tokio::task::spawn_blocking(move || usage_stats::compute_snapshot(&usage_sources))
     });
 
     // Detect credential file mtime/size changes across all discovered accounts.
@@ -1472,6 +1476,13 @@ async fn run_refresh(
     let mut non_claude_due: Vec<DiscoveredAccount> = Vec::new();
     // Read once per refresh; read/parse failure = nothing disabled (never blocks refreshing).
     let t3_disabled_ids = discovery::t3_disabled_instance_ids();
+    // Standalone `agy` CLI reflects whichever account is signed into `agy`, even when the
+    // user works in T3 Code; treat any active Antigravity account as CLI activity so it polls
+    // gently every 5 min while active and drops to 15 min when idle.
+    let any_ag_active = discovered.iter().any(|a| {
+        discovered_provider(a) == ProviderKind::Antigravity
+            && activity::is_account_active(a.id(), now_start, ACTIVE_WINDOW_SECS)
+    });
 
     for acc in discovered {
         let id = acc.id().to_string();
@@ -1545,6 +1556,36 @@ async fn run_refresh(
             }
         }
 
+        // T3 Antigravity: zero-network local cache read (`~/.t3/caches/<instance>.json`,
+        // top-level `usageLimits` only). When the T3 cache has no fresh limits, drop any
+        // legacy DeskCat `last_good` snapshot so stale pre-M1 percentages never shadow
+        // the offline local-usage card or displace live `agy CLI` in picks/HUD.
+        if let DiscoveredAccount::Antigravity { ref cache_path, .. } = acc {
+            let t3_disabled = acc
+                .origin()
+                .t3_instance_id
+                .as_ref()
+                .is_some_and(|iid| t3_disabled_ids.contains(iid));
+            let outcome = if t3_disabled {
+                let mut disabled_q = placeholder.clone();
+                disabled_q.status = "idle".to_string();
+                disabled_q.error = Some(tr!("T3 已停用這個實例，不查詢額度"));
+                FetchOutcome::local(disabled_q)
+            } else {
+                providers::antigravity::fetch_antigravity_quota(id.clone(), name.clone(), cache_path).await
+            };
+            if outcome.quota.status != "ok" {
+                if let Ok(mut g) = state.0.lock() {
+                    g.cache.clear_last_good(&id);
+                }
+            }
+            local_fresh_results.push(AccountResult {
+                outcome,
+                freshly_observed: true,
+            });
+            continue;
+        }
+
         // Antigravity ignores credential rewrites as a probe trigger (see `effective_cred_changed`).
         let cred_changed = effective_cred_changed(provider, cred_changed_ids.contains(&id));
 
@@ -1594,13 +1635,17 @@ async fn run_refresh(
             continue;
         }
 
-        let active = activity::is_account_active(&id, now_start, ACTIVE_WINDOW_SECS);
+        let active = if is_ag_cli(&acc) {
+            any_ag_active
+        } else {
+            activity::is_account_active(&id, now_start, ACTIVE_WINDOW_SECS)
+        };
         let t3_disabled = acc
             .origin()
             .t3_instance_id
             .as_ref()
             .is_some_and(|iid| t3_disabled_ids.contains(iid));
-        let gate = if is_t3_cache_account(&acc) && !t3_disabled {
+        let gate = if (is_t3_cache_account(&acc) || is_ag_cli(&acc)) && !t3_disabled {
             ProbeGate::Proceed
         } else {
             probe_gate(provider, &reason, active, t3_disabled)
@@ -1808,24 +1853,24 @@ async fn run_refresh(
         (p, r.outcome.quota.name.to_lowercase(), r.outcome.quota.id.clone())
     });
 
-    let usage_today: HashMap<String, usage_stats::UsageToday> = match usage_task {
+    let (usage_today, usage_summary): (
+        HashMap<String, usage_stats::UsageToday>,
+        HashMap<String, usage_stats::UsageSummary>,
+    ) = match usage_task {
         Some(task) => {
-            let computed = task
-                .await
-                .map(|list| {
-                    list.into_iter()
-                        .filter(|u| u.requests > 0)
-                        .map(|u| (u.account_id.clone(), u))
-                        .collect::<HashMap<_, _>>()
-                })
-                .unwrap_or(prev_usage_today);
+            let computed = task.await.ok();
+            let (today, summary) = match computed {
+                Some(snap) => (snap.today, snap.summary),
+                None => (prev_usage_today, prev_usage_summary),
+            };
             if let Ok(mut g) = state.0.lock() {
                 g.last_usage_scan = Utc::now().timestamp();
-                g.last_usage_today = computed.clone();
+                g.last_usage_today = today.clone();
+                g.last_usage_summary = summary.clone();
             }
-            computed
+            (today, summary)
         }
-        None => prev_usage_today,
+        None => (prev_usage_today, prev_usage_summary),
     };
 
     // Reconcile only freshly observed results; skipped accounts already come straight from cache.
@@ -1930,6 +1975,7 @@ async fn run_refresh(
             offline: false,
             forecasts,
             usage_today,
+            usage_summary,
             burn_rates,
         };
         recompute_snapshot_metrics(&mut snap, &cfg);
@@ -2664,6 +2710,7 @@ pub fn run() {
             cred_stamps: HashMap::new(),
             last_usage_scan: 0,
             last_usage_today: HashMap::new(),
+            last_usage_summary: HashMap::new(),
         })),
         Arc::new(RefreshRuntime::new()),
     );
@@ -3163,6 +3210,7 @@ mod tests {
             offline: false,
             forecasts: HashMap::new(),
             usage_today: HashMap::new(),
+            usage_summary: HashMap::new(),
             burn_rates: HashMap::new(),
         };
         recompute_snapshot_metrics(&mut snap, &settings);
@@ -3184,6 +3232,7 @@ mod tests {
             offline: false,
             forecasts: HashMap::new(),
             usage_today: HashMap::new(),
+            usage_summary: HashMap::new(),
             burn_rates: HashMap::new(),
         }
     }
@@ -3299,6 +3348,7 @@ mod tests {
             offline: false,
             forecasts: HashMap::new(),
             usage_today: HashMap::new(),
+            usage_summary: HashMap::new(),
             burn_rates: HashMap::new(),
         };
 
@@ -3559,6 +3609,7 @@ mod live_probe_tests {
             offline: false,
             forecasts: HashMap::new(),
             usage_today: HashMap::new(),
+            usage_summary: HashMap::new(),
             burn_rates: HashMap::new(),
         };
         recompute_snapshot_metrics(&mut snap, &loaded_settings);

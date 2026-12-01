@@ -1,0 +1,289 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import {
+  fetchAntigravityCliQuota,
+  findAgy,
+  forceFileTokenStorage,
+  hasAgyFileToken,
+  MIN_STANDALONE_VERSION,
+  outputLooksSignedOut,
+  outputShowsModelTurn,
+  parseAgyReport,
+  parseQuotaGroups,
+  parseSemver,
+  versionLt,
+} from "./antigravity-cli.mjs";
+import { recentActivityTs, shouldIncludeAgy } from "./discovery.mjs";
+
+const SAMPLE = JSON.stringify({
+  conversation_id: "",
+  status: "SUCCESS",
+  response: "...",
+  num_turns: 0,
+  command: {
+    name: "usage",
+    data: {
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [
+            { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.535, reset_time: "2026-12-08T01:11:01Z" },
+            { id: "gemini-5h", window: "5h", remaining_fraction: 0.96, reset_time: "2026-12-01T13:37:30Z" },
+          ],
+        },
+        {
+          name: "Claude and GPT models",
+          buckets: [
+            { id: "3p-weekly", window: "weekly", remaining_fraction: 0, reset_time: "2026-12-02T07:11:09Z" },
+            { id: "3p-5h", window: "5h", disabled: true, remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+          ],
+        },
+      ],
+    },
+  },
+});
+
+test("parseAgyReport parses primary + extra buckets and handles disabled / epoch-zero", () => {
+  const now = Date.parse("2026-12-01T10:00:00Z") / 1000;
+  const r = parseAgyReport(SAMPLE, now);
+  assert.equal(r.ok, true);
+  assert.deepEqual(
+    r.primary.map((w) => [w.id, w.label, w.remainingPercent]),
+    [
+      ["gemini-5h", "5h", 96],
+      ["gemini-weekly", "Wk", 54],
+    ],
+  );
+  assert.deepEqual(
+    r.extras.map((w) => [w.id, w.label, w.remainingPercent, w.resetAt != null]),
+    [
+      ["3p-weekly", "3P Wk", 0, true],
+      ["3p-5h", "3P 5h", 0, false],
+    ],
+  );
+});
+
+test("parseQuotaGroups drops untouched 100% rolling sentinel reset time", () => {
+  const now = Date.parse("2026-12-01T00:00:00Z") / 1000;
+  const { primary } = parseQuotaGroups(
+    {
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [{ id: "gemini-weekly", window: "weekly", remaining_fraction: 1, reset_time: "2026-12-08T00:00:00Z" }],
+        },
+      ],
+    },
+    now,
+  );
+  assert.equal(primary[0].remainingPercent, 100);
+  assert.equal(primary[0].resetAt, null);
+});
+
+test("parseSemver and versionLt enforce minimum safe agy version", () => {
+  assert.deepEqual(parseSemver("1.5.16\n"), [1, 5, 16]);
+  assert.deepEqual(parseSemver("Antigravity CLI v1.1.11"), [1, 1, 11]);
+  assert.equal(parseSemver("invalid"), null);
+  assert.equal(versionLt([1, 1, 10], MIN_STANDALONE_VERSION), true);
+  assert.equal(versionLt([1, 1, 11], MIN_STANDALONE_VERSION), false);
+  assert.equal(versionLt([1, 5, 16], MIN_STANDALONE_VERSION), false);
+});
+
+test("outputShowsModelTurn latches on billed turns and non-empty conversation_id", () => {
+  assert.equal(outputShowsModelTurn(SAMPLE), false);
+  assert.equal(outputShowsModelTurn('{"conversation_id":"abc","num_turns":0,"status":"SUCCESS"}'), true);
+  assert.equal(outputShowsModelTurn('{"conversation_id":"","num_turns":1,"status":"SUCCESS"}'), true);
+});
+
+test("outputLooksSignedOut detects auth errors and AGY_ERROR 401", () => {
+  assert.equal(outputLooksSignedOut("Authentication required. Please visit the URL"), true);
+  assert.equal(outputLooksSignedOut('AGY_ERROR: {"status":"UNAUTHENTICATED","error_code":401}'), true);
+  assert.equal(outputLooksSignedOut("all good"), false);
+});
+
+test("file token storage flag and filename-only detection", () => {
+  assert.equal(forceFileTokenStorage("1"), true);
+  assert.equal(forceFileTokenStorage("true"), true);
+  assert.equal(forceFileTokenStorage("0"), false);
+  assert.equal(forceFileTokenStorage("false"), false);
+  assert.equal(forceFileTokenStorage(""), false);
+
+  const dir = mkdtempSync(join(tmpdir(), "dc-agy-cli-"));
+  try {
+    const cliDir = join(dir, ".gemini", "antigravity-cli");
+    mkdirSync(cliDir, { recursive: true });
+    writeFileSync(join(cliDir, "settings.json"), "{}");
+    assert.equal(hasAgyFileToken(dir), false);
+    writeFileSync(join(cliDir, "cli-oauth-token"), "{}");
+    assert.equal(hasAgyFileToken(dir), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shouldIncludeAgy auto-coexists when T3 caches have no fresh limits and steps back when fresh", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dc-agy-coexist-"));
+  try {
+    const cachePath = join(dir, "antigravity_ryan.json");
+    const t3 = [{ kind: "antigravity", id: "ag:antigravity_ryan", cachePath }];
+
+    // Missing cache -> auto-include standalone agy
+    assert.equal(shouldIncludeAgy(t3, [], dir, null), true);
+    assert.equal(shouldIncludeAgy(t3, [], dir, false), false);
+
+    // Stale (> 24h) cache -> auto-include standalone agy
+    writeFileSync(
+      cachePath,
+      JSON.stringify({ usageLimits: { checkedAt: "2026-11-23T01:31:50Z", windows: [{ id: "gemini-weekly", usedPercent: 10 }] } }),
+    );
+    assert.equal(shouldIncludeAgy(t3, [], dir, null), true);
+
+    // Fresh cache -> avoid duplicate unless explicitly requested or recently active
+    writeFileSync(
+      cachePath,
+      JSON.stringify({ usageLimits: { checkedAt: new Date().toISOString(), windows: [{ id: "gemini-weekly", usedPercent: 10 }] } }),
+    );
+    assert.equal(shouldIncludeAgy(t3, [], dir, null), false);
+    assert.equal(shouldIncludeAgy(t3, [], dir, true), true);
+    assert.equal(shouldIncludeAgy(t3, ["~/.gemini/antigravity-cli"], dir, null), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("server sources never reference T3 OAuth token transplant filenames", () => {
+  const banned = ["antigravity-oauth", "-token"].concat().join("");
+  const serverDir = import.meta.dirname;
+  for (const name of readdirSync(serverDir)) {
+    if (!name.endsWith(".mjs")) continue;
+    const text = readFileSync(join(serverDir, name), "utf8");
+    assert.equal(text.includes(banned), false, `${name} must not reference ${banned}`);
+  }
+});
+
+test("findAgy treats explicit empty ANTIGRAVITY_CLI_PATH as authoritative disable", () => {
+  assert.equal(findAgy({ ANTIGRAVITY_CLI_PATH: "", PATH: process.env.PATH }), null);
+  assert.equal(findAgy({ ANTIGRAVITY_CLI_PATH: "   ", PATH: process.env.PATH }), null);
+  assert.equal(findAgy({ ANTIGRAVITY_CLI_PATH: join(tmpdir(), "definitely-missing-agy-xyz") }), null);
+});
+
+test("recentActivityTs scans both antigravity-cli and IDE brain directories for standalone CLI", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dc-agy-act-"));
+  try {
+    const cliDir = join(dir, ".gemini", "antigravity-cli");
+    const ideLogDir = join(dir, ".gemini", "antigravity", "brain", "conv-ide", ".system_generated", "logs");
+    mkdirSync(cliDir, { recursive: true });
+    mkdirSync(ideLogDir, { recursive: true });
+    writeFileSync(join(ideLogDir, "transcript.jsonl"), "{}\n");
+    const ts = recentActivityTs({ kind: "antigravity_cli", provider: "antigravity", configDir: cliDir });
+    assert.ok(ts > 0, "expected IDE brain transcript mtime to count as activity");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fetchAntigravityCliQuota handles spawn errors without TDZ ReferenceError", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dc-agy-tdz-"));
+  try {
+    // On Windows spawning a .cmd directly throws EINVAL synchronously; on Unix missing exe emits error.
+    const badExe = join(dir, process.platform === "win32" ? "fake.cmd" : "missing-agy");
+    if (process.platform === "win32") writeFileSync(badExe, "@echo 1.5.16\r\n");
+    const res = await fetchAntigravityCliQuota(
+      { id: "ag:agy", name: "agy CLI", exe: badExe },
+      { workDir: dir, latchFile: join(dir, "latched.json"), skipVersionCache: true },
+    );
+    assert.equal(res.quota.status, "error");
+    assert.equal(res.networkHit, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fetchAntigravityCliQuota end-to-end: success, persisted latch, stdout auth abort, and grandchild pipe drain", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dc-agy-e2e-"));
+  const latchFile = join(dir, "latched.json");
+  const scriptPath = join(dir, "fake-agy.mjs");
+  const pidFile = join(dir, "grandchild.pid");
+  const writeFake = (body) => writeFileSync(scriptPath, body, "utf8");
+  const acc = { id: "ag:agy", name: "agy CLI", exe: process.execPath };
+  const baseOpts = (fp) => ({
+    workDir: dir,
+    latchFile,
+    prefixArgs: [scriptPath],
+    fingerprint: fp,
+    skipVersionCache: true,
+    probeTimeoutMs: 5000,
+    drainTimeoutMs: 350,
+  });
+
+  try {
+    // 1. Happy path
+    writeFake(`
+      if (process.argv.includes("--version")) { console.log("1.5.16"); process.exit(0); }
+      console.log(${JSON.stringify(SAMPLE)});
+    `);
+    const okRes = await fetchAntigravityCliQuota(acc, baseOpts("fake-ok|1|1"));
+    assert.equal(okRes.quota.status, "ok");
+    assert.equal(okRes.quota.effectiveRemaining, 54);
+    assert.equal(okRes.quota.primaryWindows.length, 2);
+    assert.equal(okRes.quota.extraWindows.length, 2);
+
+    // 2. Model-turn billing latch persists across calls via latchFile
+    writeFake(`
+      if (process.argv.includes("--version")) { console.log("1.5.16"); process.exit(0); }
+      console.log(JSON.stringify({ conversation_id: "conv-billed", num_turns: 1, status: "SUCCESS" }));
+    `);
+    const latchFp = "fake-billed|1|2";
+    const billed1 = await fetchAntigravityCliQuota(acc, baseOpts(latchFp));
+    assert.equal(billed1.quota.status, "error");
+    assert.equal(billed1.networkHit, true);
+    const saved = JSON.parse(readFileSync(latchFile, "utf8"));
+    assert.ok(saved.includes(latchFp), "latched fingerprint persisted to disk");
+    const billed2 = await fetchAntigravityCliQuota(acc, baseOpts(latchFp));
+    assert.equal(billed2.quota.status, "error");
+    assert.equal(billed2.networkHit, false, "persisted latch blocks re-invocation");
+
+    // 3. Interactive sign-in marker on stdout aborts quickly without waiting for probeTimeoutMs
+    writeFake(`
+      if (process.argv.includes("--version")) { console.log("1.5.16"); process.exit(0); }
+      process.stdout.write("Authentication required. Please visit the URL\\n");
+      setTimeout(() => {}, 10000);
+    `);
+    const t0 = Date.now();
+    const authRes = await fetchAntigravityCliQuota(acc, baseOpts("fake-auth-stdout|1|3"));
+    const elapsedAuth = Date.now() - t0;
+    assert.equal(authRes.quota.status, "expired");
+    assert.ok(elapsedAuth < 3000, `stdout auth abort took too long: ${elapsedAuth}ms`);
+
+    // 4. Child exits after printing JSON while a detached grandchild keeps stdout/stderr open
+    writeFake(`
+      import { spawn } from "node:child_process";
+      import { writeFileSync } from "node:fs";
+      if (process.argv.includes("--version")) { console.log("1.5.16"); process.exit(0); }
+      const gc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], {
+        cwd: ${JSON.stringify(tmpdir())},
+        detached: true,
+        stdio: ["ignore", process.stdout, process.stderr],
+        windowsHide: true,
+      });
+      writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid));
+      gc.unref();
+      process.stdout.write(${JSON.stringify(SAMPLE)} + "\\n", () => process.exit(0));
+    `);
+    const t1 = Date.now();
+    const drainRes = await fetchAntigravityCliQuota(acc, baseOpts("fake-grandchild|1|4"));
+    const elapsedDrain = Date.now() - t1;
+    assert.equal(drainRes.quota.status, "ok", `expected ok after pipe drain, got ${drainRes.quota.status}: ${drainRes.quota.error}`);
+    assert.ok(elapsedDrain < 3000, `grandchild pipe drain hung: ${elapsedDrain}ms`);
+  } finally {
+    try {
+      const gcPid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isFinite(gcPid) && gcPid > 0) process.kill(gcPid);
+    } catch {}
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});

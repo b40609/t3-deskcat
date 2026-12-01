@@ -146,6 +146,14 @@ impl QuotaCache {
         }
     }
 
+    /// Drop any previously cached `last_good` quota snapshot for an account whose
+    /// authoritative local cache no longer has fresh limits (e.g. T3 Antigravity).
+    pub fn clear_last_good(&mut self, id: &str) {
+        if self.last_good.remove(id).is_some() {
+            self.dirty = true;
+        }
+    }
+
     /// "expired" or "idle": the status to keep showing for a known-expired account.
     fn expired_status(&self, id: &str) -> &'static str {
         if self.last_idle.contains(id) { "idle" } else { "expired" }
@@ -563,6 +571,20 @@ mod tests {
         let mut other = fresh;
         other.id = "claude:b".into();
         assert!(c.reconcile(other, 1100).primary_windows.is_empty());
+    }
+
+    #[test]
+    fn clear_last_good_prevents_stale_numbers_from_shadowing_idle_local_usage() {
+        let mut c = QuotaCache::default();
+        c.reconcile(acc("ok", 64, Some(5000)), 1000);
+        c.clear_last_good("claude:a");
+        let mut idle = acc("idle", 0, None);
+        idle.primary_windows.clear();
+        idle.error = Some("T3 目前不提供 Antigravity 額度（等官方 ACP 開放）".into());
+        let out = c.reconcile(idle, 9000);
+        assert_eq!(out.status, "idle");
+        assert!(out.primary_windows.is_empty());
+        assert_eq!(out.effective_remaining, 0);
     }
 
     #[test]
