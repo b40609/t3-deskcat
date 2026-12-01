@@ -1556,6 +1556,36 @@ async fn run_refresh(
             }
         }
 
+        // T3 Antigravity: zero-network local cache read (`~/.t3/caches/<instance>.json`,
+        // top-level `usageLimits` only). When the T3 cache has no fresh limits, drop any
+        // legacy DeskCat `last_good` snapshot so stale pre-M1 percentages never shadow
+        // the offline local-usage card or displace live `agy CLI` in picks/HUD.
+        if let DiscoveredAccount::Antigravity { ref cache_path, .. } = acc {
+            let t3_disabled = acc
+                .origin()
+                .t3_instance_id
+                .as_ref()
+                .is_some_and(|iid| t3_disabled_ids.contains(iid));
+            let outcome = if t3_disabled {
+                let mut disabled_q = placeholder.clone();
+                disabled_q.status = "idle".to_string();
+                disabled_q.error = Some(tr!("T3 已停用這個實例，不查詢額度"));
+                FetchOutcome::local(disabled_q)
+            } else {
+                providers::antigravity::fetch_antigravity_quota(id.clone(), name.clone(), cache_path).await
+            };
+            if outcome.quota.status != "ok" {
+                if let Ok(mut g) = state.0.lock() {
+                    g.cache.clear_last_good(&id);
+                }
+            }
+            local_fresh_results.push(AccountResult {
+                outcome,
+                freshly_observed: true,
+            });
+            continue;
+        }
+
         // Antigravity ignores credential rewrites as a probe trigger (see `effective_cred_changed`).
         let cred_changed = effective_cred_changed(provider, cred_changed_ids.contains(&id));
 

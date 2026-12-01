@@ -272,6 +272,13 @@ class QuotaCache {
     }
   }
 
+  clearLastGood(id) {
+    if (Object.prototype.hasOwnProperty.call(this.last_good, id)) {
+      delete this.last_good[id];
+      this.dirty = true;
+    }
+  }
+
   hasPassedReset(id, now) {
     const cached = this.last_good[id];
     if (!cached) return false;
@@ -1475,7 +1482,19 @@ async function _doRefresh(reason) {
       }
     } else if (acc.kind === "antigravity") {
       // Zero-network, zero-subprocess: T3's own usage cache (top-level usageLimits only).
-      const out = await fetchAntigravityQuota(acc);
+      // When T3's cache has no fresh limits, drop any stale pre-M1 `last_good` snapshot so
+      // old percentages never shadow the offline local-usage card or steal HUD picks from `agy CLI`.
+      const isDisabled = Boolean(acc.t3InstanceId && t3Disabled.has(acc.t3InstanceId));
+      const out = isDisabled
+        ? {
+            quota: {
+              ...placeholder,
+              status: "idle",
+              error: "T3 已停用這個實例，不查詢額度",
+            },
+          }
+        : await fetchAntigravityQuota(acc);
+      if (out.quota.status !== "ok") state.cache.clearLastGood(acc.id);
       results.set(acc.id, state.cache.reconcile(out.quota, null, now));
       continue;
     }
