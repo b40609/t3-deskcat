@@ -395,11 +395,16 @@ fn discover_t3(home: &Path, seen: &mut Seen, accounts: &mut Vec<DiscoveredAccoun
                 }
             }
             "codex" => {
-                // Included even when disabled in T3, as long as it is signed in.
-                let auth = home_path
-                    .map(|d| d.join("auth.json"))
-                    .filter(|p| p.exists())
-                    .or_else(|| default_codex_auth(home));
+                // If this T3 Codex instance declares its own `homePath` (e.g. `~/.codex-anne`),
+                // never fall back to the default `~/.codex/auth.json` — otherwise an unauthenticated
+                // secondary instance collides with the primary account and disappears from the panel.
+                let auth = match home_path {
+                    Some(dir) => {
+                        let p = dir.join("auth.json");
+                        (p.exists() || dir.is_dir()).then_some(p)
+                    }
+                    None => default_codex_auth(home),
+                };
                 if let Some(path) = auth {
                     let id = format!("codex:{instance_id}");
                     let name = if display_name == "codex" { "Codex".to_string() } else { display_name };
@@ -760,6 +765,49 @@ mod tests {
         fs::write(transcript_dir.join("transcript.jsonl"), "{}\n").unwrap();
         assert!(should_include_agy(&t3_ag, &[], &tmp, None));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn t3_secondary_codex_without_auth_json_is_not_swallowed_by_default() {
+        let tmp = std::env::temp_dir().join(format!(
+            "dc-t3-codex-unauth-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let primary_codex = tmp.join(".codex");
+        let anne_codex = tmp.join(".codex-anne");
+        let t3_userdata = tmp.join(".t3").join("userdata");
+        fs::create_dir_all(&primary_codex).unwrap();
+        fs::create_dir_all(&anne_codex).unwrap();
+        fs::create_dir_all(&t3_userdata).unwrap();
+        fs::write(primary_codex.join("auth.json"), r#"{"tokens":{"access_token":"t"}}"#).unwrap();
+        fs::write(
+            t3_userdata.join("settings.json"),
+            serde_json::json!({
+                "providerInstances": {
+                    "codex": { "driver": "codex", "displayName": "Kai", "enabled": true, "config": {} },
+                    "codex_anne": {
+                        "driver": "codex",
+                        "displayName": "Anne",
+                        "enabled": true,
+                        "config": { "homePath": "~/.codex-anne" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut seen = Seen::default();
+        let mut accounts = Vec::new();
+        // Temporarily override if T3CODE_HOME isn't set; if set, skip cleanly.
+        if std::env::var_os("T3CODE_HOME").is_none() && std::env::var_os("CODEX_HOME").is_none() {
+            discover_t3(&tmp, &mut seen, &mut accounts);
+            let ids: Vec<&str> = accounts.iter().map(|a| a.id()).collect();
+            assert!(ids.contains(&"codex:codex"), "primary missing: {ids:?}");
+            assert!(ids.contains(&"codex:codex_anne"), "secondary Anne missing: {ids:?}");
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 

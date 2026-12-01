@@ -207,7 +207,12 @@ function discoverT3(home, seen, accounts) {
         });
       }
     } else if (driver === "codex") {
-      const auth = (homePath && existsSync(join(homePath, "auth.json")) ? join(homePath, "auth.json") : null) ?? defaultCodexAuth(home);
+      // If this T3 Codex instance declares its own `homePath` (e.g. `~/.codex-anne`),
+      // never fall back to the default `~/.codex/auth.json` — otherwise an unauthenticated
+      // secondary instance collides with the primary account and disappears from the panel.
+      const auth = homePath
+        ? (existsSync(join(homePath, "auth.json")) || isDir(homePath) ? join(homePath, "auth.json") : null)
+        : defaultCodexAuth(home);
       const id = `codex:${instanceId}`;
       const name = displayName === "codex" ? "Codex" : displayName;
       if (auth && seen.first(auth, id)) {

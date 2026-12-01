@@ -1,7 +1,7 @@
 // Quota providers — pure Node.js parity with src-tauri/src/providers/{claude,antigravity,codex}.rs.
 // Strictly read-only: never writes credential files; Antigravity reads T3's usage cache only.
 
-import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
@@ -561,6 +561,9 @@ export async function fetchCodexQuota(acc) {
   try {
     parsed = JSON.parse(readFileSync(acc.filePath, "utf8"));
   } catch (err) {
+    if (err?.code === "ENOENT" && basename(acc.filePath) === "auth.json" && existsSync(dirname(acc.filePath))) {
+      return { quota: errorAccount(acc.id, "codex", acc.name, now, "expired", "尚未登入 Codex / ChatGPT"), networkHit: false, retryAfterSecs: null };
+    }
     return { quota: errorAccount(acc.id, "codex", acc.name, now, "error", `無法讀取憑證: ${err.message}`), networkHit: false, retryAfterSecs: null };
   }
   const tokens = parsed?.tokens;

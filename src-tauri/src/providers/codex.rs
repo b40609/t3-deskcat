@@ -33,6 +33,18 @@ async fn fetch_codex_quota_at(
     let raw = match fs::read_to_string(auth_path) {
         Ok(s) => s,
         Err(err) => {
+            if err.kind() == std::io::ErrorKind::NotFound
+                && auth_path.file_name().and_then(|n| n.to_str()) == Some("auth.json")
+                && auth_path.parent().is_some_and(Path::is_dir)
+            {
+                return FetchOutcome::local(error_account(
+                    id,
+                    name,
+                    now,
+                    "expired",
+                    crate::tr!("尚未登入 Codex / ChatGPT"),
+                ));
+            }
             return FetchOutcome::local(error_account(
                 id,
                 name,
@@ -622,6 +634,11 @@ mod tests {
             fetch_codex_quota(&client, "codex:m".into(), "Codex".into(), &dir.join("missing.json")).await;
         assert_eq!(missing.quota.status, "error");
         assert!(!missing.network_hit);
+
+        let missing_auth =
+            fetch_codex_quota(&client, "codex:anne".into(), "Anne".into(), &dir.join("auth.json")).await;
+        assert_eq!(missing_auth.quota.status, "expired");
+        assert!(!missing_auth.network_hit);
 
         let bad_path = dir.join("bad.json");
         fs::write(&bad_path, "{bad").unwrap();
