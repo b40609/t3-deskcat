@@ -1,7 +1,9 @@
 // Headless screenshot + checks of the built quota panel (dist/), for "done" evidence.
 //
 //   npm run build            # or deploy:local, so dist/ is current
-//   npm run shot -- [--out <dir>] [--set key=value ...]
+//   npm run shot -- [--out <dir>] [--set key=value ...] [--warroom none|fixture]
+//   --warroom fixture: feed the OmniKit War Room card a v2 snapshot view (long titles,
+//   running threads, a blocked URL); default none = no snapshot.json (card hidden).
 //
 // - Display settings come from the real %APPDATA%\t3-deskcat\settings.json (the user's actual
 //   theme / layout / appearance / usage display); account-private fields are dropped.
@@ -19,8 +21,10 @@ const dist = join(repo, "dist");
 const args = process.argv.slice(2);
 let outDir = join(tmpdir(), "t3-deskcat-shots");
 const overrides = {};
+let warroomMode = "none";
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--out") outDir = resolve(args[++i]);
+  else if (args[i] === "--warroom") warroomMode = args[++i];
   else if (args[i] === "--set") {
     const [k, ...v] = args[++i].split("=");
     const raw = v.join("=");
@@ -85,17 +89,41 @@ const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/cs
   ".png": "image/png", ".ttf": "font/ttf", ".woff2": "font/woff2", ".json": "application/json", ".ico": "image/x-icon" };
 const ORIGIN = "http://deskcat.fixture";
 
+const WARROOM_FIXTURE = {
+  present: true, stale: false, unsupported_schema: false, schema_version: 2, generated_at: "2026-12-01T01:00:00Z",
+  attention: [
+    { kind: "needs_me", project_id: "t3-deskcat", project_name: "t3-deskcat", thread_id: "t1", title: "M1 cache quota + war room HUD acceptance review with a very long title",
+      is_mainline: true, status_tag: "【等你決定】", reason: "等你回答", provider_instance_id: "claude_ryan", model: "claude-opus-5-5",
+      updated_at: "2026-12-01T00:59:00Z", open_url: "t3://thread/t1" },
+    { kind: "harvestable", project_id: "omnikit", project_name: "OmniKit", thread_id: "t2", title: "研究結果可以收進主線",
+      is_mainline: false, status_tag: "【完成待收尾】", reason: "可收尾", provider_instance_id: "antigravity_ryan", model: "gemini-3-pro",
+      updated_at: "2026-12-01T00:30:00Z", open_url: "javascript:alert(1)" },
+    { kind: "sick", project_id: "catos", project_name: "CatOS", thread_id: "t5", title: "卡住的對話",
+      is_mainline: false, status_tag: "【卡住】", reason: "超過 2 小時沒動靜", provider_instance_id: "codex_a", model: "gpt-6.2",
+      updated_at: "2026-12-01T00:10:00Z", open_url: "http://127.0.0.1:3773/t5" },
+  ],
+  running: [
+    { kind: "running", project_id: "brand", project_name: "brand", thread_id: "t3", title: "跑測試", is_mainline: false, status_tag: "",
+      reason: "", provider_instance_id: "codex_a", model: "gpt-6.2", updated_at: "2026-12-01T00:58:00Z", open_url: "https://example.com/t3" },
+  ],
+  sick_count: 1, error: null,
+};
+const warroomBody = () => (warroomMode === "fixture" ? WARROOM_FIXTURE : { present: false, stale: false, unsupported_schema: false,
+  schema_version: 1, generated_at: null, attention: [], running: [], sick_count: 0, error: null });
+
 async function open(browserType, contextOpts) {
   const browser = await browserType.launch();
   const ctx = await browser.newContext({ ...contextOpts, colorScheme: settings.appearance === "light" ? "light" : "dark" });
   const page = await ctx.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
+  page.on("console", (m) => m.type() === "error" && errors.push(`console: ${m.text()}`));
   await page.route(`${ORIGIN}/**`, async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname.startsWith("/api/invoke/")) {
       const cmd = url.pathname.slice("/api/invoke/".length);
-      const body = cmd === "get_snapshot" ? snapshot : cmd === "get_settings" ? settings : {};
+      const body = cmd === "get_snapshot" ? snapshot : cmd === "get_settings" ? settings
+        : cmd === "get_omnikit_warroom" || cmd === "refresh_omnikit_warroom" ? warroomBody() : {};
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
     }
     const file = join(dist, url.pathname === "/" ? "panel.html" : decodeURIComponent(url.pathname));
@@ -106,6 +134,23 @@ async function open(browserType, contextOpts) {
   await page.waitForSelector("[data-acc-id]", { timeout: 10000 });
   await page.waitForTimeout(400);
   return { browser, page, errors };
+}
+
+async function warroomChecks(page) {
+  return page.evaluate(() => {
+    const root = document.getElementById("sec-warroom");
+    const de = document.documentElement;
+    const visible = !!root && !root.hidden && root.offsetParent !== null;
+    const over = (el) => Math.max(0, el.scrollWidth - el.clientWidth);
+    return {
+      visible,
+      attentionRows: visible ? root.querySelectorAll(".wr-row").length : 0,
+      runningRows: visible ? root.querySelectorAll(".wr-run-row").length : 0,
+      openButtons: visible ? Array.from(root.querySelectorAll(".wr-open")).map((b) => b.dataset.url) : [],
+      cardOverflowX: visible ? over(root) : 0,
+      pageOverflowX: Math.max(0, de.scrollWidth - de.clientWidth),
+    };
+  });
 }
 
 async function rowChecks(page) {
@@ -120,7 +165,7 @@ async function rowChecks(page) {
   });
 }
 
-const report = { settingsSource: existsSync(settingsPath) ? settingsPath : "(none, defaults)", look: {
+const report = { warroomMode, settingsSource: existsSync(settingsPath) ? settingsPath : "(none, defaults)", look: {
   panelTheme: settings.panelTheme, panelLayout: settings.panelLayout, appearance: settings.appearance,
   usageDisplay: settings.usageDisplay, panelOpacity: settings.panelOpacity }, overrides, shots: [], checks: {} };
 let failed = false;
@@ -135,7 +180,18 @@ let failed = false;
   report.checks.desktopRows = rows;
   report.checks.desktopOrder = rows.map((r) => r.id);
   report.checks.desktopPageErrors = errors;
-  if (errors.length) failed = true;
+  report.checks.desktopWarroom = await warroomChecks(page);
+  if (errors.length || report.checks.desktopWarroom.pageOverflowX > 0 || report.checks.desktopWarroom.cardOverflowX > 0) failed = true;
+  if (warroomMode === "fixture") {
+    const narrow = join(outDir, "desktop-panel-320.png");
+    await page.setViewportSize({ width: 320, height: 760 });
+    await page.waitForTimeout(200);
+    report.checks.narrowWarroom = await warroomChecks(page);
+    await page.screenshot({ path: narrow, fullPage: true });
+    report.shots.push(narrow);
+    if (report.checks.narrowWarroom.pageOverflowX > 0 || report.checks.narrowWarroom.cardOverflowX > 0) failed = true;
+    await page.setViewportSize({ width: 400, height: 760 });
+  }
   // settings > panel pane, to show which theme / layout options are offered
   await page.click("#btn-settings").catch(() => {});
   await page.click('[data-tab="panel"], [data-pane-tab="panel"], [data-target="panel"]').catch(() => {});
@@ -183,6 +239,8 @@ let failed = false;
     }
     return { overflowX, minInputFontPx: inputs.length ? Math.min(...inputs) : null, visibleInputs: inputs.length, scrollOk };
   });
+  report.checks.phoneWarroom = await warroomChecks(page);
+  if (report.checks.phoneWarroom.cardOverflowX > 0) failed = true;
   report.checks.phone = { ...m, pageErrors: errors, rows: (await rowChecks(page)).map((r) => ({ id: r.id, cls: r.cls, opacity: r.opacity })) };
   if (errors.length || m.overflowX > 0 || (m.minInputFontPx != null && m.minInputFontPx < 16) || m.scrollOk === false) failed = true;
   await browser.close();

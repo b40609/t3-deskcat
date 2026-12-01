@@ -22,6 +22,7 @@ mod settings;
 mod support;
 mod tray_icon;
 mod usage_stats;
+mod warroom;
 
 use crate::discovery::{discover_accounts, DiscoveredAccount};
 use crate::models::{
@@ -259,6 +260,12 @@ async fn remote_invoke(
     let json = |v: serde_json::Result<serde_json::Value>| v.map_err(|e| (500u16, e.to_string()));
     match cmd.as_str() {
         "get_snapshot" => json(serde_json::to_value(state.0.lock().ok().and_then(|g| g.snapshot.clone()))),
+        "get_omnikit_warroom" => {
+            let v = tokio::task::spawn_blocking(warroom::load_current)
+                .await
+                .unwrap_or_default();
+            json(serde_json::to_value(v))
+        }
         "get_settings" => json(serde_json::to_value(state.0.lock().map(|g| g.settings.clone()).unwrap_or_default())),
         "refresh_now" => json(serde_json::to_value(run_refresh(&app, &state, RefreshReason::Manual).await)),
         "rescan_accounts" => json(serde_json::to_value(run_refresh(&app, &state, RefreshReason::DiscoverOnly).await)),
@@ -894,6 +901,78 @@ fn open_target(target: String) -> Result<(), String> {
     support::open_target(&target)
 }
 
+/// OmniKit War Room view from `~/.omnikit/cockpit/snapshot.json` (`present: false` when absent).
+#[tauri::command]
+async fn get_omnikit_warroom() -> warroom::WarRoomView {
+    tauri::async_runtime::spawn_blocking(warroom::load_current)
+        .await
+        .unwrap_or_default()
+}
+
+/// Runs OmniKit's collector (15 s timeout, no console window), then re-reads the snapshot.
+#[tauri::command]
+async fn refresh_omnikit_warroom(app: AppHandle) -> warroom::WarRoomView {
+    let result = warroom::run_collector().await;
+    let mut view = tauri::async_runtime::spawn_blocking(warroom::load_current)
+        .await
+        .unwrap_or_default();
+    view.refresh = Some(result);
+    let _ = app.emit("omnikit-warroom", &view);
+    view
+}
+
+/// Opens a War Room link; only allowlisted schemes/hosts are ever handed to the shell.
+#[tauri::command]
+fn open_omnikit_url(url: String) -> Result<(), String> {
+    let safe = warroom::safe_open_url(&url).ok_or_else(|| "blocked url".to_string())?;
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(&safe);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(&safe);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&safe);
+        c
+    };
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Every `warroom::POLL_SECS`: re-read the snapshot, push it to the panel, and raise a
+/// desktop notification for each `needs_me` item that appeared since the last poll.
+/// The first read only records what is already there.
+fn spawn_warroom_poll(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let view = tauri::async_runtime::spawn_blocking(|| {
+                let view = warroom::load_current();
+                let fresh = warroom::state()
+                    .lock()
+                    .map(|mut st| st.new_needs_me(&view))
+                    .unwrap_or_default();
+                (view, fresh)
+            })
+            .await;
+            if let Ok((view, fresh)) = view {
+                for item in &fresh {
+                    let (title, body) = warroom::notification_text(item);
+                    let _ = app.notification().builder().title(&title).body(&body).show();
+                }
+                let _ = app.emit("omnikit-warroom", &view);
+            }
+            tokio::time::sleep(Duration::from_secs(warroom::POLL_SECS)).await;
+        }
+    });
+}
+
 #[tauri::command]
 fn qr_svg(text: String) -> Result<String, String> {
     support::qr_svg(&text)
@@ -1053,11 +1132,16 @@ fn discovered_name(acc: &DiscoveredAccount) -> &str {
     }
 }
 
+/// Only the standalone `agy` CLI account spawns a subprocess; T3 Antigravity instances
+/// are a local read of T3's provider cache.
 fn is_ag_cli(acc: &DiscoveredAccount) -> bool {
-    matches!(
-        acc,
-        DiscoveredAccount::Antigravity { .. } | DiscoveredAccount::AntigravityCli { .. }
-    )
+    matches!(acc, DiscoveredAccount::AntigravityCli { .. })
+}
+
+/// T3 Antigravity instance read from T3's per-instance provider cache: a free local
+/// read, so it is never held back by the "active accounts only" probe gate.
+fn is_t3_cache_account(acc: &DiscoveredAccount) -> bool {
+    matches!(acc, DiscoveredAccount::Antigravity { .. })
 }
 
 /// File `(mtime_secs, byte_len)` for an account's local credential file, so we detect
@@ -1065,9 +1149,9 @@ fn is_ag_cli(acc: &DiscoveredAccount) -> bool {
 fn cred_stamp(acc: &DiscoveredAccount) -> Option<(i64, u64)> {
     let path = match acc {
         DiscoveredAccount::Claude { credentials_path, .. } => credentials_path,
-        DiscoveredAccount::Antigravity { token_path, .. } => token_path,
         DiscoveredAccount::Codex { auth_path, .. } => auth_path,
-        DiscoveredAccount::AntigravityCli { .. } => return None,
+        // T3 Antigravity quota comes from T3's cache file, not a credential file.
+        DiscoveredAccount::Antigravity { .. } | DiscoveredAccount::AntigravityCli { .. } => return None,
     };
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta
@@ -1315,17 +1399,10 @@ async fn run_refresh(
                     codex_home: d.to_path_buf(),
                 })
             }
-            DiscoveredAccount::Antigravity { id, token_path, is_legacy_gemini, .. } => {
-                token_path.parent().map(|d| usage_stats::Source::Antigravity {
+            DiscoveredAccount::Antigravity { id, acp_dir, .. } => {
+                Some(usage_stats::Source::Antigravity {
                     account_id: id.clone(),
-                    brain_dirs: if *is_legacy_gemini {
-                        vec![
-                            d.join("antigravity-cli").join("brain"),
-                            d.join("antigravity").join("brain"),
-                        ]
-                    } else {
-                        vec![d.join("brain")]
-                    },
+                    brain_dirs: vec![acp_dir.join("brain")],
                 })
             }
             DiscoveredAccount::AntigravityCli { id, .. } => {
@@ -1523,7 +1600,11 @@ async fn run_refresh(
             .t3_instance_id
             .as_ref()
             .is_some_and(|iid| t3_disabled_ids.contains(iid));
-        let gate = probe_gate(provider, &reason, active, t3_disabled);
+        let gate = if is_t3_cache_account(&acc) && !t3_disabled {
+            ProbeGate::Proceed
+        } else {
+            probe_gate(provider, &reason, active, t3_disabled)
+        };
         if gate != ProbeGate::Proceed {
             // No network: keep showing the last cached numbers with their own `updated_at`.
             // Without any cache the card reads "idle, updates on next use".
@@ -1614,13 +1695,9 @@ async fn run_refresh(
                     tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
                 }
                 let outcome = match acc {
-                    DiscoveredAccount::Antigravity {
-                        id,
-                        name,
-                        token_path,
-                        is_legacy_gemini,
-                        ..
-                    } => fetch_antigravity_quota(id, name, &token_path, is_legacy_gemini).await,
+                    DiscoveredAccount::Antigravity { id, name, cache_path, .. } => {
+                        fetch_antigravity_quota(id, name, &cache_path).await
+                    }
                     DiscoveredAccount::AntigravityCli { id, name, exe, .. } => {
                         providers::antigravity_cli::fetch_antigravity_cli_quota(id, name, &exe)
                             .await
@@ -2682,9 +2759,13 @@ pub fn run() {
             usage_report,
             open_analytics,
             add_account_login,
+            get_omnikit_warroom,
+            refresh_omnikit_warroom,
+            open_omnikit_url,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+            spawn_warroom_poll(handle.clone());
             position_pet_initial(&handle, &loaded_settings);
             if let Some(pet) = app.get_webview_window("pet") {
                 if loaded_settings.show_pet {
@@ -3440,8 +3521,8 @@ mod live_probe_tests {
                 DiscoveredAccount::Claude { id, name, credentials_path, .. } => {
                     fetch_claude_quota(&client, id, name, &credentials_path).await
                 }
-                DiscoveredAccount::Antigravity { id, name, token_path, is_legacy_gemini, .. } => {
-                    fetch_antigravity_quota(id, name, &token_path, is_legacy_gemini).await
+                DiscoveredAccount::Antigravity { id, name, cache_path, .. } => {
+                    fetch_antigravity_quota(id, name, &cache_path).await
                 }
                 DiscoveredAccount::AntigravityCli { id, name, exe, .. } => {
                     providers::antigravity_cli::fetch_antigravity_cli_quota(id, name, &exe).await
@@ -3748,7 +3829,7 @@ mod live_probe_tests {
                 }
 
                 let active = activity::is_account_active(&id, now, ACTIVE_WINDOW_SECS);
-                if probe_gate(provider, &reason, active, false) != ProbeGate::Proceed {
+                if !is_t3_cache_account(&acc) && probe_gate(provider, &reason, active, false) != ProbeGate::Proceed {
                     let sk = cache.skipped(&id, placeholder, now);
                     tick_skipped += 1;
                     statuses.push(format!("{}:{}(inactive)", sk.name, sk.status));
@@ -3789,11 +3870,11 @@ mod live_probe_tests {
                         }
                         fetch_claude_quota(&client, id, name, &credentials_path).await
                     }
-                    DiscoveredAccount::Antigravity { id, name, token_path, is_legacy_gemini, .. } => {
+                    DiscoveredAccount::Antigravity { id, name, cache_path, .. } => {
                         if tick_ag_http > 0 {
                             tokio::time::sleep(Duration::from_millis(200)).await;
                         }
-                        fetch_antigravity_quota(id, name, &token_path, is_legacy_gemini).await
+                        fetch_antigravity_quota(id, name, &cache_path).await
                     }
                     DiscoveredAccount::AntigravityCli { id, name, exe, .. } => {
                         providers::antigravity_cli::fetch_antigravity_cli_quota(id, name, &exe).await

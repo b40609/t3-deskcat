@@ -19,6 +19,7 @@ import {
   readLocalCodexQuota,
 } from "./providers.mjs";
 import { setPriceOverrides, UsageLedger } from "./usage.mjs";
+import { getWarRoom, refreshWarRoom, safeOpenUrl } from "./warroom.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const DIST_DIR = join(REPO_ROOT, "dist");
@@ -1323,9 +1324,7 @@ function buildSources(discovered) {
     return {
       kind: "antigravity",
       accountId: a.id,
-      brainDirs: a.isLegacyGemini
-        ? [join(a.configDir, "antigravity-cli", "brain"), join(a.configDir, "antigravity", "brain")]
-        : [join(a.configDir, "brain")],
+      brainDirs: [join(a.configDir, "brain")],
     };
   });
 }
@@ -1404,6 +1403,8 @@ async function _doRefresh(reason) {
 
   const credChanged = new Set();
   for (const acc of discovered) {
+    // Antigravity reads T3's usage cache; no credential file is watched for it.
+    if (acc.provider === "antigravity") continue;
     const stamp = credStamp(acc);
     if (stamp) {
       const prev = state.credStamps.get(acc.id);
@@ -1456,6 +1457,11 @@ async function _doRefresh(reason) {
         results.set(acc.id, state.cache.reconcile(localQ, null, now));
         continue;
       }
+    } else if (acc.provider === "antigravity") {
+      // Zero-network, zero-subprocess: T3's own usage cache (top-level usageLimits only).
+      const out = await fetchAntigravityQuota(acc);
+      results.set(acc.id, state.cache.reconcile(out.quota, null, now));
+      continue;
     }
 
     // Antigravity ignores credential rewrites as a probe trigger (see effectiveCredChanged).
@@ -1520,25 +1526,8 @@ async function _doRefresh(reason) {
     results.set(acc.id, state.cache.reconcile(out.quota, out.retryAfterSecs, ts));
   }
 
-  // Split non-Claude into Antigravity (cold-start CLI probes: strictly sequential with
-  // 1.2-2.5s jitter only after real CLI hits) and Codex (lightweight HTTP: max 2 concurrent).
-  const agDue = otherDue.filter((a) => a.provider === "antigravity");
-  const codexDue = otherDue.filter((a) => a.provider !== "antigravity");
-
-  const runAgSequential = async () => {
-    let prevNetworkHit = false;
-    for (const acc of agDue) {
-      if (prevNetworkHit) {
-        const jitterMs = 1200 + Math.floor(Math.random() * 1301);
-        await new Promise((r) => setTimeout(r, jitterMs));
-      }
-      const ts = nowSec();
-      const out = await fetchAntigravityQuota(acc);
-      if (out.networkHit) state.cache.noteAttempt(acc.id, ts);
-      prevNetworkHit = Boolean(out.networkHit);
-      results.set(acc.id, state.cache.reconcile(out.quota, out.retryAfterSecs, ts));
-    }
-  };
+  // Antigravity never reaches here (served from T3's cache above); Codex: lightweight HTTP, max 2 concurrent.
+  const codexDue = otherDue;
 
   const runCodexPool = async () => {
     let nextIdx = 0;
@@ -1557,7 +1546,7 @@ async function _doRefresh(reason) {
     );
   };
 
-  await Promise.all([runAgSequential(), runCodexPool()]);
+  await runCodexPool();
 
   const accounts = discovered.map((acc) => results.get(acc.id)).filter(Boolean);
   const doneTs = nowSec();
@@ -1663,6 +1652,21 @@ async function handleInvoke(cmd, args, ctx = {}) {
 
   if (cmd === "get_snapshot") {
     return state.snapshot ?? (await runRefresh("startup"));
+  }
+  if (cmd === "get_omnikit_warroom") {
+    return await getWarRoom();
+  }
+  if (cmd === "refresh_omnikit_warroom") {
+    requireLoopback(); // spawns the local OmniKit collector
+    return await refreshWarRoom();
+  }
+  if (cmd === "open_omnikit_url") {
+    requireLoopback();
+    const safe = safeOpenUrl(args?.url);
+    if (!safe) throw Object.assign(new Error("blocked url"), { code: 400 });
+    const opener = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open";
+    spawn(opener, [safe], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+    return null;
   }
   if (cmd === "get_settings") {
     return state.settings;
@@ -1915,6 +1919,10 @@ async function handleRequest(req, res) {
     return send(res, 405, "text/plain", "GET or POST");
   }
 
+  if (pathname === "/api/omnikit-snapshot") {
+    // Read-only War Room view of ~/.omnikit/cockpit/snapshot.json (same shape as the Tauri command).
+    return send(res, 200, "application/json; charset=utf-8", JSON.stringify(await getWarRoom()));
+  }
   if (pathname === "/api/snapshot") {
     if (!state.snapshot) return send(res, 503, "application/json", '{"loading":true}');
     return send(res, 200, "application/json; charset=utf-8", JSON.stringify(legacyMobileView(state.snapshot)));

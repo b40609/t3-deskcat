@@ -25,6 +25,8 @@ pub enum SourceKind {
     T3,
     NativeCli,
     ExtraDir,
+    /// Kept for the `quota_v1.json` contract; no discovery path produces it anymore.
+    #[allow(dead_code)]
     Legacy,
 }
 
@@ -64,6 +66,7 @@ impl AccountOrigin {
             t3_instance_id: None,
         }
     }
+    #[allow(dead_code)]
     pub fn legacy() -> Self {
         Self {
             source_kind: SourceKind::Legacy,
@@ -83,11 +86,16 @@ pub enum DiscoveredAccount {
         credentials_path: PathBuf,
         origin: AccountOrigin,
     },
+    /// A T3 Code Antigravity instance. Quota comes only from the top-level `usageLimits`
+    /// of T3's own provider cache `~/.t3/caches/<instance>.json` (read-only); DeskCat
+    /// never opens, copies or rewrites any Antigravity OAuth credential file.
     Antigravity {
         id: String,
         name: String,
-        token_path: PathBuf,
-        is_legacy_gemini: bool,
+        /// `~/.t3/caches/<instance>.json` (may not exist yet).
+        cache_path: PathBuf,
+        /// T3's per-instance `antigravity-acp` folder (non-secret `brain` logs for usage stats).
+        acp_dir: PathBuf,
         origin: AccountOrigin,
     },
     /// The official `agy` CLI's own sign-in (kept in the OS keyring), read via `agy -p /usage`.
@@ -127,9 +135,10 @@ impl DiscoveredAccount {
     /// Underlying CLI/profile config directory (if file-backed).
     pub fn config_dir(&self) -> Option<PathBuf> {
         match self {
-            Self::Claude { credentials_path: p, .. }
-            | Self::Antigravity { token_path: p, .. }
-            | Self::Codex { auth_path: p, .. } => p.parent().map(Path::to_path_buf),
+            Self::Claude { credentials_path: p, .. } | Self::Codex { auth_path: p, .. } => {
+                p.parent().map(Path::to_path_buf)
+            }
+            Self::Antigravity { acp_dir, .. } => Some(acp_dir.clone()),
             Self::AntigravityCli { .. } => None,
         }
     }
@@ -148,15 +157,7 @@ impl DiscoveredAccount {
             Self::Claude { .. } => "claude_credentials_json",
             Self::Codex { .. } => "codex_auth_json",
             Self::AntigravityCli { .. } => "agy_cli_probe",
-            Self::Antigravity { token_path, is_legacy_gemini, .. } => {
-                if *is_legacy_gemini {
-                    "gemini_legacy_oauth"
-                } else if token_path.file_name().and_then(|n| n.to_str()) == Some("acp_token.json") {
-                    "antigravity_acp_token"
-                } else {
-                    "antigravity_oauth_token"
-                }
-            }
+            Self::Antigravity { .. } => "t3_usage_cache",
         }
     }
 
@@ -168,7 +169,8 @@ impl DiscoveredAccount {
             Self::AntigravityCli { .. } => "antigravity:cli:agy".to_string(),
             Self::Claude { credentials_path: p, .. } => canonical_path_id("claude", p),
             Self::Codex { auth_path: p, .. } => canonical_path_id("codex", p),
-            Self::Antigravity { token_path: p, .. } => canonical_path_id("antigravity", p),
+            // Same id as before the cache switch: it was derived from the acp folder.
+            Self::Antigravity { acp_dir, .. } => canonical_dir_id("antigravity", acp_dir),
         }
     }
 
@@ -176,7 +178,7 @@ impl DiscoveredAccount {
     pub fn source(&self) -> String {
         match self {
             Self::Claude { credentials_path: p, .. }
-            | Self::Antigravity { token_path: p, .. }
+            | Self::Antigravity { cache_path: p, .. }
             | Self::Codex { auth_path: p, .. } => p.display().to_string(),
             Self::AntigravityCli { exe, .. } => format!("{} -p /usage", exe.display()),
         }
@@ -184,7 +186,10 @@ impl DiscoveredAccount {
 }
 
 fn canonical_path_id(provider: &str, file_path: &Path) -> String {
-    let dir = file_path.parent().unwrap_or(file_path);
+    canonical_dir_id(provider, file_path.parent().unwrap_or(file_path))
+}
+
+fn canonical_dir_id(provider: &str, dir: &Path) -> String {
     let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     // Strip Windows extended-length prefix and normalize separators/case for stability.
     let norm = canon
@@ -252,7 +257,6 @@ pub fn discover_accounts(extra_dirs: &[String]) -> Vec<DiscoveredAccount> {
         let dir = expand_tilde(&home, raw);
         add_claude(&home, &dir, AccountOrigin::extra_dir(), &mut seen, &mut accounts);
         add_codex(&home, &dir, AccountOrigin::extra_dir(), &mut seen, &mut accounts);
-        add_antigravity_dir(&dir, AccountOrigin::extra_dir(), &mut seen, &mut accounts);
     }
 
     // 5. Antigravity via official `agy` CLI:
@@ -272,27 +276,6 @@ pub fn discover_accounts(extra_dirs: &[String]) -> Vec<DiscoveredAccount> {
             }
         }
     }
-    let has_ag = accounts.iter().any(|a| {
-        matches!(
-            a,
-            DiscoveredAccount::Antigravity { .. } | DiscoveredAccount::AntigravityCli { .. }
-        )
-    });
-    if !has_ag {
-        // Legacy Gemini CLI sign-in (Google ended Gemini CLI OAuth for consumer plans in 2026,
-        // so this mostly finds nothing now).
-        let legacy = home.join(".gemini").join("oauth_creds.json");
-        if legacy.exists() && seen.first(&legacy, "ag:default") {
-            accounts.push(DiscoveredAccount::Antigravity {
-                id: "ag:default".to_string(),
-                name: "Gemini".to_string(),
-                token_path: legacy,
-                is_legacy_gemini: true,
-                origin: AccountOrigin::legacy(),
-            });
-        }
-    }
-
     // Deterministic order: Claude -> Antigravity -> Codex, then by name
     accounts.sort_by_key(|acc| match acc {
         DiscoveredAccount::Claude { name, .. } => (0u8, name.to_lowercase()),
@@ -387,14 +370,17 @@ fn discover_t3(home: &Path, seen: &mut Seen, accounts: &mut Vec<DiscoveredAccoun
                     .join("antigravity")
                     .join(sha256_hex(instance_id))
                     .join("antigravity-acp");
-                if let Some(token_path) = antigravity_token_in(&acp_dir) {
+                let cache_path = t3_cache_path(home, instance_id);
+                // Listed when T3 has set the instance up (acp folder) or cached it; never
+                // decided by looking at credential files.
+                if acp_dir.is_dir() || cache_path.is_file() {
                     let id = format!("ag:{instance_id}");
-                    if seen.first(&token_path, &id) {
+                    if seen.first(&cache_path, &id) {
                         accounts.push(DiscoveredAccount::Antigravity {
                             id,
                             name: display_name,
-                            token_path,
-                            is_legacy_gemini: false,
+                            cache_path,
+                            acp_dir,
                             origin: AccountOrigin::t3(instance_id),
                         });
                     }
@@ -468,27 +454,6 @@ fn add_codex(
     }
 }
 
-fn add_antigravity_dir(
-    dir: &Path,
-    origin: AccountOrigin,
-    seen: &mut Seen,
-    accounts: &mut Vec<DiscoveredAccount>,
-) {
-    let token = antigravity_token_in(dir).or_else(|| antigravity_token_in(&dir.join("antigravity-acp")));
-    let Some(token_path) = token else { return };
-    let label = dir_label(dir);
-    let id = format!("ag:dir:{}", label.to_lowercase());
-    if seen.first(&token_path, &id) {
-        accounts.push(DiscoveredAccount::Antigravity {
-            id,
-            name: label,
-            token_path,
-            is_legacy_gemini: false,
-            origin,
-        });
-    }
-}
-
 fn env_include_agy() -> Option<bool> {
     for var in ["DESKCAT_INCLUDE_AGY", "T3_DESKCAT_INCLUDE_AGY"] {
         if let Ok(raw) = std::env::var(var) {
@@ -512,7 +477,7 @@ fn should_include_agy(
         return flag;
     }
     let has_live_ag = accounts.iter().any(|a| {
-        matches!(a, DiscoveredAccount::Antigravity { is_legacy_gemini: false, .. })
+        matches!(a, DiscoveredAccount::Antigravity { .. })
     });
     if !has_live_ag {
         return true;
@@ -555,13 +520,15 @@ fn has_recent_agy_cli_activity(home: &Path) -> bool {
     false
 }
 
-/// Prefer the live `antigravity-oauth-token` (T3 0.1.11+ / agy 1.5) over the older
-/// `acp_token.json`, which is no longer refreshed.
-fn antigravity_token_in(dir: &Path) -> Option<PathBuf> {
-    ["antigravity-oauth-token", "acp_token.json"]
-        .iter()
-        .map(|f| dir.join(f))
-        .find(|p| p.is_file())
+/// T3 Code's provider cache for one instance: `~/.t3/caches/<instance>.json`.
+/// Only its top-level `usageLimits` is ever parsed (see `providers::antigravity`).
+pub fn t3_cache_path(home: &Path, instance_id: &str) -> PathBuf {
+    let t3_home = std::env::var("T3CODE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| expand_tilde(home, &s))
+        .unwrap_or_else(|| home.join(".t3"));
+    t3_home.join("caches").join(format!("{instance_id}.json"))
 }
 
 /// `~/.claude` -> ("claude:default", "Claude"); `~/.claude-work` -> ("claude:work", "work");
@@ -722,8 +689,8 @@ mod tests {
         let t3_ag = vec![DiscoveredAccount::Antigravity {
             id: "ag:antigravity_ryan".into(),
             name: "Ryan".into(),
-            token_path: tmp.join("antigravity-oauth-token"),
-            is_legacy_gemini: false,
+            cache_path: tmp.join("antigravity_ryan.json"),
+            acp_dir: tmp.join("antigravity-acp"),
             origin: AccountOrigin::t3("antigravity_ryan"),
         }];
 
@@ -753,13 +720,13 @@ mod tests {
     }
 
     #[test]
-    fn prefers_live_antigravity_token() {
-        let tmp = std::env::temp_dir().join(format!("dc-ag-{}", std::process::id()));
-        fs::create_dir_all(&tmp).unwrap();
-        fs::write(tmp.join("acp_token.json"), "{}").unwrap();
-        assert_eq!(antigravity_token_in(&tmp), Some(tmp.join("acp_token.json")));
-        fs::write(tmp.join("antigravity-oauth-token"), "{}").unwrap();
-        assert_eq!(antigravity_token_in(&tmp), Some(tmp.join("antigravity-oauth-token")));
-        let _ = fs::remove_dir_all(&tmp);
+    fn t3_cache_path_is_per_instance_json() {
+        let home = Path::new("/home/u");
+        if std::env::var_os("T3CODE_HOME").is_none() {
+            assert_eq!(
+                t3_cache_path(home, "antigravity_ryan"),
+                home.join(".t3").join("caches").join("antigravity_ryan.json")
+            );
+        }
     }
 }

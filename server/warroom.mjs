@@ -1,0 +1,247 @@
+// OmniKit parallel War Room — read-only file contract on `~/.omnikit/cockpit/snapshot.json`.
+// Node parity with src-tauri/src/warroom.rs: same snake_case view, same retry / stale /
+// schema rules, same `open_url` allowlist. No HTTP dependency on the OmniKit cockpit server.
+
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+export const SUPPORTED_SCHEMA_VERSION = 2;
+export const READ_RETRIES = 3;
+export const READ_RETRY_DELAY_MS = 40;
+export const REFRESH_TIMEOUT_MS = 15_000;
+const MAX_ITEMS = 50;
+const MAX_TEXT = 300;
+const ATTENTION_KINDS = new Set(["needs_me", "harvestable", "sick"]);
+const TRANSIENT_CODES = new Set(["EBUSY", "EPERM", "EACCES", "EAGAIN"]);
+
+export function defaultSnapshotPath(home = homedir()) {
+  return join(home, ".omnikit", "cockpit", "snapshot.json");
+}
+
+export function collectorCandidates(home = homedir()) {
+  return [
+    join(home, ".omnikit", "current", "engine", "cockpit", "collector.py"),
+    "C:/Users/user/Desktop/OmniKit/engine/cockpit/collector.py",
+  ];
+}
+
+/**
+ * Only `https://`, loopback `http://127.0.0.1` / `http://localhost` (host must end right
+ * there: `:`/`/`/`?`/`#` or end of string), `t3://` and `t3-thread://` are allowed.
+ * Anything with whitespace / control characters or any other scheme returns null.
+ */
+export function safeOpenUrl(raw) {
+  if (typeof raw !== "string") return null;
+  const url = raw.trim();
+  if (!url || url.length > 2048) return null;
+  if (/[\s\u0000-\u001f\u007f\\]/.test(url)) return null;
+  const lower = url.toLowerCase();
+  if (lower.startsWith("https://")) {
+    const rest = lower.slice("https://".length);
+    return rest.length > 0 && !rest.startsWith("/") ? url : null;
+  }
+  for (const prefix of ["http://127.0.0.1", "http://localhost"]) {
+    if (lower.startsWith(prefix)) {
+      const next = lower.charAt(prefix.length);
+      return next === "" || next === ":" || next === "/" || next === "?" || next === "#" ? url : null;
+    }
+  }
+  if (lower.startsWith("t3-thread://")) return lower.length > "t3-thread://".length ? url : null;
+  if (lower.startsWith("t3://")) return lower.length > "t3://".length ? url : null;
+  return null;
+}
+
+function str(v) {
+  if (typeof v === "string") return v.slice(0, MAX_TEXT);
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  return "";
+}
+
+function item(raw, kind) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  return {
+    kind,
+    project_id: str(r.project_id),
+    project_name: str(r.project_name) || str(r.project_id),
+    thread_id: str(r.thread_id),
+    title: str(r.title),
+    is_mainline: r.is_mainline === true,
+    status_tag: str(r.status_tag),
+    reason: str(r.reason),
+    provider_instance_id: str(r.provider_instance_id),
+    model: str(r.model),
+    updated_at: str(r.updated_at),
+    open_url: safeOpenUrl(r.open_url),
+  };
+}
+
+function schemaVersionOf(doc) {
+  const v = doc?.schema_version;
+  return typeof v === "number" && Number.isFinite(v) ? Math.floor(v) : 1;
+}
+
+/** Pure: snapshot document -> WarRoomView (without `stale` / `error`). */
+export function buildView(doc) {
+  const schema = schemaVersionOf(doc);
+  const view = {
+    present: true,
+    stale: false,
+    unsupported_schema: schema > SUPPORTED_SCHEMA_VERSION,
+    schema_version: schema,
+    generated_at: typeof doc?.generated_at === "string" ? doc.generated_at : null,
+    attention: [],
+    running: [],
+    sick_count: 0,
+    error: null,
+  };
+  if (Array.isArray(doc?.attention_queue)) {
+    for (const raw of doc.attention_queue) {
+      const kind = typeof raw?.kind === "string" ? raw.kind : "";
+      if (!ATTENTION_KINDS.has(kind)) continue;
+      view.attention.push(item(raw, kind));
+    }
+    if (Array.isArray(doc.running_threads)) {
+      for (const raw of doc.running_threads) view.running.push(item(raw, "running"));
+    }
+    view.sick_count = Array.isArray(doc.sick_threads) ? doc.sick_threads.length : 0;
+  } else if (Array.isArray(doc?.projects)) {
+    // v1 fallback: derive a simple list from each project's lane.
+    for (const p of doc.projects) {
+      if (!p || typeof p !== "object") continue;
+      const name = str(p.name) || str(p.id);
+      const base = {
+        project_id: p.id,
+        project_name: name,
+        thread_id: "",
+        title: name,
+        is_mainline: false,
+        status_tag: "",
+        provider_instance_id: "",
+        model: "",
+        updated_at: p.last_activity_at,
+        open_url: p?.t3?.primary_url,
+      };
+      const first = (arr) => (Array.isArray(arr) && typeof arr[0] === "string" ? arr[0] : "");
+      if (p.lane === "blocked_on_me") {
+        view.attention.push(item({ ...base, reason: first(p.block_reasons) || "等你決定" }, "needs_me"));
+      } else if (p.lane === "ready_to_settle") {
+        view.attention.push(item({ ...base, reason: first(p.settle_reasons) || "可收尾" }, "harvestable"));
+      } else if (p.lane === "active") {
+        view.running.push(item({ ...base, reason: "" }, "running"));
+      }
+    }
+  }
+  view.attention = view.attention.slice(0, MAX_ITEMS);
+  view.running = view.running.slice(0, MAX_ITEMS);
+  return view;
+}
+
+function absentView(error = null) {
+  return {
+    present: false,
+    stale: false,
+    unsupported_schema: false,
+    schema_version: 1,
+    generated_at: null,
+    attention: [],
+    running: [],
+    sick_count: 0,
+    error,
+  };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Stateful reader: keeps the last good view so transient lock / truncation shows `stale`. */
+export class WarRoomReader {
+  constructor({ path = defaultSnapshotPath(), readFile = (p) => readFileSync(p, "utf8"), exists = existsSync, delayMs = READ_RETRY_DELAY_MS } = {}) {
+    this.path = path;
+    this.readFile = readFile;
+    this.exists = exists;
+    this.delayMs = delayMs;
+    this.lastGood = null;
+  }
+
+  async read() {
+    if (!this.exists(this.path)) {
+      this.lastGood = null;
+      return absentView();
+    }
+    let lastErr = null;
+    for (let attempt = 0; attempt < READ_RETRIES; attempt++) {
+      if (attempt > 0) await sleep(this.delayMs);
+      try {
+        const rawText = String(this.readFile(this.path)).replace(/^\uFEFF/, "");
+        const doc = JSON.parse(rawText);
+        if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new SyntaxError("snapshot is not an object");
+        const view = buildView(doc);
+        this.lastGood = view;
+        return structuredClone(view);
+      } catch (err) {
+        if (err?.code === "ENOENT") {
+          this.lastGood = null;
+          return absentView();
+        }
+        lastErr = err;
+        const transient = err instanceof SyntaxError || TRANSIENT_CODES.has(err?.code);
+        if (!transient) break;
+      }
+    }
+    const msg = `讀取 snapshot.json 失敗：${lastErr?.code ?? lastErr?.message ?? "unknown"}`;
+    if (this.lastGood) return { ...structuredClone(this.lastGood), stale: true, error: msg };
+    return absentView(msg);
+  }
+}
+
+function findUv() {
+  return process.platform === "win32" ? "uv.exe" : "uv";
+}
+
+/** Runs `uv run <collector.py> --write-snapshot` (15s timeout, hidden window). */
+export function runCollector({ candidates = collectorCandidates(), exists = existsSync, timeoutMs = REFRESH_TIMEOUT_MS, uv = findUv() } = {}) {
+  const collector = candidates.find((p) => exists(p));
+  if (!collector) return Promise.resolve({ ok: false, message: "找不到 OmniKit collector.py" });
+  return new Promise((resolve) => {
+    let done = false;
+    let stderr = "";
+    const finish = (res) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    let child;
+    try {
+      child = spawn(uv, ["run", collector, "--write-snapshot"], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
+    } catch (err) {
+      resolve({ ok: false, message: `無法執行 uv：${err.message}` });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish({ ok: false, message: "collector 逾時（15 秒）" });
+    }, timeoutMs);
+    child.stderr?.on("data", (d) => {
+      if (stderr.length < 2000) stderr += String(d);
+    });
+    child.on("error", (err) => finish({ ok: false, message: `無法執行 uv：${err.message}` }));
+    child.on("close", (code) => {
+      if (code === 0) finish({ ok: true, message: "已重新產生快照" });
+      else finish({ ok: false, message: `collector 結束碼 ${code}${stderr.trim() ? `：${stderr.trim().split(/\r?\n/).pop().slice(0, 200)}` : ""}` });
+    });
+  });
+}
+
+export const warRoom = new WarRoomReader();
+
+export async function getWarRoom(reader = warRoom) {
+  return reader.read();
+}
+
+export async function refreshWarRoom(reader = warRoom, collectorOpts = {}) {
+  const refresh = await runCollector(collectorOpts);
+  const view = await reader.read();
+  return { ...view, refresh };
+}
