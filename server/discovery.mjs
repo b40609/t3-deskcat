@@ -1,5 +1,6 @@
 // Account discovery — pure Node.js parity with src-tauri/src/discovery.rs.
 // Strictly read-only: discovers T3 Code, Claude Code, Codex, and extra folders.
+// Antigravity accounts come only from T3 instances and are read from T3's usage cache.
 
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
@@ -32,7 +33,11 @@ function canonicalReal(p) {
 }
 
 export function canonicalPathId(provider, filePath) {
-  const dir = dirname(filePath);
+  return canonicalDirId(provider, dirname(filePath));
+}
+
+/** Same hash as `canonicalPathId` for a file inside `dir` (keeps ids stable across sources). */
+export function canonicalDirId(provider, dir) {
   const norm = canonicalReal(dir).replace(/^\\\\\?\\/, "").replace(/\\/g, "/");
   const key = process.platform === "win32" ? norm.toLowerCase() : norm;
   return `${provider}:path:${sha256Hex(key).slice(0, 12)}`;
@@ -95,14 +100,6 @@ function siblingDirs(home, base) {
     .sort();
 }
 
-function antigravityTokenIn(dir) {
-  for (const name of ["antigravity-oauth-token", "acp_token.json"]) {
-    const p = join(dir, name);
-    if (isFile(p)) return p;
-  }
-  return null;
-}
-
 function defaultCodexAuth(home) {
   const candidates = [];
   const envHome = process.env.CODEX_HOME?.trim();
@@ -131,6 +128,11 @@ class Seen {
 function t3UserdataDir(home) {
   const t3Env = process.env.T3CODE_HOME?.trim();
   return t3Env ? join(expandTilde(home, t3Env), "userdata") : join(home, ".t3", "userdata");
+}
+
+/** T3 Code's per-instance provider cache folder (`~/.t3/caches`). */
+export function t3CachesDir(home = homedir()) {
+  return join(dirname(t3UserdataDir(home)), "caches");
 }
 
 // Disabled T3 provider instance ids (`enabled === false`). Read/parse failure = none disabled.
@@ -182,22 +184,24 @@ function discoverT3(home, seen, accounts) {
         });
       }
     } else if (driver === "antigravity") {
+      // Quota comes from T3's own cache `~/.t3/caches/<instance id>.json` (usageLimits only).
+      // No credential file is checked, read or copied.
       const acpDir = join(t3Userdata, "providers", "antigravity", sha256Hex(instanceId), "antigravity-acp");
-      const tokenPath = antigravityTokenIn(acpDir);
+      const cachePath = join(t3CachesDir(home), `${instanceId}.json`);
       const id = `ag:${instanceId}`;
-      if (tokenPath && seen.first(tokenPath, id)) {
+      if ((isDir(acpDir) || isFile(cachePath)) && seen.first(cachePath, id)) {
         accounts.push({
           kind: "antigravity",
           provider: "antigravity",
           id,
           name: displayName,
-          filePath: tokenPath,
+          filePath: cachePath,
+          cachePath,
           configDir: acpDir,
-          isLegacyGemini: false,
           sourceKind: "t3",
           t3InstanceId: instanceId,
-          credentialKind: basename(tokenPath) === "acp_token.json" ? "antigravity_acp_token" : "antigravity_oauth_token",
-          canonicalId: canonicalPathId("antigravity", tokenPath),
+          credentialKind: "t3_usage_cache",
+          canonicalId: canonicalDirId("antigravity", acpDir),
         });
       }
     } else if (driver === "codex") {
@@ -262,28 +266,6 @@ function addCodex(home, dir, sourceKind, seen, accounts) {
   }
 }
 
-function addAntigravityDir(dir, sourceKind, seen, accounts) {
-  const tokenPath = antigravityTokenIn(dir) ?? antigravityTokenIn(join(dir, "antigravity-acp"));
-  if (!tokenPath) return;
-  const label = dirLabel(dir);
-  const id = `ag:dir:${label.toLowerCase()}`;
-  if (seen.first(tokenPath, id)) {
-    accounts.push({
-      kind: "antigravity",
-      provider: "antigravity",
-      id,
-      name: label,
-      filePath: tokenPath,
-      configDir: dirname(tokenPath),
-      isLegacyGemini: false,
-      sourceKind,
-      t3InstanceId: null,
-      credentialKind: basename(tokenPath) === "acp_token.json" ? "antigravity_acp_token" : "antigravity_oauth_token",
-      canonicalId: canonicalPathId("antigravity", tokenPath),
-    });
-  }
-}
-
 export function discoverAccounts(extraDirs = []) {
   const home = homedir();
   const seen = new Seen();
@@ -314,28 +296,6 @@ export function discoverAccounts(extraDirs = []) {
     if (!isDir(dir)) continue;
     addClaude(home, dir, "extra_dir", seen, accounts);
     addCodex(home, dir, "extra_dir", seen, accounts);
-    addAntigravityDir(dir, "extra_dir", seen, accounts);
-  }
-
-  // 5. Legacy Gemini CLI fallback only if no Antigravity account exists.
-  const hasAg = accounts.some((a) => a.provider === "antigravity");
-  if (!hasAg) {
-    const legacy = join(home, ".gemini", "oauth_creds.json");
-    if (existsSync(legacy) && seen.first(legacy, "ag:default")) {
-      accounts.push({
-        kind: "antigravity",
-        provider: "antigravity",
-        id: "ag:default",
-        name: "Gemini",
-        filePath: legacy,
-        configDir: dirname(legacy),
-        isLegacyGemini: true,
-        sourceKind: "legacy",
-        t3InstanceId: null,
-        credentialKind: "gemini_legacy_oauth",
-        canonicalId: canonicalPathId("antigravity", legacy),
-      });
-    }
   }
 
   const order = { claude: 0, antigravity: 1, codex: 2 };

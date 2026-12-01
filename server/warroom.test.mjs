@@ -1,0 +1,213 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { buildView, refreshWarRoom, runCollector, safeOpenUrl, WarRoomReader } from "./warroom.mjs";
+
+const V2 = {
+  schema_version: 2,
+  generated_at: "2026-12-01T01:00:00Z",
+  attention_queue: [
+    {
+      kind: "needs_me",
+      project_id: "deskcat",
+      project_name: "t3-deskcat",
+      thread_id: "th-1",
+      title: "M1 實作",
+      is_mainline: true,
+      status_tag: "【等你決定】",
+      reason: "等你回答",
+      provider_instance_id: "claude_ryan",
+      model: "claude-opus-5-5",
+      updated_at: "2026-12-01T00:59:00Z",
+      open_url: "t3://thread/th-1",
+    },
+    { kind: "harvestable", project_id: "omnikit", project_name: "OmniKit", thread_id: "th-2", title: "收尾", open_url: "javascript:alert(1)" },
+    { kind: "bogus", project_id: "x", thread_id: "th-3" },
+  ],
+  running_threads: [{ project_id: "catos", project_name: "CatOS", thread_id: "th-9", title: "跑測試", provider_instance_id: "codex", model: "gpt", updated_at: "x", open_url: "http://127.0.0.1:3773/t/th-9" }],
+  sick_threads: [{ thread_id: "s1" }, { thread_id: "s2" }],
+};
+
+const V1 = {
+  generated_at: "2026-12-01T00:00:00Z",
+  projects: [
+    { id: "a", name: "Alpha", lane: "blocked_on_me", block_reasons: ["2 件等你決定"], last_activity_at: "t1", t3: { primary_url: "https://example.com/a" } },
+    { id: "b", lane: "ready_to_settle", settle_reasons: [], t3: {} },
+    { id: "c", name: "Gamma", lane: "active", t3: { primary_url: "http://localhost.evil.com/" } },
+    { id: "d", name: "Delta", lane: "parked" },
+  ],
+};
+
+function tmp() {
+  return mkdtempSync(join(tmpdir(), "deskcat-warroom-"));
+}
+
+test("v2 queue maps attention, running, sick and filters unknown kinds", () => {
+  const v = buildView(V2);
+  assert.equal(v.present, true);
+  assert.equal(v.schema_version, 2);
+  assert.equal(v.unsupported_schema, false);
+  assert.deepEqual(v.attention.map((a) => a.kind), ["needs_me", "harvestable"]);
+  assert.equal(v.attention[0].open_url, "t3://thread/th-1");
+  assert.equal(v.attention[0].is_mainline, true);
+  assert.equal(v.attention[1].open_url, null, "javascript: must be dropped");
+  assert.equal(v.running.length, 1);
+  assert.equal(v.running[0].kind, "running");
+  assert.equal(v.running[0].open_url, "http://127.0.0.1:3773/t/th-9");
+  assert.equal(v.sick_count, 2);
+});
+
+test("v1 snapshot falls back to project lanes", () => {
+  const v = buildView(V1);
+  assert.equal(v.schema_version, 1);
+  assert.deepEqual(
+    v.attention.map((a) => [a.kind, a.project_name, a.reason, a.open_url]),
+    [
+      ["needs_me", "Alpha", "2 件等你決定", "https://example.com/a"],
+      ["harvestable", "b", "可收尾", null],
+    ],
+  );
+  assert.deepEqual(v.running.map((r) => [r.project_name, r.open_url]), [["Gamma", null]]);
+  assert.equal(v.attention[0].thread_id, "");
+  assert.equal(v.attention[0].title, "Alpha");
+  assert.equal(v.attention[0].updated_at, "t1");
+});
+
+test("schema_version above 2 is flagged but still rendered", () => {
+  const v = buildView({ ...V2, schema_version: 3 });
+  assert.equal(v.unsupported_schema, true);
+  assert.equal(v.attention.length, 2);
+});
+
+test("open_url allowlist blocks injection", () => {
+  const ok = ["https://t3.example/x", "http://127.0.0.1", "http://127.0.0.1:8765/p", "http://localhost/x?y#z", "t3://thread/1", "t3-thread://abc"];
+  for (const u of ok) assert.equal(safeOpenUrl(u), u, u);
+  const bad = [
+    "http://127.0.0.1.evil.com/",
+    "http://localhost@evil.com",
+    "http://localhost.evil.com",
+    "http://example.com",
+    "javascript:alert(1)",
+    "JAVASCRIPT:alert(1)",
+    "file:///C:/Windows/system32/calc.exe",
+    "ms-settings:",
+    "data:text/html,<b>x</b>",
+    "https://ok.com/a b",
+    "https://ok.com/\nx",
+    "t3://x\u0000",
+    "https://",
+    "",
+    null,
+    42,
+  ];
+  for (const u of bad) assert.equal(safeOpenUrl(u), null, String(u));
+});
+
+test("missing snapshot.json hides the card", async () => {
+  const dir = tmp();
+  try {
+    const r = new WarRoomReader({ path: join(dir, "snapshot.json") });
+    const v = await r.read();
+    assert.equal(v.present, false);
+    assert.equal(v.error, null);
+    assert.deepEqual(v.attention, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("locked file retries 3 times then serves the last good snapshot as stale", async () => {
+  const dir = tmp();
+  const path = join(dir, "snapshot.json");
+  try {
+    writeFileSync(path, JSON.stringify(V2));
+    let calls = 0;
+    let locked = false;
+    const reader = new WarRoomReader({
+      path,
+      delayMs: 1,
+      readFile: (p) => {
+        calls++;
+        if (locked) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+        return JSON.stringify(V2);
+      },
+    });
+    const first = await reader.read();
+    assert.equal(first.stale, false);
+    assert.equal(first.attention.length, 2);
+
+    locked = true;
+    calls = 0;
+    const second = await reader.read();
+    assert.equal(calls, 3, "retries exactly 3 times");
+    assert.equal(second.present, true);
+    assert.equal(second.stale, true);
+    assert.equal(second.attention.length, 2, "keeps last good content");
+    assert.match(second.error, /EBUSY/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("truncated JSON mid-write recovers on retry", async () => {
+  const dir = tmp();
+  const path = join(dir, "snapshot.json");
+  try {
+    writeFileSync(path, "{}");
+    let n = 0;
+    const reader = new WarRoomReader({
+      path,
+      delayMs: 1,
+      readFile: () => (++n < 3 ? '{"schema_version":2,"attention_q' : JSON.stringify(V2)),
+    });
+    const v = await reader.read();
+    assert.equal(n, 3);
+    assert.equal(v.stale, false);
+    assert.equal(v.attention.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("unreadable with no previous good snapshot reports error without crashing", async () => {
+  const dir = tmp();
+  const path = join(dir, "snapshot.json");
+  try {
+    writeFileSync(path, "not json");
+    const v = await new WarRoomReader({ path, delayMs: 1 }).read();
+    assert.equal(v.present, false);
+    assert.ok(v.error);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("refresh without collector reports a message and still returns the view", async () => {
+  const dir = tmp();
+  const path = join(dir, "snapshot.json");
+  try {
+    writeFileSync(path, JSON.stringify(V1));
+    const res = await refreshWarRoom(new WarRoomReader({ path }), { candidates: [join(dir, "missing.py")] });
+    assert.equal(res.refresh.ok, false);
+    assert.match(res.refresh.message, /collector/);
+    assert.equal(res.present, true);
+    assert.equal(res.attention.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collector spawn failure is reported, not thrown", async () => {
+  const dir = tmp();
+  try {
+    const fake = join(dir, "collector.py");
+    writeFileSync(fake, "");
+    const res = await runCollector({ candidates: [fake], uv: join(dir, "no-such-uv.exe"), timeoutMs: 2000 });
+    assert.equal(res.ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
