@@ -1,4 +1,4 @@
-import { call as invoke, isRemote, isTauri, subscribe } from "./bridge";
+import { call as invoke, isDesktop, isRemote, subscribe } from "./bridge";
 import { t } from "./i18n";
 
 /** Mirrors `warroom::WarRoomView` (Rust) and `server/warroom.mjs` (Node). */
@@ -135,7 +135,8 @@ export function renderWarRoom(root: HTMLElement, view: WarRoomView | null) {
   root.hidden = false;
   const collapsed = readCollapsed();
   const needs = view.attention.filter((i) => i.kind !== "sick");
-  const sick = view.attention.filter((i) => i.kind === "sick").length + view.sick_count;
+  const sickInAttention = view.attention.filter((i) => i.kind === "sick").length;
+  const sick = Math.max(view.sick_count, sickInAttention);
   const summary = [
     needs.length ? t("輪到你 {n}").replace("{n}", String(needs.length)) : t("沒有等你的事"),
     view.running.length ? t("在跑 {n}").replace("{n}", String(view.running.length)) : "",
@@ -180,7 +181,7 @@ export async function setupWarRoom(root: HTMLElement) {
     if (open) {
       const url = safeOpenUrl(open.dataset.url);
       if (!url) return;
-      if (isTauri) {
+      if (isDesktop) {
         await invoke("open_omnikit_url", { url }).catch(() => {});
       } else {
         window.open(url, "_blank", "noopener,noreferrer");

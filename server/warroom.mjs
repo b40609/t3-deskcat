@@ -39,7 +39,8 @@ export function safeOpenUrl(raw) {
   if (/[\s\u0000-\u001f\u007f\\]/.test(url)) return null;
   const lower = url.toLowerCase();
   if (lower.startsWith("https://")) {
-    return lower.length > "https://".length ? url : null;
+    const rest = lower.slice("https://".length);
+    return rest.length > 0 && !rest.startsWith("/") ? url : null;
   }
   for (const prefix of ["http://127.0.0.1", "http://localhost"]) {
     if (lower.startsWith(prefix)) {
@@ -47,7 +48,8 @@ export function safeOpenUrl(raw) {
       return next === "" || next === ":" || next === "/" || next === "?" || next === "#" ? url : null;
     }
   }
-  if (lower.startsWith("t3://") || lower.startsWith("t3-thread://")) return url;
+  if (lower.startsWith("t3-thread://")) return lower.length > "t3-thread://".length ? url : null;
+  if (lower.startsWith("t3://")) return lower.length > "t3://".length ? url : null;
   return null;
 }
 
@@ -171,7 +173,8 @@ export class WarRoomReader {
     for (let attempt = 0; attempt < READ_RETRIES; attempt++) {
       if (attempt > 0) await sleep(this.delayMs);
       try {
-        const doc = JSON.parse(this.readFile(this.path));
+        const rawText = String(this.readFile(this.path)).replace(/^\uFEFF/, "");
+        const doc = JSON.parse(rawText);
         if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new SyntaxError("snapshot is not an object");
         const view = buildView(doc);
         this.lastGood = view;

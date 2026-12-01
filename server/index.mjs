@@ -19,7 +19,7 @@ import {
   readLocalCodexQuota,
 } from "./providers.mjs";
 import { setPriceOverrides, UsageLedger } from "./usage.mjs";
-import { getWarRoom, refreshWarRoom } from "./warroom.mjs";
+import { getWarRoom, refreshWarRoom, safeOpenUrl } from "./warroom.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const DIST_DIR = join(REPO_ROOT, "dist");
@@ -1659,6 +1659,14 @@ async function handleInvoke(cmd, args, ctx = {}) {
   if (cmd === "refresh_omnikit_warroom") {
     requireLoopback(); // spawns the local OmniKit collector
     return await refreshWarRoom();
+  }
+  if (cmd === "open_omnikit_url") {
+    requireLoopback();
+    const safe = safeOpenUrl(args?.url);
+    if (!safe) throw Object.assign(new Error("blocked url"), { code: 400 });
+    const opener = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open";
+    spawn(opener, [safe], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+    return null;
   }
   if (cmd === "get_settings") {
     return state.settings;

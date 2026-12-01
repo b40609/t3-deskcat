@@ -260,6 +260,12 @@ async fn remote_invoke(
     let json = |v: serde_json::Result<serde_json::Value>| v.map_err(|e| (500u16, e.to_string()));
     match cmd.as_str() {
         "get_snapshot" => json(serde_json::to_value(state.0.lock().ok().and_then(|g| g.snapshot.clone()))),
+        "get_omnikit_warroom" => {
+            let v = tokio::task::spawn_blocking(warroom::load_current)
+                .await
+                .unwrap_or_default();
+            json(serde_json::to_value(v))
+        }
         "get_settings" => json(serde_json::to_value(state.0.lock().map(|g| g.settings.clone()).unwrap_or_default())),
         "refresh_now" => json(serde_json::to_value(run_refresh(&app, &state, RefreshReason::Manual).await)),
         "rescan_accounts" => json(serde_json::to_value(run_refresh(&app, &state, RefreshReason::DiscoverOnly).await)),

@@ -98,7 +98,10 @@ test("open_url allowlist blocks injection", () => {
     "https://ok.com/a b",
     "https://ok.com/\nx",
     "t3://x\u0000",
+    "t3://",
+    "t3-thread://",
     "https://",
+    "https:///x",
     "",
     null,
     42,
@@ -195,6 +198,19 @@ test("refresh without collector reports a message and still returns the view", a
     assert.match(res.refresh.message, /collector/);
     assert.equal(res.present, true);
     assert.equal(res.attention.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("UTF-8 BOM snapshot parses cleanly", async () => {
+  const dir = tmp();
+  const path = join(dir, "snapshot.json");
+  try {
+    writeFileSync(path, `\uFEFF${JSON.stringify(V2)}`);
+    const v = await new WarRoomReader({ path }).read();
+    assert.equal(v.present, true);
+    assert.equal(v.attention.length, 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
