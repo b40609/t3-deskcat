@@ -1,16 +1,28 @@
-// Antigravity quota via the official standalone `agy` CLI (`agy -p /usage --output-format json`).
+// Antigravity quota via the official `agy` CLI (`agy -p /usage --output-format json`).
 //
 // Strictly parity with src-tauri/src/providers/antigravity_cli.rs:
-// - Runs ONLY in the user's normal environment / OS keyring (single native `agy` sign-in).
-// - NEVER opens, reads, copies or rewrites any OAuth token file.
-// - Checks `agy --version >= 1.1.11` before running `/usage` (older versions ran `/usage` as a billed turn).
-// - Permanently latches off an executable if stdout ever shows `num_turns > 0` or a non-empty `conversation_id`.
-// - Aborts and kills the process tree immediately if stderr prints interactive sign-in prompts.
+// - Supports both the single native `agy` sign-in AND per-account user-signed-in `agy` profile homes
+//   (`%APPDATA%\t3-deskcat\agy-profiles\<slug>`) with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`.
+// - NEVER opens, reads, copies or rewrites any OAuth token file (filename existence check only).
+// - Checks `agy --version >= 1.1.11` (standalone) / `>= 1.5.16` (isolated profile homes).
+// - Runs a fail-closed isolation canary before any profile-home probe so it can never leak the OS keyring.
+// - Permanently latches off an executable (persisted on disk) if stdout ever shows `num_turns > 0` or `conversation_id`.
+// - Aborts and kills the process tree immediately if stdout/stderr prints interactive sign-in prompts.
 
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 
 const PROBE_TIMEOUT_MS = 30_000;
 const VERSION_TIMEOUT_MS = 5_000;
@@ -18,6 +30,7 @@ const PIPE_DRAIN_TIMEOUT_MS = 2_000;
 const MAX_OUTPUT_BYTES = 512 * 1024;
 const MIN_VALID_RESET_TS = 946_684_800; // 2000-01-01T00:00:00Z
 export const MIN_STANDALONE_VERSION = [1, 1, 11];
+export const MIN_ISOLATED_VERSION = [1, 5, 16];
 
 const INTERACTIVE_SIGN_IN_MARKERS = [
   "authentication required",
@@ -41,17 +54,122 @@ const SIGNED_OUT_PHRASES = [
 ];
 
 const versionCache = new Map();
+// Per-executable isolation canary result: "verified" | "leaked"
+const isolationCanaryCache = new Map();
 const latchedModelTurnExes = new Set();
 let latchLoadedFrom = null;
 let keyringCache = { checkedAt: 0, ok: false };
 
-function defaultLatchFilePath() {
-  if (process.env.DESKCAT_AGY_LATCH_FILE) return process.env.DESKCAT_AGY_LATCH_FILE;
+const ISOLATED_STRIP_ENV_KEYS = new Set([
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_CLOUD_PROJECT",
+  "GOOGLE_CLOUD_LOCATION",
+  "GOOGLE_CLOUD_QUOTA_PROJECT",
+  "GOOGLE_GENAI_USE_VERTEXAI",
+  "GCLOUD_PROJECT",
+  "CLOUDSDK_CORE_PROJECT",
+  "AGY_ACP_CCPA_PROJECT",
+  "AGY_ACP_ENABLE_OAUTH",
+  "AGY_ACP_FORCE_FILE_STORAGE",
+  "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+  "AGY_CLI_DISABLE_AUTO_UPDATE",
+  "GEMINI_HOME",
+  "BROWSER",
+  "ELECTRON_RUN_AS_NODE",
+  "CHROME_CRASHPAD_PIPE_NAME",
+  "SSH_CONNECTION",
+  "SSH_CLIENT",
+  "SSH_TTY",
+  "SSH_AUTH_SOCK",
+  "HOME",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_STATE_HOME",
+]);
+
+function deskcatConfigDir(env = process.env, home = homedir()) {
   const base =
     process.platform === "win32"
-      ? process.env.APPDATA || join(homedir(), "AppData", "Roaming")
-      : process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
-  return join(base, "t3-deskcat", "agy-cli-latched.json");
+      ? env.APPDATA || join(home, "AppData", "Roaming")
+      : env.XDG_CONFIG_HOME || join(home, ".config");
+  return join(base, "t3-deskcat");
+}
+
+export function agyProfilesRoot(env = process.env, home = homedir()) {
+  const custom = env.DESKCAT_AGY_PROFILES_DIR?.trim();
+  if (custom) return resolve(custom);
+  return join(deskcatConfigDir(env, home), "agy-profiles");
+}
+
+/** Deterministic, path-traversal-safe directory slug for an account id (e.g. `ag:antigravity_ryan` -> `antigravity_ryan`). */
+export function profileSlugForAccount(accountId) {
+  const raw = String(accountId ?? "").trim();
+  if (!raw || raw === "ag:agy") return null;
+  const stripped = raw.startsWith("ag:") ? raw.slice(3) : raw;
+  const slug = stripped.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+|\.+$/g, "");
+  if (!slug || slug === "." || slug === "..") return null;
+  return slug.slice(0, 96);
+}
+
+/** Isolated `agy` home directory owned by DeskCat for one Antigravity account. */
+export function profileHomeForAccount(accountId, env = process.env, home = homedir()) {
+  const slug = profileSlugForAccount(accountId);
+  if (!slug) return null;
+  const root = agyProfilesRoot(env, home);
+  const full = resolve(root, slug);
+  // Strict containment check prevents any path traversal outside `agy-profiles`.
+  const prefix = root.endsWith("\\") || root.endsWith("/") ? root : `${root}${process.platform === "win32" ? "\\" : "/"}`;
+  if (process.platform === "win32") {
+    if (!full.toLowerCase().startsWith(prefix.toLowerCase())) return null;
+  } else if (!full.startsWith(prefix)) {
+    return null;
+  }
+  return full;
+}
+
+/** Filename-only check for whether an account's dedicated DeskCat `agy` profile has signed in. */
+export function hasProfileSignin(accountId, env = process.env, home = homedir()) {
+  const pHome = profileHomeForAccount(accountId, env, home);
+  return pHome ? hasAgyFileToken(pHome) : false;
+}
+
+/** Builds a clean isolated env pointing `agy` exclusively at `profileHome` with file-only token storage. */
+export function buildIsolatedEnv(profileHome, baseEnv = process.env) {
+  const cleanHome = String(profileHome).replace(/^\\\\\?\\/, "");
+  const env = {};
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (v === undefined) continue;
+    if (ISOLATED_STRIP_ENV_KEYS.has(k.toUpperCase())) continue;
+    env[k] = v;
+  }
+  env.USERPROFILE = cleanHome;
+  env.HOME = cleanHome;
+  env.XDG_CONFIG_HOME = join(cleanHome, ".config");
+  env.XDG_DATA_HOME = join(cleanHome, ".local", "share");
+  env.XDG_CACHE_HOME = join(cleanHome, ".cache");
+  env.XDG_STATE_HOME = join(cleanHome, ".local", "state");
+  env.APPDATA = join(cleanHome, "AppData", "Roaming");
+  env.LOCALAPPDATA = join(cleanHome, "AppData", "Local");
+  if (process.platform === "win32" && /^[A-Za-z]:[\\/]/.test(cleanHome)) {
+    env.HOMEDRIVE = cleanHome.slice(0, 2);
+    env.HOMEPATH = cleanHome.slice(2);
+  }
+  env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+  env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+  return env;
+}
+
+function defaultLatchFilePath() {
+  if (process.env.DESKCAT_AGY_LATCH_FILE) return process.env.DESKCAT_AGY_LATCH_FILE;
+  return join(deskcatConfigDir(), "agy-cli-latched.json");
 }
 
 function readLatchedSet(latchFile) {
@@ -128,8 +246,38 @@ function agyExeName() {
   return process.platform === "win32" ? "agy.exe" : "agy";
 }
 
-/** `ANTIGRAVITY_CLI_PATH`, the default install folder, or `agy` on PATH. */
-export function findAgy(env = process.env) {
+function findT3ManagedAgy(env = process.env, home = homedir()) {
+  const t3Home = env.T3CODE_HOME?.trim()
+    ? env.T3CODE_HOME.trim().replace(/^~(?=$|[\\/])/, home)
+    : join(home, ".t3");
+  const platformDir =
+    process.platform === "win32"
+      ? process.arch === "arm64" ? "win32-arm64" : "win32-x64"
+      : process.platform === "darwin"
+        ? process.arch === "arm64" ? "darwin-arm64" : "darwin-x64"
+        : process.arch === "arm64" ? "linux-arm64" : "linux-x64";
+  const versionsDir = join(t3Home, "tools", "antigravity-acp", platformDir, "versions");
+  const exe = agyExeName();
+  let best = null;
+  let bestMtime = -1;
+  try {
+    for (const ent of readdirSync(versionsDir, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const candidate = join(versionsDir, ent.name, exe);
+      try {
+        const st = statSync(candidate);
+        if (st.isFile() && st.mtimeMs > bestMtime) {
+          bestMtime = st.mtimeMs;
+          best = candidate;
+        }
+      } catch {}
+    }
+  } catch {}
+  return best;
+}
+
+/** `ANTIGRAVITY_CLI_PATH`, the default install folder, `agy` on PATH, or T3's managed `agy` binary. */
+export function findAgy(env = process.env, home = homedir()) {
   if (env.ANTIGRAVITY_CLI_PATH !== undefined) {
     const explicit = String(env.ANTIGRAVITY_CLI_PATH).trim();
     // An explicit override is authoritative, even when wrong or empty (matches Rust find_agy).
@@ -146,7 +294,7 @@ export function findAgy(env = process.env) {
     const candidate = join(dir, exe);
     if (isFile(candidate)) return candidate;
   }
-  return null;
+  return findT3ManagedAgy(env, home);
 }
 
 export function forceFileTokenStorage(raw) {
@@ -485,6 +633,7 @@ function spawnUsageSubprocess(exe, workDir, opts = {}) {
   const timeoutMs = opts.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
   const drainMs = opts.drainTimeoutMs ?? PIPE_DRAIN_TIMEOUT_MS;
   const spawnArgs = [...(opts.prefixArgs ?? []), "-p", "/usage", "--output-format", "json"];
+  const env = opts.profileHome ? buildIsolatedEnv(opts.profileHome) : probeEnv();
   return new Promise((resolve) => {
     let done = false;
     let stdout = "";
@@ -514,7 +663,7 @@ function spawnUsageSubprocess(exe, workDir, opts = {}) {
     try {
       child = spawn(exe, spawnArgs, {
         cwd: workDir,
-        env: probeEnv(),
+        env,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -563,7 +712,56 @@ function errorAccount(id, name, now, status, msg) {
   };
 }
 
-/** Runs `agy -p /usage --output-format json` in the user's native environment (no token copy). */
+/**
+ * Fail-closed isolation self-check: runs `agy -p /usage` in an empty isolated temp home.
+ * Only passes when `agy` explicitly reports signed-out / auth-required without succeeding.
+ * If it succeeds (leaking the shared OS keyring), permanently latches this executable off isolated mode.
+ */
+async function ensureIsolatedCanary(exe, fp, opts = {}) {
+  const skipCanaryCache = Boolean(opts.skipCanaryCache);
+  if (!skipCanaryCache) {
+    const cached = isolationCanaryCache.get(fp);
+    if (cached === "verified") return { ok: true };
+    if (cached === "leaked") {
+      return { ok: false, error: "agy 隔離自檢失敗：可能讀到系統金鑰圈，已停用隔離探測" };
+    }
+  }
+  const canaryHome = mkdtempSync(join(tmpdir(), "dc-agy-canary-"));
+  try {
+    mkdirSync(join(canaryHome, "AppData", "Roaming"), { recursive: true });
+    mkdirSync(join(canaryHome, "AppData", "Local"), { recursive: true });
+    const run = await spawnUsageSubprocess(exe, canaryHome, {
+      ...opts,
+      profileHome: canaryHome,
+      probeTimeoutMs: Math.min(opts.probeTimeoutMs ?? PROBE_TIMEOUT_MS, 10_000),
+    });
+    if (!run.ok) return { ok: false, error: run.error };
+    if (outputShowsModelTurn(run.stdout)) {
+      latchModelTurn(fp, opts.latchFile ?? defaultLatchFilePath());
+      return { ok: false, error: "agy CLI 未將 /usage 視為額度查詢，已停用背景輪詢以避免扣費" };
+    }
+    const parsed = parseAgyReport(run.stdout);
+    if (parsed.ok) {
+      if (!skipCanaryCache) isolationCanaryCache.set(fp, "leaked");
+      return { ok: false, error: "agy 隔離自檢失敗：可能讀到系統金鑰圈，已停用隔離探測" };
+    }
+    if (run.authHit || outputLooksSignedOut(run.stdout) || outputLooksSignedOut(run.stderr)) {
+      if (!skipCanaryCache) isolationCanaryCache.set(fp, "verified");
+      return { ok: true };
+    }
+    return { ok: false, error: "agy 隔離自檢未確認拒絕（可能逾時或無回應），稍後重試" };
+  } finally {
+    try {
+      rmSync(canaryHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+    } catch {}
+  }
+}
+
+/**
+ * Runs `agy -p /usage --output-format json` either in the native environment (`opts.profileHome` omitted)
+ * or inside a dedicated user-signed-in profile home (`opts.profileHome` set).
+ * NEVER reads, copies or rewrites any OAuth token file.
+ */
 export async function fetchAntigravityCliQuota(acc, opts = {}) {
   const now = nowSec();
   const exe = acc.exe ?? findAgy();
@@ -574,6 +772,7 @@ export async function fetchAntigravityCliQuota(acc, opts = {}) {
       retryAfterSecs: null,
     };
   }
+  const isolated = Boolean(opts.profileHome);
   const latchFile = opts.latchFile ?? defaultLatchFilePath();
   const fp = opts.fingerprint ?? exeFingerprint(exe);
   if (isLatchedModelTurn(fp, latchFile)) {
@@ -583,7 +782,13 @@ export async function fetchAntigravityCliQuota(acc, opts = {}) {
       retryAfterSecs: null,
     };
   }
-  const workDir = opts.workDir ?? probeWorkDir();
+  const workDir = opts.workDir ?? (isolated ? opts.profileHome : probeWorkDir());
+  if (isolated) {
+    try {
+      mkdirSync(join(opts.profileHome, "AppData", "Roaming"), { recursive: true });
+      mkdirSync(join(opts.profileHome, "AppData", "Local"), { recursive: true });
+    } catch {}
+  }
   const vRes = await checkAgyVersion(exe, fp, workDir, opts);
   if (!vRes.ok) {
     return {
@@ -592,18 +797,30 @@ export async function fetchAntigravityCliQuota(acc, opts = {}) {
       retryAfterSecs: null,
     };
   }
-  if (versionLt(vRes.ver, MIN_STANDALONE_VERSION)) {
+  const minVer = isolated ? MIN_ISOLATED_VERSION : MIN_STANDALONE_VERSION;
+  if (versionLt(vRes.ver, minVer)) {
     return {
       quota: errorAccount(
         acc.id,
         acc.name,
         now,
         "error",
-        `agy CLI 版本過舊（需要 ${MIN_STANDALONE_VERSION.join(".")} 以上），無法安全讀取額度`,
+        `agy CLI 版本過舊（需要 ${minVer.join(".")} 以上），無法安全讀取額度`,
       ),
       networkHit: false,
       retryAfterSecs: null,
     };
+  }
+
+  if (isolated) {
+    const canary = await ensureIsolatedCanary(exe, fp, opts);
+    if (!canary.ok) {
+      return {
+        quota: errorAccount(acc.id, acc.name, now, "error", canary.error),
+        networkHit: false,
+        retryAfterSecs: null,
+      };
+    }
   }
 
   const run = await spawnUsageSubprocess(exe, workDir, opts);
@@ -622,9 +839,12 @@ export async function fetchAntigravityCliQuota(acc, opts = {}) {
       retryAfterSecs: null,
     };
   }
+  const expiredMsg = isolated
+    ? "憑證已過期：請點擊「登入 agy」重新授權此帳號"
+    : "憑證已過期：請在終端機執行 agy 重新登入";
   if (run.authHit) {
     return {
-      quota: errorAccount(acc.id, acc.name, now, "expired", "憑證已過期：請在終端機執行 agy 重新登入"),
+      quota: errorAccount(acc.id, acc.name, now, "expired", expiredMsg),
       networkHit: true,
       retryAfterSecs: null,
     };
@@ -661,7 +881,7 @@ export async function fetchAntigravityCliQuota(acc, opts = {}) {
 
   if (outputLooksSignedOut(parsed.error) || outputLooksSignedOut(run.stdout) || outputLooksSignedOut(run.stderr)) {
     return {
-      quota: errorAccount(acc.id, acc.name, now, "expired", "憑證已過期：請在終端機執行 agy 重新登入"),
+      quota: errorAccount(acc.id, acc.name, now, "expired", expiredMsg),
       networkHit: true,
       retryAfterSecs: null,
     };
@@ -679,4 +899,82 @@ export async function fetchAntigravityCliQuota(acc, opts = {}) {
     networkHit: true,
     retryAfterSecs: null,
   };
+}
+
+/**
+ * Opens an interactive terminal running the official `agy -p /usage` inside the account's
+ * isolated DeskCat profile home so the user can complete Google sign-in directly in `agy`.
+ * DeskCat never touches, reads, or intercepts any OAuth tokens or authorization codes.
+ */
+export function launchAgyProfileLogin(accountId, displayName, env = process.env, home = homedir()) {
+  const exe = findAgy(env, home);
+  if (!exe) {
+    throw new Error("找不到 agy CLI，請先安裝官方 agy CLI 或 T3 Code");
+  }
+  const isNative = accountId === "ag:agy";
+  const pHome = isNative ? null : profileHomeForAccount(accountId, env, home);
+  if (!isNative && !pHome) {
+    throw new Error("不支援的帳號識別碼");
+  }
+  if (pHome) {
+    mkdirSync(join(pHome, "AppData", "Roaming"), { recursive: true });
+    mkdirSync(join(pHome, "AppData", "Local"), { recursive: true });
+  }
+  const childEnv = pHome ? buildIsolatedEnv(pHome, env) : probeEnv();
+  childEnv.DESKCAT_LOGIN_EXE = exe;
+  childEnv.DESKCAT_LOGIN_LABEL = String(displayName || accountId).slice(0, 80);
+  childEnv.DESKCAT_LOGIN_HOME = pHome || "(系統預設環境)";
+
+  if (process.platform === "win32") {
+    // Static PowerShell script encoded as UTF-16LE Base64 and reading all dynamic values from
+    // environment variables: avoids cmd.exe quoting/metacharacter quirks and CJK codepage mangling.
+    const psScript = [
+      "$Host.UI.RawUI.WindowTitle = 'T3 DeskCat - 官方 agy 登入：' + $env:DESKCAT_LOGIN_LABEL",
+      "Write-Host '========================================================' -ForegroundColor Cyan",
+      "Write-Host (' T3 DeskCat — 官方 agy 登入：' + $env:DESKCAT_LOGIN_LABEL) -ForegroundColor Cyan",
+      "Write-Host (' 獨立目錄：' + $env:DESKCAT_LOGIN_HOME) -ForegroundColor DarkGray",
+      "Write-Host '========================================================' -ForegroundColor Cyan",
+      "Write-Host ' 1. 請登入對應此卡片的 Google 帳號（可複製下方官方連結到指定瀏覽器設定檔）'",
+      "Write-Host ' 2. 若瀏覽器顯示授權碼，複製貼到這裡按 Enter 即可'",
+      "Write-Host ' 3. 看到額度回報代表成功，回到 DeskCat 點刷新即可看到即時百分比'",
+      "Write-Host ''",
+      "& $env:DESKCAT_LOGIN_EXE -p /usage",
+      "Write-Host ''",
+      "Write-Host '完成後可按任意鍵關閉此視窗...' -ForegroundColor Green",
+      "$null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')",
+    ].join("\n");
+    childEnv.DESKCAT_LOGIN_ENC = Buffer.from(psScript, "utf16le").toString("base64");
+    const launcher = spawn(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        "Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$env:DESKCAT_LOGIN_ENC)",
+      ],
+      {
+        cwd: pHome || home,
+        env: childEnv,
+        detached: true,
+        windowsHide: true,
+        stdio: "ignore",
+      },
+    );
+    launcher.unref();
+    return { launched: true, profileHome: pHome };
+  }
+  throw new Error("此平台請於終端機手動執行 agy 登入");
+}
+
+/** Removes an account's dedicated DeskCat `agy` profile home, returning it to offline local-usage mode. */
+export function clearAgyProfileLogin(accountId, env = process.env, home = homedir()) {
+  const pHome = profileHomeForAccount(accountId, env, home);
+  if (!pHome) throw new Error("不支援清除此帳號的獨立設定目錄");
+  try {
+    rmSync(pHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } catch (err) {
+    throw new Error(`無法移除獨立設定目錄：${err.message}`);
+  }
+  return { cleared: true };
 }

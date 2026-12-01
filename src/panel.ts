@@ -705,6 +705,12 @@ function renderLocalUsageBody(
   const u = snap.usageSummary?.[acc.id];
   const tip = escapeHtml(localUsageTip(acc, u));
   const hasUsage = Boolean(u && (u.tokensWeek > 0 || u.tokens5h > 0));
+  const canAgyLogin = !isRemote && acc.provider === "antigravity" && acc.id.startsWith("ag:") && acc.id !== "ag:agy";
+  const loginTip = escapeHtml(t("點擊開啟官方 agy 登入此帳號的獨立設定目錄（不讀取 T3 憑證）"));
+  const badgeOrLogin = canAgyLogin
+    ? `<button type="button" class="lu-login-btn" data-agy-login="${escapeHtml(acc.id)}" title="${loginTip}">${escapeHtml(t("登入 agy"))}</button>`
+    : `<span class="lu-pill">${escapeHtml(t("本機"))}</span>`;
+
   if (!hasUsage) {
     const emptyText = u?.lastActiveAt
       ? `${t("近 7 天尚無本機用量")} · ${ageLabel(u.lastActiveAt)}`
@@ -712,12 +718,18 @@ function renderLocalUsageBody(
         ? t("近 7 天尚無本機用量")
         : (acc.error ?? t("閒置中，用一次即更新"));
     if (variant === "ios") {
-      return `<span class="ios-sub" title="${tip}">${escapeHtml(emptyText)}</span>`;
+      return canAgyLogin
+        ? `<div class="ios-sub-row lu-ios" title="${tip}"><span class="ios-sub lu-empty">${escapeHtml(emptyText)}</span>${badgeOrLogin}</div>`
+        : `<span class="ios-sub" title="${tip}">${escapeHtml(emptyText)}</span>`;
     }
     if (variant === "glass") {
-      return `<div class="status stale g-status lu-empty" title="${tip}">${escapeHtml(emptyText)}</div>`;
+      return canAgyLogin
+        ? `<div class="local-usage lu-glass" title="${tip}"><div class="status stale g-status lu-empty">${escapeHtml(emptyText)}</div><div class="lu-meta"><span></span>${badgeOrLogin}</div></div>`
+        : `<div class="status stale g-status lu-empty" title="${tip}">${escapeHtml(emptyText)}</div>`;
     }
-    return `<span class="status stale lu-empty" title="${tip}">${escapeHtml(emptyText)}</span>`;
+    return canAgyLogin
+      ? `<div class="local-usage lu-empty-row" title="${tip}"><span class="status stale lu-empty">${escapeHtml(emptyText)}</span>${badgeOrLogin}</div>`
+      : `<span class="status stale lu-empty" title="${tip}">${escapeHtml(emptyText)}</span>`;
   }
 
   const weekStr = fmtTokens(u!.tokensWeek);
@@ -727,7 +739,7 @@ function renderLocalUsageBody(
   const meta = metaParts.join(" · ");
 
   if (variant === "ios") {
-    return `<div class="ios-sub-row lu-ios" title="${tip}"><span class="lu-ios-txt">${escapeHtml(t("本週"))} <strong>${escapeHtml(weekStr)}</strong> · 5h ${escapeHtml(h5Str)}</span><span class="lu-pill">${escapeHtml(t("本機"))}</span></div>`;
+    return `<div class="ios-sub-row lu-ios" title="${tip}"><span class="lu-ios-txt">${escapeHtml(t("本週"))} <strong>${escapeHtml(weekStr)}</strong> · 5h ${escapeHtml(h5Str)}</span>${badgeOrLogin}</div>`;
   }
   if (variant === "glass") {
     return `
@@ -739,7 +751,7 @@ function renderLocalUsageBody(
             <span class="g-main-reset">${escapeHtml(u!.tokens5h > 0 ? `5h ${h5Str}` : t("5h 靜置"))}</span>
           </span>
         </div>
-        <div class="lu-meta"><span>${escapeHtml(meta)}</span><span class="lu-pill">${escapeHtml(t("本機"))}</span></div>
+        <div class="lu-meta"><span>${escapeHtml(meta)}</span>${badgeOrLogin}</div>
       </div>`;
   }
   return `
@@ -747,7 +759,7 @@ function renderLocalUsageBody(
       <div class="lu-row">
         <span class="lu-stat"><span class="lu-lbl">${escapeHtml(t("本週"))}</span><strong class="lu-val">${escapeHtml(weekStr)}</strong></span>
         <span class="lu-stat"><span class="lu-lbl">${escapeHtml(t("5小時"))}</span><strong class="lu-val${u!.tokens5h > 0 ? "" : " quiet"}">${escapeHtml(h5Str)}</strong></span>
-        <span class="lu-pill">${escapeHtml(t("本機"))}</span>
+        ${badgeOrLogin}
       </div>
       <div class="lu-meta">${escapeHtml(meta)}</div>
     </div>`;
@@ -1567,7 +1579,18 @@ function renderPicks(snap: DashboardSnapshot) {
     .join("");
 }
 
+let initialBuildId: string | null = null;
+
 function renderDashboard(snap: DashboardSnapshot) {
+  if (snap.buildId) {
+    if (initialBuildId == null) {
+      initialBuildId = snap.buildId;
+    } else if (snap.buildId !== initialBuildId) {
+      // Server/frontend bundle updated while this webview stayed open: reload once cleanly.
+      window.location.reload();
+      return;
+    }
+  }
   currentSnapshot = snap;
   currentSettings = snap.settings;
   syncSettingsForm(snap.settings);
@@ -1944,6 +1967,18 @@ function closeCtxMenu() {
 
 function openCtxMenu(accId: string, clientX: number, clientY: number) {
   ctxAccId = accId;
+  const acc = currentSnapshot?.accounts.find((a) => a.id === accId);
+  const isAg = !isRemote && acc?.provider === "antigravity" && accId.startsWith("ag:");
+  const hasProfile = Boolean(currentSnapshot?.agyProfileSignedIn?.[accId]);
+  const loginItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-login"]');
+  const logoutItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-logout"]');
+  if (loginItem) {
+    loginItem.classList.toggle("hidden", !isAg);
+    loginItem.textContent = hasProfile || accId === "ag:agy" ? t("以官方 agy 重新登入…") : t("以官方 agy 登入…");
+  }
+  if (logoutItem) {
+    logoutItem.classList.toggle("hidden", !(isAg && accId !== "ag:agy" && hasProfile));
+  }
   accCtxMenu.classList.remove("hidden");
   const sr = shell.getBoundingClientRect();
   const mw = accCtxMenu.offsetWidth || 136;
@@ -1980,7 +2015,37 @@ dashQuota.addEventListener("contextmenu", (e) => {
   openCtxMenu(row.dataset.accId, e.clientX, e.clientY);
 });
 
+async function triggerAgyProfileLogin(accountId: string, triggerBtn?: HTMLButtonElement | null) {
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = t("已開視窗");
+  }
+  try {
+    await invoke("launch_agy_profile_login", { accountId });
+    for (const delayMs of [6000, 16000, 32000]) {
+      window.setTimeout(() => {
+        invoke<DashboardSnapshot>("get_snapshot").then(renderDashboard).catch(() => {});
+      }, delayMs);
+    }
+  } catch (err) {
+    window.alert(String(err));
+  } finally {
+    if (triggerBtn) {
+      window.setTimeout(() => {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = t("登入 agy");
+      }, 2500);
+    }
+  }
+}
+
 dashQuota.addEventListener("click", (e) => {
+  const agyBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-agy-login]");
+  if (agyBtn?.dataset.agyLogin) {
+    e.stopPropagation();
+    void triggerAgyProfileLogin(agyBtn.dataset.agyLogin, agyBtn);
+    return;
+  }
   const more = (e.target as HTMLElement).closest<HTMLElement>("[data-acc-more]");
   if (more?.dataset.accMore) {
     e.stopPropagation();
@@ -1995,7 +2060,17 @@ accCtxMenu.addEventListener("click", (e) => {
   if (!btn || !id) return;
   const act = btn.dataset.ctx;
   closeCtxMenu();
-  if (act === "rename") {
+  if (act === "agy-login") {
+    void triggerAgyProfileLogin(id);
+  } else if (act === "agy-logout") {
+    const acc = currentSnapshot?.accounts.find((a) => a.id === id);
+    const label = acc ? displayName(acc) : id;
+    if (window.confirm(t("確定要移除「{name}」的獨立 agy 登入設定並退回本機用量統計嗎？", { name: label }))) {
+      invoke<DashboardSnapshot>("clear_agy_profile_login", { accountId: id })
+        .then(renderDashboard)
+        .catch((err) => window.alert(String(err)));
+    }
+  } else if (act === "rename") {
     openRenameModal(id);
   } else if (act === "top") {
     const allIds = orderedAccounts(currentSnapshot?.accounts ?? []).map((a) => a.id);

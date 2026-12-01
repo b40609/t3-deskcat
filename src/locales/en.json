@@ -542,5 +542,13 @@
   "官方 agy CLI 低頻查詢（原環境執行，僅代表 agy 目前登入帳號）": "Low-frequency official agy CLI probe (native environment, reflects the account currently signed into agy)",
   "可用優先 → 偏低 → 本機統計 → 用完（最快恢復優先）→ 異常；同級距維持下方手動順序": "Usable first → Low → Local stats → Exhausted (soonest recovery first) → Issues; manual order breaks ties",
   "憑證已過期：請在終端機執行 agy 重新登入": "Credentials expired: run agy in a terminal to sign in again",
-  "找不到 agy CLI": "agy CLI not found"
+  "憑證已過期：請點擊「登入 agy」重新授權此帳號": "Credentials expired: click \"Sign in agy\" to authorize this account again",
+  "找不到 agy CLI": "agy CLI not found",
+  "登入 agy": "Sign in agy",
+  "已開視窗": "Opened",
+  "以官方 agy 登入…": "Sign in via official agy…",
+  "以官方 agy 重新登入…": "Re-sign in via official agy…",
+  "移除 agy 獨立登入": "Remove isolated agy sign-in",
+  "確定要移除「{name}」的獨立 agy 登入設定並退回本機用量統計嗎？": "Remove isolated agy sign-in for \"{name}\" and fall back to offline local usage stats?",
+  "點擊開啟官方 agy 登入此帳號的獨立設定目錄（不讀取 T3 憑證）": "Open official agy to sign in to this account's isolated profile (never reads T3 credentials)"
 }

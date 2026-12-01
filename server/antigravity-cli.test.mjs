@@ -5,16 +5,21 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
+  buildIsolatedEnv,
+  clearAgyProfileLogin,
   fetchAntigravityCliQuota,
   findAgy,
   forceFileTokenStorage,
   hasAgyFileToken,
+  hasProfileSignin,
   MIN_STANDALONE_VERSION,
   outputLooksSignedOut,
   outputShowsModelTurn,
   parseAgyReport,
   parseQuotaGroups,
   parseSemver,
+  profileHomeForAccount,
+  profileSlugForAccount,
   versionLt,
 } from "./antigravity-cli.mjs";
 import { recentActivityTs, shouldIncludeAgy } from "./discovery.mjs";
@@ -285,5 +290,119 @@ test("fetchAntigravityCliQuota end-to-end: success, persisted latch, stdout auth
       if (Number.isFinite(gcPid) && gcPid > 0) process.kill(gcPid);
     } catch {}
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("profileSlugForAccount / profileHomeForAccount sanitize ids and reject traversal", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dc-agy-profiles-"));
+  try {
+    const env = { DESKCAT_AGY_PROFILES_DIR: dir };
+    assert.equal(profileSlugForAccount("ag:antigravity_ryan"), "antigravity_ryan");
+    assert.equal(profileSlugForAccount("ag:agy"), null);
+    assert.equal(profileSlugForAccount(""), null);
+    assert.equal(profileSlugForAccount(".."), null);
+    const p = profileHomeForAccount("ag:../weird/name", env);
+    assert.ok(p && p.startsWith(dir), `profile path must remain inside root: ${p}`);
+
+    // Filename-only sign-in check + clear
+    const pRyan = profileHomeForAccount("ag:antigravity_ryan", env);
+    assert.equal(hasProfileSignin("ag:antigravity_ryan", env), false);
+    const cliDir = join(pRyan, ".gemini", "antigravity-cli");
+    mkdirSync(cliDir, { recursive: true });
+    writeFileSync(join(cliDir, "cli-oauth-token"), "{}");
+    assert.equal(hasProfileSignin("ag:antigravity_ryan", env), true);
+    clearAgyProfileLogin("ag:antigravity_ryan", env);
+    assert.equal(hasProfileSignin("ag:antigravity_ryan", env), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+  }
+});
+
+test("buildIsolatedEnv strips ambient auth/home vars and enforces file token storage", () => {
+  const fakeHome = join(tmpdir(), "dc-iso-home");
+  const env = buildIsolatedEnv(fakeHome, {
+    PATH: "/usr/bin",
+    GEMINI_HOME: "/leak",
+    GEMINI_API_KEY: "secret",
+    BROWSER: "chrome",
+    SSH_CONNECTION: "1 2 3 4",
+    HOME: "/real",
+    USERPROFILE: "C:\\Real",
+  });
+  assert.equal(env.USERPROFILE, fakeHome);
+  assert.equal(env.HOME, fakeHome);
+  assert.equal(env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, "1");
+  assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
+  assert.equal(env.GEMINI_HOME, undefined);
+  assert.equal(env.GEMINI_API_KEY, undefined);
+  assert.equal(env.BROWSER, undefined);
+  assert.equal(env.SSH_CONNECTION, undefined);
+});
+
+test("isolated profileHome enforces fail-closed canary before probing real profile", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dc-agy-canary-e2e-"));
+  const latchFile = join(dir, "latched.json");
+  const scriptPath = join(dir, "fake-agy-iso.mjs");
+  const profileHome = join(dir, "profiles", "antigravity_ryan");
+  mkdirSync(join(profileHome, ".gemini", "antigravity-cli"), { recursive: true });
+  writeFileSync(join(profileHome, ".gemini", "antigravity-cli", "cli-oauth-token"), "{}");
+  const acc = { id: "ag:antigravity_ryan", name: "Ryan", exe: process.execPath };
+
+  try {
+    // 1. Properly isolated fake agy: rejects empty canary home, succeeds in signed-in profileHome.
+    writeFileSync(
+      scriptPath,
+      `
+        import { existsSync } from "node:fs";
+        import { join } from "node:path";
+        if (process.argv.includes("--version")) { console.log("1.5.20"); process.exit(0); }
+        const home = process.env.USERPROFILE || process.env.HOME || "";
+        const tok = join(home, ".gemini", "antigravity-cli", "cli-oauth-token");
+        if (process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "1" && existsSync(tok)) {
+          console.log(${JSON.stringify(SAMPLE)});
+        } else {
+          process.stderr.write("Authentication required. Please visit the URL\\n");
+          process.exit(1);
+        }
+      `,
+      "utf8",
+    );
+    const okRes = await fetchAntigravityCliQuota(acc, {
+      profileHome,
+      latchFile,
+      prefixArgs: [scriptPath],
+      fingerprint: "fake-iso-ok|1|1",
+      skipVersionCache: true,
+      skipCanaryCache: true,
+      probeTimeoutMs: 5000,
+      drainTimeoutMs: 300,
+    });
+    assert.equal(okRes.quota.status, "ok");
+    assert.equal(okRes.quota.effectiveRemaining, 54);
+
+    // 2. Leaky fake agy: succeeds even in empty canary home -> fail-closed blocks probe!
+    writeFileSync(
+      scriptPath,
+      `
+        if (process.argv.includes("--version")) { console.log("1.5.20"); process.exit(0); }
+        console.log(${JSON.stringify(SAMPLE)});
+      `,
+      "utf8",
+    );
+    const leakRes = await fetchAntigravityCliQuota(acc, {
+      profileHome,
+      latchFile,
+      prefixArgs: [scriptPath],
+      fingerprint: "fake-iso-leak|1|2",
+      skipVersionCache: true,
+      skipCanaryCache: true,
+      probeTimeoutMs: 5000,
+      drainTimeoutMs: 300,
+    });
+    assert.equal(leakRes.quota.status, "error");
+    assert.equal(leakRes.networkHit, false);
+    assert.match(leakRes.quota.error, /隔離自檢失敗/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
   }
 });

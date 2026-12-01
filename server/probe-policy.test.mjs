@@ -109,3 +109,20 @@ test("獨立 agy CLI（單帳號）走低頻節流，不受單一資料夾 15 �
     INTERVALS.antigravity_cli.manual,
   );
 });
+
+test("各帳號獨立 agy profile 走 5 分鐘活躍 / 30 分鐘閒置低頻節流，T3 停用仍跳過", () => {
+  assert.equal(probeGate({ provider: "antigravity", active: false, t3Disabled: false, profileCli: true }), "proceed");
+  assert.equal(probeGate({ provider: "antigravity", active: true, t3Disabled: true, profileCli: true }), "skip-t3-disabled");
+  assert.equal(
+    minIntervalFor({ provider: "antigravity", reason: "scheduled", active: true, credChanged: false, profileCli: true }),
+    INTERVALS.antigravity_profile.active,
+  );
+  assert.equal(
+    minIntervalFor({ provider: "antigravity", reason: "scheduled", active: false, credChanged: false, profileCli: true }),
+    INTERVALS.antigravity_profile.idle,
+  );
+  assert.equal(
+    minIntervalFor({ provider: "antigravity", reason: "manual", active: false, credChanged: false, profileCli: true }),
+    INTERVALS.antigravity_profile.manual,
+  );
+});
