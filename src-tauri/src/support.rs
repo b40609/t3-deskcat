@@ -201,6 +201,7 @@ mod tests {
             offline: false,
             forecasts: HashMap::new(),
             usage_today: HashMap::new(),
+            usage_summary: HashMap::new(),
             burn_rates: HashMap::new(),
         };
         let diag = diagnostics(Some(&snap), "http://100.64.0.1:8765");

@@ -18,6 +18,7 @@ import type {
   PanelPosition,
   PanelTheme,
   ProviderKind,
+  UsageSummary,
   UsageToday,
 } from "./types";
 
@@ -231,8 +232,13 @@ function visibleAccounts(accounts: AccountQuota[]): AccountQuota[] {
 let lastDisplayOrder: string[] = [];
 let accountListHovered = false;
 
+function isLocalUsageOnly(a: AccountQuota): boolean {
+  return a.status === "idle" && a.primaryWindows.length === 0;
+}
+
 function accountTier(a: AccountQuota, snap: DashboardSnapshot): number {
-  if (a.status === "error" || a.status === "expired") return 3;
+  if (a.status === "error" || a.status === "expired") return 4;
+  if (isLocalUsageOnly(a)) return 3;
   if (a.status === "cooldown" || a.effectiveRemaining <= 0) return 2;
   const s = cfg();
   const danger = s.accountPrefs?.[a.id]?.notifyThreshold || s.sleepingThreshold;
@@ -321,9 +327,16 @@ function displayOrder(list: AccountQuota[], snap: DashboardSnapshot): AccountQuo
       return (manual.get(x.id) ?? 0) - (manual.get(y.id) ?? 0);
     }
     if (mode === "remaining_desc" || mode === "remaining_asc") {
-      const bx = isBroken(x) ? 1 : 0;
-      const by = isBroken(y) ? 1 : 0;
-      if (bx !== by) return bx - by;
+      const rx = isBroken(x) ? 2 : isLocalUsageOnly(x) ? 1 : 0;
+      const ry = isBroken(y) ? 2 : isLocalUsageOnly(y) ? 1 : 0;
+      if (rx !== ry) return rx - ry;
+      if (rx === 1) {
+        const wx = snap.usageSummary?.[x.id]?.tokensWeek ?? 0;
+        const wy = snap.usageSummary?.[y.id]?.tokensWeek ?? 0;
+        const diff = mode === "remaining_desc" ? wx - wy : wy - wx;
+        if (diff) return diff;
+        return (manual.get(x.id) ?? 0) - (manual.get(y.id) ?? 0);
+      }
       const diff =
         mode === "remaining_desc"
           ? y.effectiveRemaining - x.effectiveRemaining
@@ -346,6 +359,17 @@ function displayOrder(list: AccountQuota[], snap: DashboardSnapshot): AccountQuo
     if (tx === 2) {
       const r = recoverAt(x) - recoverAt(y);
       if (r) return r;
+    } else if (tx === 3) {
+      // Local-usage-only accounts (no official %): lighter 7-day usage first (25M buckets prevent jitter),
+      // then quiet 5h window first, then manual order.
+      const sx = snap.usageSummary?.[x.id];
+      const sy = snap.usageSummary?.[y.id];
+      const bx = Math.floor((sx?.tokensWeek ?? 0) / 25_000_000);
+      const by = Math.floor((sy?.tokensWeek ?? 0) / 25_000_000);
+      if (bx !== by) return bx - by;
+      const hx = (sx?.tokens5h ?? 0) > 0 ? 1 : 0;
+      const hy = (sy?.tokens5h ?? 0) > 0 ? 1 : 0;
+      if (hx !== hy) return hx - hy;
     } else if (tx < 2) {
       const b = Math.floor(y.effectiveRemaining / 10) - Math.floor(x.effectiveRemaining / 10);
       if (b) return b;
@@ -651,7 +675,96 @@ function ageLabel(ts: number): string {
   const mins = Math.max(0, Math.round((Date.now() / 1000 - ts) / 60));
   if (mins < 1) return t("剛剛");
   if (mins < 60) return t("{m} 分鐘前", { m: mins });
-  return t("{h} 小時前", { h: Math.floor(mins / 60) });
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return t("{h} 小時前", { h: hours });
+  return t("{d} 天前", { d: Math.floor(hours / 24) });
+}
+
+function maxLocalWeekTokens(snap: DashboardSnapshot): number {
+  let max = 0;
+  for (const a of snap.accounts) {
+    if (!isLocalUsageOnly(a)) continue;
+    const w = snap.usageSummary?.[a.id]?.tokensWeek ?? 0;
+    if (w > max) max = w;
+  }
+  return Math.max(1, max);
+}
+
+function localUsageTip(acc: AccountQuota, u: UsageSummary | undefined): string {
+  const lines = [
+    acc.error ?? t("T3 目前不提供 Antigravity 額度（等官方 ACP 開放）"),
+    t("此為本機對話紀錄統計，不連網，非官方百分比"),
+  ];
+  if (u && (u.tokensWeek > 0 || u.tokens5h > 0)) {
+    lines.push(
+      `${t("本週")} ${fmtTokens(u.tokensWeek)}（${t("{n} 次", { n: u.requestsWeek })}） · ${t("5小時")} ${fmtTokens(u.tokens5h)}（${t("{n} 次", { n: u.requests5h })}）`,
+    );
+    if (u.costWeekUsd != null) {
+      const usd = u.costWeekUsd < 10 ? u.costWeekUsd.toFixed(2) : u.costWeekUsd.toFixed(0);
+      lines.push(t("本週換算 API 牌價約 ${usd}（訂閱方案不會另外收費）", { usd }));
+    }
+  }
+  return lines.join("\n");
+}
+
+function renderLocalUsageBody(
+  acc: AccountQuota,
+  snap: DashboardSnapshot,
+  variant: "classic" | "dense" | "ios" | "glass",
+): string {
+  const u = snap.usageSummary?.[acc.id];
+  const tip = escapeHtml(localUsageTip(acc, u));
+  const hasUsage = Boolean(u && (u.tokensWeek > 0 || u.tokens5h > 0));
+  if (!hasUsage) {
+    const emptyText = u?.lastActiveAt
+      ? `${t("近 7 天尚無本機用量")} · ${ageLabel(u.lastActiveAt)}`
+      : acc.provider === "antigravity"
+        ? t("近 7 天尚無本機用量")
+        : (acc.error ?? t("閒置中，用一次即更新"));
+    if (variant === "ios") {
+      return `<span class="ios-sub" title="${tip}">${escapeHtml(emptyText)}</span>`;
+    }
+    if (variant === "glass") {
+      return `<div class="status stale g-status lu-empty" title="${tip}">${escapeHtml(emptyText)}</div>`;
+    }
+    return `<span class="status stale lu-empty" title="${tip}">${escapeHtml(emptyText)}</span>`;
+  }
+
+  const maxWeek = maxLocalWeekTokens(snap);
+  const ratio = Math.max(4, Math.min(100, Math.round((u!.tokensWeek / maxWeek) * 100)));
+  const weekStr = fmtTokens(u!.tokensWeek);
+  const h5Str = u!.tokens5h > 0 ? fmtTokens(u!.tokens5h) : t("靜置");
+  const metaParts = [t("{n} 次", { n: u!.requestsWeek })];
+  if (u!.lastActiveAt) metaParts.push(ageLabel(u!.lastActiveAt));
+  const meta = metaParts.join(" · ");
+
+  if (variant === "ios") {
+    return `<div class="ios-sub-row lu-ios" title="${tip}"><span class="lu-ios-txt">${escapeHtml(t("本週"))} <strong>${escapeHtml(weekStr)}</strong> · 5h ${escapeHtml(h5Str)}</span><span class="lu-pill">${escapeHtml(t("本機"))}</span></div>`;
+  }
+  if (variant === "glass") {
+    return `
+      <div class="local-usage lu-glass" title="${tip}">
+        <div class="g-main-metric lu-glass-main">
+          <span class="lu-big-val">${escapeHtml(weekStr)}</span>
+          <span class="g-main-meta">
+            <span class="g-main-win">${escapeHtml(t("本週本機"))}</span>
+            <span class="g-main-reset">${escapeHtml(u!.tokens5h > 0 ? `5h ${h5Str}` : t("5h 靜置"))}</span>
+          </span>
+        </div>
+        <div class="lu-track" aria-hidden="true"><span style="width:${ratio}%"></span></div>
+        <div class="lu-meta"><span>${escapeHtml(meta)}</span><span class="lu-pill">${escapeHtml(t("本機"))}</span></div>
+      </div>`;
+  }
+  return `
+    <div class="local-usage${variant === "dense" ? " lu-dense" : ""}" title="${tip}">
+      <div class="lu-row">
+        <span class="lu-stat"><span class="lu-lbl">${escapeHtml(t("本週"))}</span><strong class="lu-val">${escapeHtml(weekStr)}</strong></span>
+        <span class="lu-stat"><span class="lu-lbl">${escapeHtml(t("5小時"))}</span><strong class="lu-val${u!.tokens5h > 0 ? "" : " quiet"}">${escapeHtml(h5Str)}</strong></span>
+        <span class="lu-pill">${escapeHtml(t("本機"))}</span>
+      </div>
+      <div class="lu-track" aria-hidden="true"><span style="width:${ratio}%"></span></div>
+      <div class="lu-meta">${escapeHtml(meta)}</div>
+    </div>`;
 }
 
 // ------------------------------------------------------------------ rendering
@@ -678,6 +791,9 @@ function pickWindows(acc: AccountQuota, showExtra: boolean) {
 
 function accountNameTitle(acc: AccountQuota): string {
   const base = `${acc.name} · ${ageLabel(acc.updatedAt)}`;
+  if (acc.id === "ag:agy") {
+    return `${base}\n${t("官方 agy CLI 低頻查詢（原環境執行，僅代表 agy 目前登入帳號）")}`;
+  }
   return acc.status === "idle" && acc.error ? `${base}\n${acc.error}` : base;
 }
 
@@ -701,7 +817,7 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?
   if (isExpired && !isExpiredLastKnown) {
     body = `<span class="status expired">${escapeHtml(acc.error ?? t("授權已過期，請重新登入這個帳號"))}</span>`;
   } else if (isIdle && !hasIdleData) {
-    body = `<span class="status stale">${escapeHtml(acc.error ?? t("閒置中，用一次即更新"))}</span>`;
+    body = renderLocalUsageBody(acc, snap, "classic");
   } else if (isErr) {
     body = `<span class="status error">${escapeHtml(acc.error ?? t("讀取失敗"))}</span>`;
   } else if (isCooldown) {
@@ -908,7 +1024,7 @@ function renderDenseAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupN
   if (isExpired && !isExpiredLastKnown) {
     body = `<span class="status expired">${escapeHtml(acc.error ?? t("授權已過期，請重新登入這個帳號"))}</span>`;
   } else if (isIdle && !hasIdleData) {
-    body = `<span class="status stale">${escapeHtml(acc.error ?? t("閒置中，用一次即更新"))}</span>`;
+    body = renderLocalUsageBody(acc, snap, "dense");
   } else if (isErr) {
     body = `<span class="status error">${escapeHtml(acc.error ?? t("讀取失敗"))}</span>`;
   } else if (isCooldown) {
@@ -994,13 +1110,20 @@ function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNam
   const fc = !isErr && !isCooldown ? denseForecastParts(snap.forecasts?.[acc.id], acc.provider) : null;
   const wins = isErr || isCooldown || (isExpired && !isExpiredLastKnown) || (isIdle && !hasIdleData) ? [] : pickWindows(acc, showExtra);
   const primaryTone = getTone(acc.effectiveRemaining, acc.id);
-  const iconTone = isErr || isCooldown || primaryTone === "bad" || fc?.urgent ? "tone-bad" : primaryTone === "warn" ? "tone-warn" : "";
+  const isLocalOnly = isIdle && !hasIdleData;
+  const iconTone = isLocalOnly
+    ? ""
+    : isErr || isCooldown || primaryTone === "bad" || fc?.urgent
+      ? "tone-bad"
+      : primaryTone === "warn"
+        ? "tone-warn"
+        : "";
 
   let subHtml = "";
   if (isExpired && !isExpiredLastKnown) {
     subHtml = `<span class="ios-sub bad">${escapeHtml(acc.error ?? t("授權已過期，請重新登入這個帳號"))}</span>`;
   } else if (isIdle && !hasIdleData) {
-    subHtml = `<span class="ios-sub">${escapeHtml(acc.error ?? t("閒置中，用一次即更新"))}</span>`;
+    subHtml = renderLocalUsageBody(acc, snap, "ios");
   } else if (isErr) {
     subHtml = `<span class="ios-sub bad">${escapeHtml(acc.error ?? t("讀取失敗"))}</span>`;
   } else if (isCooldown) {
@@ -1098,10 +1221,11 @@ function renderGlassAccountCard(
   // Out of quota: promote depleted longer window (e.g. Wk=0%) to the main metric so a green 5h bar never misleads;
   // when the main metric already states "每週用完" / "5小時用完", skip the duplicate header pill.
   const isExhausted = wins.length > 0 && acc.effectiveRemaining <= 0;
+  const isLocalOnly = isIdle && !hasIdleData;
   const mainAlreadyDepleted = orderedWins.length > 0 && orderedWins[0].remainingPercent <= 0;
   const outChip = isExhausted && !mainAlreadyDepleted ? exhaustedChip(acc, wins) : "";
-  const isAlert = !isExhausted && (isErr || primaryTone === "bad" || fc?.urgent === true);
-  const iconTone = isAlert ? "tone-bad" : primaryTone === "warn" && !isExhausted ? "tone-warn" : "";
+  const isAlert = !isExhausted && !isLocalOnly && (isErr || primaryTone === "bad" || fc?.urgent === true);
+  const iconTone = isLocalOnly ? "" : isAlert ? "tone-bad" : primaryTone === "warn" && !isExhausted ? "tone-warn" : "";
 
   let statusHtml = "";
   if (isExpiredLastKnown) {
@@ -1117,7 +1241,7 @@ function renderGlassAccountCard(
   if (isExpired && !isExpiredLastKnown) {
     bodyHtml = `<div class="status expired g-status">${escapeHtml(acc.error ?? t("授權已過期，請重新登入這個帳號"))}</div>`;
   } else if (isIdle && !hasIdleData) {
-    bodyHtml = `<div class="status stale g-status">${escapeHtml(acc.error ?? t("閒置中，用一次即更新"))}</div>`;
+    bodyHtml = renderLocalUsageBody(acc, snap, "glass");
   } else if (isErr) {
     bodyHtml = `<div class="status error g-status">${escapeHtml(acc.error ?? t("讀取失敗"))}</div>`;
   } else if (isCooldown) {

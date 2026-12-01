@@ -7,7 +7,9 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
+import { findAgy, hasAgySignin } from "./antigravity-cli.mjs";
 import { t3DisabledInstanceIdsFrom } from "./probe-policy.mjs";
+import { cacheHasFreshLimits } from "./providers.mjs";
 
 const AGY_COEXIST_ACTIVITY_SECS = 7 * 24 * 3600;
 
@@ -266,6 +268,51 @@ function addCodex(home, dir, sourceKind, seen, accounts) {
   }
 }
 
+function envIncludeAgy(env = process.env) {
+  for (const key of ["DESKCAT_INCLUDE_AGY", "T3_DESKCAT_INCLUDE_AGY"]) {
+    const raw = env[key];
+    if (typeof raw !== "string") continue;
+    const v = raw.trim().toLowerCase();
+    if (["1", "true", "yes", "on"].includes(v)) return true;
+    if (["0", "false", "no", "off"].includes(v)) return false;
+  }
+  return null;
+}
+
+function hasRecentAgyCliActivity(home) {
+  const cliBrain = join(home, ".gemini", "antigravity-cli", "brain");
+  if (!isDir(cliBrain)) return false;
+  const cutoffMs = Date.now() - AGY_COEXIST_ACTIVITY_SECS * 1000;
+  try {
+    for (const ent of readdirSync(cliBrain, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const p = join(cliBrain, ent.name, ".system_generated", "logs", "transcript.jsonl");
+      try {
+        if (statSync(p).mtimeMs >= cutoffMs) return true;
+      } catch {}
+    }
+  } catch {}
+  return false;
+}
+
+export function shouldIncludeAgy(accounts, extraDirs = [], home = homedir(), envOverride = envIncludeAgy()) {
+  if (envOverride != null) return envOverride;
+  const now = Math.floor(Date.now() / 1000);
+  const hasFreshT3Ag = accounts.some(
+    (a) => a.kind === "antigravity" && cacheHasFreshLimits(a.cachePath ?? a.filePath, now),
+  );
+  if (!hasFreshT3Ag) return true;
+  if (
+    (extraDirs ?? []).some((raw) => {
+      const p = expandTilde(home, raw).replace(/\\/g, "/").toLowerCase();
+      return p.includes(".gemini/antigravity");
+    })
+  ) {
+    return true;
+  }
+  return hasRecentAgyCliActivity(home);
+}
+
 export function discoverAccounts(extraDirs = []) {
   const home = homedir();
   const seen = new Seen();
@@ -296,6 +343,27 @@ export function discoverAccounts(extraDirs = []) {
     if (!isDir(dir)) continue;
     addClaude(home, dir, "extra_dir", seen, accounts);
     addCodex(home, dir, "extra_dir", seen, accounts);
+  }
+
+  // 5. Standalone official `agy` CLI (native env only, zero token copying).
+  const hasT3Ag = accounts.some((a) => a.kind === "antigravity");
+  if (shouldIncludeAgy(accounts, extraDirs, home)) {
+    const exe = findAgy();
+    if (exe && hasAgySignin(home)) {
+      accounts.push({
+        kind: "antigravity_cli",
+        provider: "antigravity",
+        id: "ag:agy",
+        name: hasT3Ag ? "agy CLI" : "Antigravity",
+        filePath: `${exe} -p /usage`,
+        exe,
+        configDir: join(home, ".gemini", "antigravity-cli"),
+        sourceKind: "native_cli",
+        t3InstanceId: null,
+        credentialKind: "agy_cli_probe",
+        canonicalId: "antigravity:cli:agy",
+      });
+    }
   }
 
   const order = { claude: 0, antigravity: 1, codex: 2 };

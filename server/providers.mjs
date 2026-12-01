@@ -372,6 +372,23 @@ export async function fetchAntigravityQuota(acc) {
   return { quota, networkHit: false, retryAfterSecs: null };
 }
 
+/** True when a T3 cache file holds fresh (<= 24h) non-empty `usageLimits.windows`. */
+export function cacheHasFreshLimits(cachePath, now = nowSec()) {
+  let doc = null;
+  try {
+    doc = JSON.parse(readFileSync(cachePath, "utf8"));
+  } catch {
+    return false;
+  }
+  const lim = pickT3UsageLimits(doc);
+  doc = null;
+  if (!lim) return false;
+  const checkedAt = parseRfc3339(lim.checkedAt);
+  if (checkedAt != null && now - checkedAt > AG_MAX_CACHE_AGE_SECS) return false;
+  const { primary, extras } = parseT3UsageWindows(lim.windows, now);
+  return primary.length > 0 || extras.length > 0;
+}
+
 // ============================================================================
 // Codex / ChatGPT
 // ============================================================================

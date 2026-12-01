@@ -140,7 +140,7 @@ pub fn has_signin() -> bool {
     if force_file_token_storage(std::env::var("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").ok().as_deref()) {
         return dirs::home_dir().is_some_and(|home| has_file_token(&home));
     }
-    has_keyring_signin()
+    has_keyring_signin() || dirs::home_dir().is_some_and(|home| has_file_token(&home))
 }
 
 fn force_file_token_storage(raw: Option<&str>) -> bool {
@@ -586,7 +586,12 @@ pub(crate) async fn fetch_antigravity_cli_quota_with_mode(
     // Parse SUCCESS first so benign stderr warnings (e.g. plugin auth noise) never override a valid report.
     match parse_report_at(&run.stdout, Some(now)) {
         Ok((primary, extra)) => {
-            let effective = primary.iter().map(|w| w.remaining_percent).min().unwrap_or(0);
+            let effective = primary
+                .iter()
+                .map(|w| w.remaining_percent)
+                .min()
+                .or_else(|| extra.iter().map(|w| w.remaining_percent).min())
+                .unwrap_or(0);
             FetchOutcome::network(AccountQuota {
                 id,
                 provider: ProviderKind::Antigravity,

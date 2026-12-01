@@ -6,9 +6,10 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, homedir, networkInterfaces, platform } from "node:os";
-import { extname, join, resolve } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 import QRCode from "qrcode";
 
+import { fetchAntigravityCliQuota } from "./antigravity-cli.mjs";
 import { credStamp, discoverAccounts, recentActivityTs, t3DisabledInstanceIds } from "./discovery.mjs";
 import { effectiveCredChanged, minIntervalFor, probeGate } from "./probe-policy.mjs";
 import {
@@ -869,6 +870,7 @@ function writeQuotaContract(accounts, discoveredById, cache, now) {
         ? {
             ...(meta.t3InstanceId ? { t3InstanceId: meta.t3InstanceId } : {}),
             ...(meta.configDir ? { configDir: meta.configDir } : {}),
+            ...(meta.exe ? { cliExecutable: meta.exe } : {}),
             credentialKind: meta.credentialKind,
           }
         : {},
@@ -1000,6 +1002,7 @@ const state = {
   hotkeyError: null,
   snapshot: null,
   usageToday: {},
+  usageSummary: {},
   lastUsageScan: 0,
   refreshPromise: null,
   loggedIds: "",
@@ -1321,6 +1324,13 @@ function buildSources(discovered) {
   return discovered.map((a) => {
     if (a.provider === "claude") return { kind: "claude", accountId: a.id, configDir: a.configDir };
     if (a.provider === "codex") return { kind: "codex", accountId: a.id, configDir: a.configDir };
+    if (a.kind === "antigravity_cli") {
+      return {
+        kind: "antigravity",
+        accountId: a.id,
+        brainDirs: [join(a.configDir, "brain"), join(dirname(a.configDir), "antigravity", "brain")],
+      };
+    }
     return {
       kind: "antigravity",
       accountId: a.id,
@@ -1356,6 +1366,7 @@ function buildSnapshot(accounts, now) {
     offline,
     forecasts,
     usageToday: state.usageToday,
+    usageSummary: state.usageSummary,
     burnRates,
   };
 }
@@ -1394,7 +1405,9 @@ async function _doRefresh(reason) {
   // Incremental token usage scan (at most every 20s unless startup/manual).
   if (reason === "startup" || reason === "manual" || now - state.lastUsageScan >= 20) {
     try {
-      state.usageToday = state.ledger.computeToday(buildSources(discovered));
+      const snap = state.ledger.computeSnapshot(buildSources(discovered), now);
+      state.usageToday = snap.today;
+      state.usageSummary = snap.summary;
       state.lastUsageScan = now;
     } catch (err) {
       logLine(`usage scan error: ${err.message}`);
@@ -1424,6 +1437,9 @@ async function _doRefresh(reason) {
   const otherDue = [];
   // Read once per refresh; read/parse failure = nothing disabled (never blocks refreshing).
   const t3Disabled = t3DisabledInstanceIds();
+  const anyAgActive = discovered.some(
+    (a) => a.provider === "antigravity" && now - recentActivityTs(a) <= ACTIVE_WINDOW_SECS,
+  );
 
   for (const acc of discovered) {
     const placeholder = {
@@ -1444,7 +1460,7 @@ async function _doRefresh(reason) {
       continue;
     }
 
-    // Zero-network local cache checks for Claude & Codex.
+    // Zero-network local cache checks for Claude, Codex & T3 Antigravity instances.
     if (acc.provider === "claude") {
       const localQ = readLocalClaudeQuota(acc.id, acc.name, acc.filePath, state.cache.lastGoodUpdatedAt(acc.id), now);
       if (localQ) {
@@ -1457,7 +1473,7 @@ async function _doRefresh(reason) {
         results.set(acc.id, state.cache.reconcile(localQ, null, now));
         continue;
       }
-    } else if (acc.provider === "antigravity") {
+    } else if (acc.kind === "antigravity") {
       // Zero-network, zero-subprocess: T3's own usage cache (top-level usageLimits only).
       const out = await fetchAntigravityQuota(acc);
       results.set(acc.id, state.cache.reconcile(out.quota, null, now));
@@ -1476,11 +1492,13 @@ async function _doRefresh(reason) {
       continue;
     }
 
-    const active = now - recentActivityTs(acc) <= ACTIVE_WINDOW_SECS;
+    const standaloneCli = acc.kind === "antigravity_cli";
+    const active = standaloneCli ? anyAgActive : now - recentActivityTs(acc) <= ACTIVE_WINDOW_SECS;
     const gate = probeGate({
       provider: acc.provider,
       active,
       t3Disabled: Boolean(acc.t3InstanceId && t3Disabled.has(acc.t3InstanceId)),
+      standaloneCli,
     });
     if (gate !== "proceed") {
       // No network: keep showing the last cached numbers with their own updatedAt.
@@ -1498,6 +1516,7 @@ async function _doRefresh(reason) {
       credChanged: isChanged,
       resetPassed,
       claudeMinIntervalSecs: state.settings.claudeMinIntervalSecs,
+      standaloneCli,
     });
     // Always route through mayFetch so rate-limit/error backoff and minInterval are respected
     // (matches Rust account_min_interval + may_fetch).
@@ -1526,8 +1545,18 @@ async function _doRefresh(reason) {
     results.set(acc.id, state.cache.reconcile(out.quota, out.retryAfterSecs, ts));
   }
 
-  // Antigravity never reaches here (served from T3's cache above); Codex: lightweight HTTP, max 2 concurrent.
-  const codexDue = otherDue;
+  // Standalone native `agy` CLI (at most 1 account, sequential) + Codex HTTP (max 2 concurrent).
+  const agCliDue = otherDue.filter((a) => a.kind === "antigravity_cli");
+  const codexDue = otherDue.filter((a) => a.kind !== "antigravity_cli");
+
+  const runAgCli = async () => {
+    for (const acc of agCliDue) {
+      const ts = nowSec();
+      const out = await fetchAntigravityCliQuota(acc);
+      if (out.networkHit) state.cache.noteAttempt(acc.id, ts);
+      results.set(acc.id, state.cache.reconcile(out.quota, out.retryAfterSecs, ts));
+    }
+  };
 
   const runCodexPool = async () => {
     let nextIdx = 0;
@@ -1546,7 +1575,7 @@ async function _doRefresh(reason) {
     );
   };
 
-  await runCodexPool();
+  await Promise.all([runAgCli(), runCodexPool()]);
 
   const accounts = discovered.map((acc) => results.get(acc.id)).filter(Boolean);
   const doneTs = nowSec();

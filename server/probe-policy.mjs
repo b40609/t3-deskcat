@@ -5,6 +5,7 @@
 export const INTERVALS = {
   claude: { active: 300, idle: 900, triggered: 120, manual: 45 },
   antigravity: { active: 180, idle: 600, triggered: 90, manual: 45 },
+  antigravity_cli: { active: 300, idle: 900, triggered: 180, manual: 60 },
   codex: { active: 120, idle: 600, triggered: 45, manual: 15 },
 };
 
@@ -18,18 +19,29 @@ export function effectiveCredChanged(provider, credChanged) {
 
 /**
  * "proceed" | "skip-inactive" | "skip-t3-disabled".
- * Antigravity only probes accounts with real use in the last ACTIVE_WINDOW_SECS.
+ * T3 Antigravity only probes accounts with real use in the last ACTIVE_WINDOW_SECS;
+ * the single standalone `agy` CLI account proceeds on its own low-frequency intervals.
  */
-export function probeGate({ provider, active, t3Disabled }) {
+export function probeGate({ provider, active, t3Disabled, standaloneCli = false }) {
   if (provider !== "antigravity") return "proceed";
   if (t3Disabled) return "skip-t3-disabled";
+  if (standaloneCli) return "proceed";
   return active ? "proceed" : "skip-inactive";
 }
 
 /** Minimum seconds since the last network attempt before probing again. */
-export function minIntervalFor({ provider, reason, active, credChanged, resetPassed, claudeMinIntervalSecs }) {
+export function minIntervalFor({
+  provider,
+  reason,
+  active,
+  credChanged,
+  resetPassed,
+  claudeMinIntervalSecs,
+  standaloneCli = false,
+}) {
   const changed = effectiveCredChanged(provider, credChanged);
-  const cfg = INTERVALS[provider] ?? INTERVALS.codex;
+  const key = provider === "antigravity" && standaloneCli ? "antigravity_cli" : provider;
+  const cfg = INTERVALS[key] ?? INTERVALS.codex;
   let minInterval;
   if (changed) {
     minInterval = 0;

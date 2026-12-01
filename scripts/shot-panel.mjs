@@ -74,15 +74,43 @@ const accounts = [
   acc("c-ok", "claude", "claude-usable", "ok", [win("5h", 82, 3 * h), win("Wk", 64, 4 * 24 * h)]),
   acc("c-low", "claude", "claude-low", "ok", [win("5h", 12, 2 * h), win("Wk", 35, 3 * 24 * h)]),
   acc("c-out", "claude", "claude-out", "ok", [win("5h", 0, 1 * h), win("Wk", 41, 5 * 24 * h)]),
+  acc("ag:agy", "antigravity", "agy CLI", "ok", [win("5h", 100, 3 * h), win("Wk", 88, 6 * 24 * h)]),
   acc("a-ok", "antigravity", "ag-usable", "ok", [win("5h", 100, 5 * h), win("Wk", 90, 6 * 24 * h)]),
   acc("a-idle", "antigravity", "ag-idle", "idle", [win("5h", 100, null), win("Wk", 77, 2 * 24 * h)]),
   acc("a-wk-out", "antigravity", "ag-wk-out", "ok", [win("5h", 98, 4 * h), win("Wk", 0, 3 * 24 * h)]),
   acc("a-out", "antigravity", "ag-out", "ok", [win("5h", 0, null), win("Wk", 0, 3 * 24 * h + 1800)]),
+  acc("a-local-heavy", "antigravity", "ag-heavy", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
+  acc("a-local-light", "antigravity", "ag-light", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
+  acc("a-local-empty", "antigravity", "ag-empty", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
   acc("a-err", "antigravity", "ag-error", "error", [], { error: "fixture: read failed" }),
 ];
+const usageSummary = {
+  "a-local-heavy": {
+    accountId: "a-local-heavy",
+    tokens5h: 30_967_035,
+    requests5h: 106,
+    tokensToday: 45_200_000,
+    requestsToday: 150,
+    tokensWeek: 326_090_452,
+    requestsWeek: 1351,
+    costWeekUsd: 142.8,
+    lastActiveAt: now - 120,
+  },
+  "a-local-light": {
+    accountId: "a-local-light",
+    tokens5h: 0,
+    requests5h: 0,
+    tokensToday: 0,
+    requestsToday: 0,
+    tokensWeek: 23_271_009,
+    requestsWeek: 137,
+    costWeekUsd: 11.4,
+    lastActiveAt: now - 3 * h,
+  },
+};
 const snapshot = {
   accounts, picks: [], overallScore: 64, mood: "working", tooltipText: "fixture",
-  lastRefreshedAt: now, settings, offline: false, forecasts: {}, usageToday: {}, burnRates: {},
+  lastRefreshedAt: now, settings, offline: false, forecasts: {}, usageToday: {}, usageSummary, burnRates: {},
 };
 
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml",
@@ -157,10 +185,11 @@ async function rowChecks(page) {
   return page.evaluate(() => {
     const rows = Array.from(document.querySelectorAll("[data-acc-id]")).filter((e) => e.offsetParent !== null);
     return rows.map((r) => {
-      const vals = Array.from(r.querySelectorAll(".d-wval, .g-big-pct, .g-sub-val")).map((v) => ({
+      const vals = Array.from(r.querySelectorAll(".d-wval, .g-big-pct, .g-sub-val, .lu-val, .lu-big-val")).map((v) => ({
         text: v.textContent.trim(), cls: v.className, color: getComputedStyle(v).color,
       }));
-      return { id: r.dataset.accId, cls: r.className.replace(/\s+/g, " ").trim(), opacity: getComputedStyle(r).opacity, vals };
+      const localUsage = !!r.querySelector(".local-usage, .lu-empty, .lu-ios");
+      return { id: r.dataset.accId, cls: r.className.replace(/\s+/g, " ").trim(), opacity: getComputedStyle(r).opacity, localUsage, vals };
     });
   });
 }
@@ -181,7 +210,22 @@ let failed = false;
   report.checks.desktopOrder = rows.map((r) => r.id);
   report.checks.desktopPageErrors = errors;
   report.checks.desktopWarroom = await warroomChecks(page);
-  if (errors.length || report.checks.desktopWarroom.pageOverflowX > 0 || report.checks.desktopWarroom.cardOverflowX > 0) failed = true;
+  const badLocalAlert = rows.some((r) => r.localUsage && (r.cls.includes("is-alert") || r.cls.includes("tone-bad")));
+  report.checks.localUsageNoFalseAlert = !badLocalAlert;
+  if (errors.length || badLocalAlert || report.checks.desktopWarroom.pageOverflowX > 0 || report.checks.desktopWarroom.cardOverflowX > 0) failed = true;
+  // Scroll inner panel container so local-usage Antigravity cards are visible in a dedicated shot.
+  await page.evaluate(() => {
+    const el = document.querySelector(".local-usage");
+    if (el) el.scrollIntoView({ block: "center" });
+  });
+  await page.waitForTimeout(150);
+  const localShot = join(outDir, "desktop-panel-local.png");
+  await page.screenshot({ path: localShot, fullPage: true });
+  report.shots.push(localShot);
+  await page.evaluate(() => {
+    const sc = document.querySelector(".scroll");
+    if (sc) sc.scrollTop = 0;
+  });
   if (warroomMode === "fixture") {
     const narrow = join(outDir, "desktop-panel-320.png");
     await page.setViewportSize({ width: 320, height: 760 });

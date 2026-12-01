@@ -350,13 +350,18 @@ export class UsageLedger {
     this.dirty = true;
   }
 
-  computeToday(sources) {
-    const nowSec = Math.floor(Date.now() / 1000);
+  computeSnapshot(sources, nowSec = Math.floor(Date.now() / 1000)) {
     const midnightTs = localDayStart(nowSec);
-    const sinceMs = Date.now() - 2 * 24 * HOUR * 1000;
+    // Cover the full 7-day rolling window incrementally (unchanged files skip in O(1) via offset).
+    const sinceMs = (nowSec - 7 * 24 * HOUR) * 1000;
+    const lastFileMtime = new Map();
 
     for (const src of sources) {
       for (const f of filesOf(src, sinceMs)) {
+        try {
+          const ts = Math.floor(statSync(f).mtimeMs / 1000);
+          if (ts > (lastFileMtime.get(src.accountId) ?? 0)) lastFileMtime.set(src.accountId, ts);
+        } catch {}
         this._scanFile(src, f);
       }
     }
@@ -372,8 +377,30 @@ export class UsageLedger {
     }
     this._save();
 
+    const curHour = nowSec - ((nowSec % HOUR) + HOUR) % HOUR;
+    const cut5h = curHour - 4 * HOUR;
+    const cutWeek = nowSec - 7 * 24 * HOUR;
     const idSet = new Set(this.knownIds);
     const byAcc = new Map();
+    const summaryByAcc = new Map();
+
+    for (const id of this.knownIds) {
+      const mtime = lastFileMtime.get(id);
+      if (mtime) {
+        summaryByAcc.set(id, {
+          accountId: id,
+          tokens5h: 0,
+          requests5h: 0,
+          tokensToday: 0,
+          requestsToday: 0,
+          tokensWeek: 0,
+          requestsWeek: 0,
+          costWeekUsd: null,
+          lastActiveAt: mtime,
+        });
+      }
+    }
+
     for (const [k, a] of Object.entries(this.data.buckets)) {
       const i1 = k.indexOf(SEP);
       const i2 = k.indexOf(SEP, i1 + 1);
@@ -381,38 +408,81 @@ export class UsageLedger {
       const acc = k.slice(0, i1);
       const h = Number(k.slice(i1 + 1, i2));
       const model = k.slice(i2 + 1);
-      if (h + HOUR <= midnightTs || !idSet.has(acc)) continue;
-      let t = byAcc.get(acc);
-      if (!t) {
-        t = {
-          accountId: acc,
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-          totalTokens: 0,
-          requests: 0,
-          costUsd: null,
-        };
-        byAcc.set(acc, t);
-      }
+      if (!idSet.has(acc)) continue;
+
       const w = (a.w ?? 0) + (a.W ?? 0);
-      t.inputTokens += a.i ?? 0;
-      t.outputTokens += a.o ?? 0;
-      t.cacheReadTokens += a.r ?? 0;
-      t.cacheWriteTokens += w;
-      t.totalTokens += (a.i ?? 0) + (a.o ?? 0) + (a.r ?? 0) + w;
-      t.requests += a.n ?? 0;
-      const c = costOf(model, a);
-      if (c) t.costUsd = (t.costUsd ?? 0) + c.input + c.output + c.cacheRead + c.cacheWrite;
+      const tot = (a.i ?? 0) + (a.o ?? 0) + (a.r ?? 0) + w;
+      const reqs = a.n ?? 0;
+
+      let s = summaryByAcc.get(acc);
+      if (!s) {
+        s = {
+          accountId: acc,
+          tokens5h: 0,
+          requests5h: 0,
+          tokensToday: 0,
+          requestsToday: 0,
+          tokensWeek: 0,
+          requestsWeek: 0,
+          costWeekUsd: null,
+          lastActiveAt: null,
+        };
+        summaryByAcc.set(acc, s);
+      }
+      if (reqs > 0 && (s.lastActiveAt == null || h > s.lastActiveAt)) {
+        s.lastActiveAt = h;
+      }
+      if (h >= cut5h) {
+        s.tokens5h += tot;
+        s.requests5h += reqs;
+      }
+      if (h + HOUR > midnightTs) {
+        s.tokensToday += tot;
+        s.requestsToday += reqs;
+        let t = byAcc.get(acc);
+        if (!t) {
+          t = {
+            accountId: acc,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            totalTokens: 0,
+            requests: 0,
+            costUsd: null,
+          };
+          byAcc.set(acc, t);
+        }
+        t.inputTokens += a.i ?? 0;
+        t.outputTokens += a.o ?? 0;
+        t.cacheReadTokens += a.r ?? 0;
+        t.cacheWriteTokens += w;
+        t.totalTokens += tot;
+        t.requests += reqs;
+        const c = costOf(model, a);
+        if (c) t.costUsd = (t.costUsd ?? 0) + c.input + c.output + c.cacheRead + c.cacheWrite;
+      }
+      if (h >= cutWeek) {
+        s.tokensWeek += tot;
+        s.requestsWeek += reqs;
+        const c = costOf(model, a);
+        if (c) s.costWeekUsd = (s.costWeekUsd ?? 0) + c.input + c.output + c.cacheRead + c.cacheWrite;
+      }
     }
 
-    const result = {};
+    const today = {};
+    const summary = {};
     for (const id of this.knownIds) {
-      const entry = byAcc.get(id);
-      if (entry && entry.requests > 0) result[id] = entry;
+      const t = byAcc.get(id);
+      if (t && t.requests > 0) today[id] = t;
+      const s = summaryByAcc.get(id);
+      if (s && (s.requestsWeek > 0 || s.requests5h > 0 || s.lastActiveAt != null)) summary[id] = s;
     }
-    return result;
+    return { today, summary };
+  }
+
+  computeToday(sources) {
+    return this.computeSnapshot(sources).today;
   }
 
   report(period = "week") {

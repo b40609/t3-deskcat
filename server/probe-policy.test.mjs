@@ -93,3 +93,19 @@ test("讀 T3 settings.json：只有 enabled === false 算停用", () => {
   assert.equal(t3DisabledInstanceIdsFrom(null).size, 0);
   assert.equal(t3DisabledInstanceIdsFrom({ providerInstances: [] }).size, 0);
 });
+
+test("獨立 agy CLI（單帳號）走低頻節流，不受單一資料夾 15 分鐘門檻阻擋", () => {
+  assert.equal(probeGate({ provider: "antigravity", active: false, t3Disabled: false, standaloneCli: true }), "proceed");
+  assert.equal(
+    minIntervalFor({ provider: "antigravity", reason: "scheduled", active: true, credChanged: false, standaloneCli: true }),
+    INTERVALS.antigravity_cli.active,
+  );
+  assert.equal(
+    minIntervalFor({ provider: "antigravity", reason: "scheduled", active: false, credChanged: false, standaloneCli: true }),
+    INTERVALS.antigravity_cli.idle,
+  );
+  assert.equal(
+    minIntervalFor({ provider: "antigravity", reason: "manual", active: false, credChanged: false, standaloneCli: true }),
+    INTERVALS.antigravity_cli.manual,
+  );
+});
