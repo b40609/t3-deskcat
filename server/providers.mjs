@@ -263,7 +263,10 @@ export async function fetchClaudeQuota(acc) {
 // ============================================================================
 
 const AG_MIN_VALID_RESET_TS = 946_684_800; // 2000-01-01T00:00:00Z
-export const AG_NO_CACHE_MSG = "尚無快取（於 T3 使用後產生）";
+// T3 Code stopped reading Antigravity limits on 2026-11-25 (PR #43026: Google said its internal
+// APIs can get an account flagged; limits may return over ACP). Old cached limits are history.
+export const AG_NO_CACHE_MSG = "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）";
+export const AG_MAX_CACHE_AGE_SECS = 24 * 3600;
 
 /** Extracts only `usageLimits` from a parsed T3 cache document (everything else is dropped). */
 export function pickT3UsageLimits(doc) {
@@ -330,6 +333,12 @@ export function buildT3CacheQuota(id, name, doc, now = nowSec()) {
   const idle = (detail) =>
     errorAccount(id, "antigravity", name, now, "idle", detail ? `${AG_NO_CACHE_MSG}：${detail}` : AG_NO_CACHE_MSG);
   if (!lim) return idle(null);
+  const checkedAt = parseRfc3339(lim.checkedAt);
+  if (checkedAt != null && now - checkedAt > AG_MAX_CACHE_AGE_SECS) {
+    const day = new Date(checkedAt * 1000).toISOString().slice(0, 10);
+    const acc = idle(`最後一筆快取是 ${day}，已過期`);
+    return { ...acc, updatedAt: checkedAt };
+  }
   const { primary, extras } = parseT3UsageWindows(lim.windows, now);
   if (!primary.length && !extras.length) return idle(lim.unavailableMsg);
   const basis = primary.length ? primary : extras;

@@ -126,3 +126,13 @@ test("fetchAntigravityQuota reads the cache file only, with no network", async (
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("cached limits older than a day are history, reported idle with the last check date", () => {
+  const doc = { usageLimits: { checkedAt: "2026-11-23T01:31:50Z", windows: [{ id: "gemini-weekly", usedPercent: 11.5, resetsAt: "2026-11-28T16:17:21Z" }] } };
+  const q = buildT3CacheQuota("ag:old", "Old", doc, Date.parse("2026-12-01T00:00:00Z") / 1000);
+  assert.equal(q.status, "idle");
+  assert.equal(q.primaryWindows.length + q.extraWindows.length, 0);
+  assert.equal(q.updatedAt, Date.parse("2026-11-23T01:31:50Z") / 1000);
+  assert.match(q.error, /2026-11-23/);
+  assert.match(q.error, /ACP/);
+});

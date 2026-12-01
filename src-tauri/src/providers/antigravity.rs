@@ -9,8 +9,11 @@
 //!   and never logged, copied, decoded or returned;
 //! - DeskCat never opens, copies or rewrites any Antigravity OAuth credential file.
 //!
-//! An instance whose cache has no `usageLimits.windows` yet (never checked inside T3) is
-//! reported as `idle` with a "no cache yet" note, never as 0% or 100%.
+//! Since T3 Code PR #43026 (merged 2026-11-25) T3 no longer reads Antigravity limits at all
+//! (Google said calling its internal APIs can get an account flagged; limits may return
+//! once Antigravity exposes them over ACP). So an instance without `usageLimits.windows`, or
+//! whose last check is older than `MAX_CACHE_AGE_SECS`, is reported as `idle` with that
+//! note, never as 0% or 100%. The parser stays so limits show up again if T3 resumes.
 
 use crate::models::{AccountQuota, ProviderKind, QuotaWindow};
 use crate::providers::FetchOutcome;
@@ -20,6 +23,8 @@ use std::path::Path;
 
 /// Epoch-zero (`1970-01-01T00:00:00Z`) and pre-2000 values are sentinel timestamps for full pools.
 const MIN_VALID_RESET_TS: i64 = 946_684_800; // 2000-01-01T00:00:00Z
+/// Cached limits older than this are history, not a current quota.
+const MAX_CACHE_AGE_SECS: i64 = 24 * 3600;
 
 /// Reads one T3 Antigravity instance's quota from `~/.t3/caches/<instance>.json`.
 /// Local file read only (`FetchOutcome::local`).
@@ -52,7 +57,7 @@ pub(crate) fn quota_from_cache_text(
 }
 
 fn no_cache_message(detail: Option<&str>) -> String {
-    let base = crate::tr!("尚無快取（於 T3 使用後產生）");
+    let base = crate::tr!("T3 目前不提供 Antigravity 額度（等官方 ACP 開放）");
     match detail.map(str::trim).filter(|s| !s.is_empty()) {
         Some(d) => format!("{base}：{d}"),
         None => base,
@@ -68,6 +73,13 @@ pub(crate) fn quota_from_usage_limits(id: String, name: String, limits: &Value, 
         .and_then(Value::as_str)
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|d| d.timestamp());
+    if let Some(ts) = checked_at.filter(|&ts| now - ts > MAX_CACHE_AGE_SECS) {
+        let day = chrono::DateTime::from_timestamp(ts, 0)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        let detail = crate::tr!("最後一筆快取是 {day}，已過期", day = day);
+        return error_account(id, name, ts, "idle", no_cache_message(Some(&detail)));
+    }
     let (primary, extra) = parse_t3_windows(limits, now);
     if primary.is_empty() && extra.is_empty() {
         let detail = limits
@@ -457,10 +469,25 @@ mod tests {
             assert_eq!(q.status, "idle", "case {i}");
             assert!(q.primary_windows.is_empty() && q.extra_windows.is_empty(), "case {i}");
             let msg = q.error.unwrap();
-            assert!(msg.contains("尚無快取") || msg.contains("No cache") || !msg.is_empty(), "case {i}: {msg}");
+            assert!(msg.contains("ACP"), "case {i}: {msg}");
         }
-        let q = quota_from_cache_text("ag:a".into(), "A".into(), cases[3].as_deref(), now);
-        assert!(q.error.unwrap().contains("Sign in with Google"));
+        // Fresh "unavailable" note is passed through; once older than a day it is history.
+        let fresh = quota_from_cache_text("ag:a".into(), "A".into(), cases[3].as_deref(), ts("2026-11-20T04:00:00Z"));
+        assert!(fresh.error.unwrap().contains("Sign in with Google"));
+        let old = quota_from_cache_text("ag:a".into(), "A".into(), cases[3].as_deref(), now);
+        assert!(old.error.unwrap().contains("2026-11-20"));
+    }
+
+    #[test]
+    fn t3_cache_older_than_a_day_is_idle_history() {
+        let raw = json!({ "usageLimits": { "checkedAt": "2026-11-23T01:31:50Z",
+            "windows": [{ "id": "gemini-weekly", "usedPercent": 11.5, "resetsAt": "2026-11-28T16:17:21Z" }] } })
+        .to_string();
+        let q = quota_from_cache_text("ag:a".into(), "A".into(), Some(&raw), ts("2026-12-01T00:00:00Z"));
+        assert_eq!(q.status, "idle");
+        assert!(q.primary_windows.is_empty() && q.extra_windows.is_empty());
+        assert_eq!(q.updated_at, ts("2026-11-23T01:31:50Z"));
+        assert!(q.error.unwrap().contains("2026-11-23"));
     }
 
     #[tokio::test]
