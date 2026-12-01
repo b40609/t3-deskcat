@@ -532,6 +532,12 @@ pub struct DashboardSnapshot {
     /// Per account id: rolling local usage summary (5h / today / 7d), zero network.
     #[serde(default)]
     pub usage_summary: HashMap<String, crate::usage_stats::UsageSummary>,
+    /// Per Antigravity account id: whether the user signed into its dedicated DeskCat `agy` profile home.
+    #[serde(default)]
+    pub agy_profile_signed_in: HashMap<String, bool>,
+    /// Server / bundle build identifier for automatic webview reload after updates.
+    #[serde(default)]
+    pub build_id: Option<String>,
     /// Per account id: current burn rate of its shortest limit window, % per hour.
     #[serde(default)]
     pub burn_rates: HashMap<String, f64>,

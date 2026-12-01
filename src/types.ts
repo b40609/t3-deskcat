@@ -201,6 +201,8 @@ export interface DashboardSnapshot {
   forecasts?: Record<string, Forecast>;
   usageToday?: Record<string, UsageToday>;
   usageSummary?: Record<string, UsageSummary>;
+  agyProfileSignedIn?: Record<string, boolean>;
+  buildId?: string | null;
   /** Current pace of each account's shortest window, % per hour. */
   burnRates?: Record<string, number>;
 }

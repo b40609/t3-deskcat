@@ -79,14 +79,14 @@ const accounts = [
   acc("a-idle", "antigravity", "ag-idle", "idle", [win("5h", 100, null), win("Wk", 77, 2 * 24 * h)]),
   acc("a-wk-out", "antigravity", "ag-wk-out", "ok", [win("5h", 98, 4 * h), win("Wk", 0, 3 * 24 * h)]),
   acc("a-out", "antigravity", "ag-out", "ok", [win("5h", 0, null), win("Wk", 0, 3 * 24 * h + 1800)]),
-  acc("a-local-heavy", "antigravity", "ag-heavy", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
-  acc("a-local-light", "antigravity", "ag-light", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
-  acc("a-local-empty", "antigravity", "ag-empty", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
+  acc("ag:local-heavy", "antigravity", "ag-heavy", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
+  acc("ag:local-light", "antigravity", "ag-light", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
+  acc("ag:local-empty", "antigravity", "ag-empty", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
   acc("a-err", "antigravity", "ag-error", "error", [], { error: "fixture: read failed" }),
 ];
 const usageSummary = {
-  "a-local-heavy": {
-    accountId: "a-local-heavy",
+  "ag:local-heavy": {
+    accountId: "ag:local-heavy",
     tokens5h: 30_967_035,
     requests5h: 106,
     tokensToday: 45_200_000,
@@ -96,8 +96,8 @@ const usageSummary = {
     costWeekUsd: 142.8,
     lastActiveAt: now - 120,
   },
-  "a-local-light": {
-    accountId: "a-local-light",
+  "ag:local-light": {
+    accountId: "ag:local-light",
     tokens5h: 0,
     requests5h: 0,
     tokensToday: 0,
@@ -110,7 +110,9 @@ const usageSummary = {
 };
 const snapshot = {
   accounts, picks: [], overallScore: 64, mood: "working", tooltipText: "fixture",
-  lastRefreshedAt: now, settings, offline: false, forecasts: {}, usageToday: {}, usageSummary, burnRates: {},
+  lastRefreshedAt: now, settings, offline: false, forecasts: {}, usageToday: {}, usageSummary,
+  agyProfileSignedIn: { "ag:local-heavy": false, "ag:local-light": false, "ag:local-empty": false },
+  burnRates: {},
 };
 
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml",
@@ -139,7 +141,7 @@ const WARROOM_FIXTURE = {
 const warroomBody = () => (warroomMode === "fixture" ? WARROOM_FIXTURE : { present: false, stale: false, unsupported_schema: false,
   schema_version: 1, generated_at: null, attention: [], running: [], sick_count: 0, error: null });
 
-async function open(browserType, contextOpts) {
+async function open(browserType, contextOpts, path = "/panel.html") {
   const browser = await browserType.launch();
   const ctx = await browser.newContext({ ...contextOpts, colorScheme: settings.appearance === "light" ? "light" : "dark" });
   const page = await ctx.newPage();
@@ -158,7 +160,7 @@ async function open(browserType, contextOpts) {
     if (!file.startsWith(dist) || !existsSync(file)) return route.fulfill({ status: 404, body: "" });
     return route.fulfill({ status: 200, contentType: TYPES[extname(file)] ?? "application/octet-stream", body: readFileSync(file) });
   });
-  await page.goto(`${ORIGIN}/panel.html`);
+  await page.goto(`${ORIGIN}${path}`);
   await page.waitForSelector("[data-acc-id]", { timeout: 10000 });
   await page.waitForTimeout(400);
   return { browser, page, errors };
@@ -201,7 +203,7 @@ let failed = false;
 
 // ---- desktop panel (Chromium ~ WebView2)
 {
-  const { browser, page, errors } = await open(chromium, { viewport: { width: 400, height: 760 }, deviceScaleFactor: 2 });
+  const { browser, page, errors } = await open(chromium, { viewport: { width: 400, height: 760 }, deviceScaleFactor: 2 }, "/panel.html?host=desktop");
   const shot = join(outDir, "desktop-panel.png");
   await page.screenshot({ path: shot, fullPage: true });
   report.shots.push(shot);
@@ -210,9 +212,16 @@ let failed = false;
   report.checks.desktopOrder = rows.map((r) => r.id);
   report.checks.desktopPageErrors = errors;
   report.checks.desktopWarroom = await warroomChecks(page);
+  report.checks.desktopAgyLoginBtns = await page.evaluate(() => document.querySelectorAll(".lu-login-btn").length);
   const badLocalAlert = rows.some((r) => r.localUsage && (r.cls.includes("is-alert") || r.cls.includes("tone-bad")));
   report.checks.localUsageNoFalseAlert = !badLocalAlert;
-  if (errors.length || badLocalAlert || report.checks.desktopWarroom.pageOverflowX > 0 || report.checks.desktopWarroom.cardOverflowX > 0) failed = true;
+  if (
+    errors.length ||
+    badLocalAlert ||
+    report.checks.desktopAgyLoginBtns < 3 ||
+    report.checks.desktopWarroom.pageOverflowX > 0 ||
+    report.checks.desktopWarroom.cardOverflowX > 0
+  ) failed = true;
   // Scroll inner panel container so local-usage Antigravity cards are visible in a dedicated shot.
   await page.evaluate(() => {
     const el = document.querySelector(".local-usage, .lu-ios");
@@ -261,7 +270,7 @@ let failed = false;
 
 // ---- phone page (WebKit, iPhone 15)
 {
-  const { browser, page, errors } = await open(webkit, { ...devices["iPhone 15"] });
+  const { browser, page, errors } = await open(webkit, { ...devices["iPhone 15"] }, "/panel.html");
   const shot = join(outDir, "phone-iphone15.png");
   await page.screenshot({ path: shot, fullPage: true });
   report.shots.push(shot);
@@ -284,7 +293,8 @@ let failed = false;
     return { overflowX, minInputFontPx: inputs.length ? Math.min(...inputs) : null, visibleInputs: inputs.length, scrollOk };
   });
   report.checks.phoneWarroom = await warroomChecks(page);
-  if (report.checks.phoneWarroom.cardOverflowX > 0) failed = true;
+  report.checks.phoneAgyLoginBtns = await page.evaluate(() => document.querySelectorAll(".lu-login-btn").length);
+  if (report.checks.phoneWarroom.cardOverflowX > 0 || report.checks.phoneAgyLoginBtns !== 0) failed = true;
   report.checks.phone = { ...m, pageErrors: errors, rows: (await rowChecks(page)).map((r) => ({ id: r.id, cls: r.cls, opacity: r.opacity })) };
   if (errors.length || m.overflowX > 0 || (m.minInputFontPx != null && m.minInputFontPx < 16) || m.scrollOk === false) failed = true;
   await browser.close();

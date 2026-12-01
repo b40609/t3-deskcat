@@ -201,6 +201,7 @@ function Invoke-DeskCatApi([string]$Cmd, $Payload = $null) {
     $req = [System.Net.HttpWebRequest]::Create($uri)
     $req.Method = "POST"
     $req.ContentType = "application/json"
+    $req.Headers.Add("X-DeskCat-Invoke", "1")
     $req.Timeout = 4000
     $req.ReadWriteTimeout = 4000
     $json = if ($null -ne $Payload) { $Payload | ConvertTo-Json -Compress -Depth 6 } else { "{}" }

@@ -202,6 +202,8 @@ mod tests {
             forecasts: HashMap::new(),
             usage_today: HashMap::new(),
             usage_summary: HashMap::new(),
+            agy_profile_signed_in: HashMap::new(),
+            build_id: None,
             burn_rates: HashMap::new(),
         };
         let diag = diagnostics(Some(&snap), "http://100.64.0.1:8765");

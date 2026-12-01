@@ -1,35 +1,77 @@
 //! Antigravity quota via the official `agy` CLI (`agy -p /usage --output-format json`).
 //!
-//! Only used for the standalone `agy` CLI's own sign-in (OS keyring or its own file
-//! store), run in the user's normal environment. DeskCat never reads, copies or rewrites
-//! any OAuth token file; T3 Code Antigravity instances are read from T3's provider cache
-//! instead (see `providers::antigravity`).
+//! Supports both the single standalone `agy` sign-in AND per-account user-signed-in
+//! DeskCat profile homes (`%APPDATA%\t3-deskcat\agy-profiles\<slug>`) with
+//! `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and a fail-closed isolation canary self-check.
+//! DeskCat never opens, reads, copies or rewrites any OAuth token file; filename
+//! existence checks only.
 
 use crate::models::{AccountQuota, ProviderKind};
 use crate::providers::FetchOutcome;
 use chrono::Utc;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const CANARY_TIMEOUT: Duration = Duration::from_secs(10);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const LOGIN_LAUNCH_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 
 /// Before agy 1.1.11, `/usage` in print mode ran as a billed model turn.
 pub(crate) const MIN_STANDALONE_VERSION: (u64, u64, u64) = (1, 1, 11);
+/// `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` isolation requires agy >= 1.5.16.
+pub(crate) const MIN_ISOLATED_VERSION: (u64, u64, u64) = (1, 5, 16);
 const INTERACTIVE_SIGN_IN_MARKERS: &[&str] = &[
     "authentication required",
     "please visit the url",
     "accounts.google.com/o/oauth2",
+];
+
+const ISOLATED_STRIP_ENV_KEYS: &[&str] = &[
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GCLOUD_PROJECT",
+    "CLOUDSDK_CORE_PROJECT",
+    "AGY_ACP_CCPA_PROJECT",
+    "AGY_ACP_ENABLE_OAUTH",
+    "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
+    "GEMINI_HOME",
+    "BROWSER",
+    "ELECTRON_RUN_AS_NODE",
+    "CHROME_CRASHPAD_PIPE_NAME",
+    "SSH_CONNECTION",
+    "SSH_CLIENT",
+    "SSH_TTY",
+    "SSH_AUTH_SOCK",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
 ];
 
 const SIGNED_OUT_PHRASES: &[&str] = &[
@@ -52,6 +94,126 @@ const SIGNED_OUT_PHRASES: &[&str] = &[
 pub(crate) enum AgyProbeMode {
     /// Standalone `agy` CLI using the user's normal environment / OS keyring.
     Standalone,
+    /// Per-account DeskCat profile home where the user signed in via official `agy`.
+    ProfileHome(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanaryState {
+    Verified,
+    Leaked,
+}
+
+fn isolation_canary_cache() -> &'static Mutex<HashMap<ExeFingerprint, CanaryState>> {
+    static CACHE: OnceLock<Mutex<HashMap<ExeFingerprint, CanaryState>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_login_launch_map() -> &'static Mutex<HashMap<String, Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static CANARY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn agy_profiles_root() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("DESKCAT_AGY_PROFILES_DIR") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    dirs::config_dir().map(|d| d.join("t3-deskcat").join("agy-profiles"))
+}
+
+/// Deterministic, collision-free, path-traversal-safe slug for an account id
+/// (strictly mirrors Node `profileSlugForAccount`).
+pub fn profile_slug_for_account(account_id: &str) -> Option<String> {
+    let raw = account_id.trim();
+    if raw.is_empty() || raw == "ag:agy" {
+        return None;
+    }
+    let stripped = raw.strip_prefix("ag:").unwrap_or(raw);
+    if stripped.is_empty() || stripped == "." || stripped == ".." {
+        return None;
+    }
+    let mut mapped = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            mapped.push(ch.to_ascii_lowercase());
+        } else {
+            mapped.push('_');
+        }
+    }
+    let trimmed = mapped.trim_matches('.');
+    let prefix: String = if trimmed.is_empty() {
+        "acct".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    };
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut hash10 = String::with_capacity(10);
+    for b in &digest[..5] {
+        use std::fmt::Write;
+        let _ = write!(&mut hash10, "{b:02x}");
+    }
+    Some(format!("{prefix}-{hash10}"))
+}
+
+pub fn profile_home_for_account(account_id: &str) -> Option<PathBuf> {
+    let slug = profile_slug_for_account(account_id)?;
+    let root = agy_profiles_root()?;
+    let full = root.join(&slug);
+    if !full.starts_with(&root) || full == root {
+        return None;
+    }
+    Some(full)
+}
+
+/// Filename-only check for whether a dedicated DeskCat `agy` profile home has signed in.
+pub fn has_profile_signin(account_id: &str) -> bool {
+    profile_home_for_account(account_id).is_some_and(|home| has_file_token(&home))
+}
+
+pub(crate) fn build_isolated_env(
+    base_env: impl IntoIterator<Item = (OsString, OsString)>,
+    profile_home: &Path,
+) -> Vec<(OsString, OsString)> {
+    let clean_home_str = {
+        let s = profile_home.to_string_lossy();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    };
+    let clean_home = PathBuf::from(&clean_home_str);
+    let mut env: Vec<(OsString, OsString)> = base_env
+        .into_iter()
+        .filter(|(k, _)| {
+            let upper = k.to_string_lossy().to_ascii_uppercase();
+            !ISOLATED_STRIP_ENV_KEYS.contains(&upper.as_str())
+        })
+        .collect();
+    env.push(("USERPROFILE".into(), clean_home_str.clone().into()));
+    env.push(("HOME".into(), clean_home_str.clone().into()));
+    env.push(("XDG_CONFIG_HOME".into(), clean_home.join(".config").into_os_string()));
+    env.push(("XDG_DATA_HOME".into(), clean_home.join(".local").join("share").into_os_string()));
+    env.push(("XDG_CACHE_HOME".into(), clean_home.join(".cache").into_os_string()));
+    env.push(("XDG_STATE_HOME".into(), clean_home.join(".local").join("state").into_os_string()));
+    env.push(("APPDATA".into(), clean_home.join("AppData").join("Roaming").into_os_string()));
+    env.push(("LOCALAPPDATA".into(), clean_home.join("AppData").join("Local").into_os_string()));
+    #[cfg(windows)]
+    {
+        let bytes = clean_home_str.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            env.push(("HOMEDRIVE".into(), clean_home_str[..2].into()));
+            env.push(("HOMEPATH".into(), clean_home_str[2..].into()));
+        }
+    }
+    env.push(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into()));
+    env.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()));
+    env
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -163,6 +325,51 @@ pub fn find_agy() -> Option<PathBuf> {
     find_agy_installed_or_path()
 }
 
+fn find_t3_managed_agy() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let t3_home = std::env::var("T3CODE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            let trimmed = s.trim();
+            if trimmed == "~" {
+                home.clone()
+            } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+                home.join(rest)
+            } else {
+                PathBuf::from(trimmed)
+            }
+        })
+        .unwrap_or_else(|| home.join(".t3"));
+    let plat = if cfg!(windows) {
+        if cfg!(target_arch = "aarch64") { "win32-arm64" } else { "win32-x64" }
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") { "darwin-arm64" } else { "darwin-x64" }
+    } else if cfg!(target_arch = "aarch64") {
+        "linux-arm64"
+    } else {
+        "linux-x64"
+    };
+    let versions_dir = t3_home.join("tools").join("antigravity-acp").join(plat).join("versions");
+    let exe = agy_exe_name();
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in fs::read_dir(versions_dir).ok()?.flatten() {
+        if !entry.file_type().ok().is_some_and(|t| t.is_dir()) {
+            continue;
+        }
+        let candidate = entry.path().join(exe);
+        if let Ok(meta) = fs::metadata(&candidate) {
+            if meta.is_file() {
+                let mt = meta.modified().unwrap_or(UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(prev, _)| mt > *prev) {
+                    best = Some((mt, candidate));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 fn find_agy_installed_or_path() -> Option<PathBuf> {
     let exe = agy_exe_name();
     if let Some(local) = dirs::data_local_dir() {
@@ -171,11 +378,13 @@ fn find_agy_installed_or_path() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|d| d.join(exe))
-            .find(|p| p.is_file())
-    })
+    std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|d| d.join(exe))
+                .find(|p| p.is_file())
+        })
+        .or_else(find_t3_managed_agy)
 }
 
 fn agy_exe_name() -> &'static str {
@@ -280,6 +489,12 @@ fn configure_command_env(cmd: &mut tokio::process::Command, mode: &AgyProbeMode)
                 .env_remove("ELECTRON_RUN_AS_NODE")
                 .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         }
+        AgyProbeMode::ProfileHome(profile_home) => {
+            cmd.env_clear();
+            for (k, v) in build_isolated_env(std::env::vars_os(), profile_home) {
+                cmd.env(k, v);
+            }
+        }
     }
 }
 
@@ -360,10 +575,18 @@ async fn spawn_usage_subprocess(
     mode: &AgyProbeMode,
     work_dir: &Path,
 ) -> Result<SubprocessRun, String> {
+    spawn_usage_subprocess_with_timeout(exe, mode, work_dir, PROBE_TIMEOUT).await
+}
+
+async fn spawn_usage_subprocess_with_timeout(
+    exe: &Path,
+    mode: &AgyProbeMode,
+    work_dir: &Path,
+    timeout: Duration,
+) -> Result<SubprocessRun, String> {
     let mut cmd = tokio::process::Command::new(exe);
     match mode {
-        AgyProbeMode::Standalone => {
-            // Standalone supports agy >= 1.1.11; avoid flags only verified on 1.5.16+.
+        AgyProbeMode::Standalone | AgyProbeMode::ProfileHome(_) => {
             cmd.args(["-p", "/usage", "--output-format", "json"]);
         }
     }
@@ -410,7 +633,7 @@ async fn spawn_usage_subprocess(
     };
 
     let mut timed_out = false;
-    let wait_res = tokio::time::timeout(PROBE_TIMEOUT, async {
+    let wait_res = tokio::time::timeout(timeout, async {
         tokio::select! {
             _ = child.wait() => {}
             _ = kill_notify.notified() => {
@@ -551,6 +774,153 @@ pub(crate) fn output_shows_model_turn(stdout: &str) -> bool {
     false
 }
 
+fn create_exclusive_canary_dir() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for attempt in 0..8u64 {
+        let seq = CANARY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let digest = Sha256::digest(format!("{pid}:{seq}:{nanos}:{attempt}").as_bytes());
+        let mut tag = String::with_capacity(16);
+        for b in &digest[..8] {
+            use std::fmt::Write;
+            let _ = write!(&mut tag, "{b:02x}");
+        }
+        let dir = base.join(format!("dc-agy-canary-{tag}"));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("無法建立隔離自檢暫存目錄：{e}")),
+        }
+    }
+    Err("無法建立隔離自檢暫存目錄".to_string())
+}
+
+async fn remove_dir_with_retries(dir: &Path) {
+    for _ in 0..5 {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => tokio::time::sleep(Duration::from_millis(40)).await,
+        }
+    }
+}
+
+async fn ensure_isolated_canary(exe: &Path, fp: &ExeFingerprint) -> Result<(), String> {
+    if let Ok(cache) = isolation_canary_cache().lock() {
+        match cache.get(fp) {
+            Some(CanaryState::Verified) => return Ok(()),
+            Some(CanaryState::Leaked) => {
+                return Err(crate::tr!(
+                    "agy 隔離自檢失敗：可能讀到系統金鑰圈，已停用隔離探測"
+                ));
+            }
+            None => {}
+        }
+    }
+    let canary_home = create_exclusive_canary_dir()?;
+    let _ = fs::create_dir_all(canary_home.join("AppData").join("Roaming"));
+    let _ = fs::create_dir_all(canary_home.join("AppData").join("Local"));
+    let mode = AgyProbeMode::ProfileHome(canary_home.clone());
+    let run = spawn_usage_subprocess_with_timeout(exe, &mode, &canary_home, CANARY_TIMEOUT).await;
+    remove_dir_with_retries(&canary_home).await;
+
+    let run = run?;
+    if output_shows_model_turn(&run.stdout) {
+        latch_model_turn(fp.clone());
+        return Err(crate::tr!(
+            "agy CLI 未將 /usage 視為額度查詢，已停用背景輪詢以避免扣費"
+        ));
+    }
+    if parse_report_at(&run.stdout, None).is_ok() {
+        if let Ok(mut cache) = isolation_canary_cache().lock() {
+            cache.insert(fp.clone(), CanaryState::Leaked);
+        }
+        return Err(crate::tr!(
+            "agy 隔離自檢失敗：可能讀到系統金鑰圈，已停用隔離探測"
+        ));
+    }
+    if run.auth_hit
+        || output_looks_signed_out(&run.stdout)
+        || output_looks_signed_out(&run.stderr)
+    {
+        if let Ok(mut cache) = isolation_canary_cache().lock() {
+            cache.insert(fp.clone(), CanaryState::Verified);
+        }
+        return Ok(());
+    }
+    Err(crate::tr!(
+        "agy 隔離自檢未確認拒絕（可能逾時或無回應），稍後重試"
+    ))
+}
+
+async fn resolve_validated_agy_exe(
+    explicit_exe: Option<&Path>,
+    isolated: bool,
+    work_dir: &Path,
+) -> Result<(PathBuf, ExeFingerprint), String> {
+    let min_ver = if isolated {
+        MIN_ISOLATED_VERSION
+    } else {
+        MIN_STANDALONE_VERSION
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = explicit_exe {
+        candidates.push(p.to_path_buf());
+    } else if let Some(p) = find_agy() {
+        candidates.push(p);
+    }
+    // If isolated mode needs >= 1.5.16 and no explicit override was set, allow fallback to T3's managed agy.
+    if isolated && explicit_exe.is_none() && std::env::var_os("ANTIGRAVITY_CLI_PATH").is_none() {
+        if let Some(t3) = find_t3_managed_agy() {
+            if !candidates.iter().any(|c| c == &t3) {
+                candidates.push(t3);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Err(crate::tr!(
+            "找不到 agy CLI，請先安裝官方 agy CLI 或 T3 Code"
+        ));
+    }
+
+    let mut last_err = crate::tr!("找不到 agy CLI，請先安裝官方 agy CLI 或 T3 Code");
+    let check_mode = AgyProbeMode::Standalone;
+    for exe in candidates {
+        let fp = exe_fingerprint(&exe);
+        if is_latched_model_turn(&fp) {
+            last_err = crate::tr!("agy CLI 未將 /usage 視為額度查詢，已停用背景輪詢以避免扣費");
+            continue;
+        }
+        let ver = match check_agy_version(&exe, &fp, &check_mode, work_dir).await {
+            Ok(v) => v,
+            Err(msg) => {
+                last_err = msg;
+                continue;
+            }
+        };
+        if ver < min_ver {
+            let min_str = format!("{}.{}.{}", min_ver.0, min_ver.1, min_ver.2);
+            last_err = crate::tr!(
+                "agy CLI 版本過舊（需要 {min} 以上），無法安全讀取額度",
+                min = min_str
+            );
+            continue;
+        }
+        if isolated {
+            if let Err(msg) = ensure_isolated_canary(&exe, &fp).await {
+                last_err = msg;
+                continue;
+            }
+        }
+        return Ok((exe, fp));
+    }
+    Err(last_err)
+}
+
 pub async fn fetch_antigravity_cli_quota(id: String, name: String, exe: &Path) -> FetchOutcome {
     let work = dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -566,6 +936,136 @@ pub async fn fetch_antigravity_cli_quota(id: String, name: String, exe: &Path) -
         Utc::now().timestamp(),
     )
     .await
+}
+
+pub async fn fetch_antigravity_profile_quota(
+    id: String,
+    name: String,
+    exe: &Path,
+    profile_home: &Path,
+) -> FetchOutcome {
+    let _ = fs::create_dir_all(profile_home.join("AppData").join("Roaming"));
+    let _ = fs::create_dir_all(profile_home.join("AppData").join("Local"));
+    let resolved_exe = match resolve_validated_agy_exe(None, true, profile_home).await {
+        Ok((chosen, _)) => chosen,
+        Err(_) => exe.to_path_buf(),
+    };
+    fetch_antigravity_cli_quota_with_mode(
+        id,
+        name,
+        &resolved_exe,
+        AgyProbeMode::ProfileHome(profile_home.to_path_buf()),
+        profile_home,
+        Utc::now().timestamp(),
+    )
+    .await
+}
+
+#[cfg(windows)]
+fn locate_login_helper_script() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("scripts").join("agy-login.ps1"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("scripts").join("agy-login.ps1"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("scripts").join("agy-login.ps1"));
+            }
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+pub async fn launch_agy_profile_login(account_id: &str, display_name: &str) -> Result<(), String> {
+    let is_native = account_id == "ag:agy";
+    let p_home = if is_native {
+        None
+    } else {
+        Some(
+            profile_home_for_account(account_id)
+                .ok_or_else(|| crate::tr!("不支援的帳號識別碼"))?,
+        )
+    };
+    if let Ok(map) = last_login_launch_map().lock() {
+        if let Some(prev) = map.get(account_id) {
+            if prev.elapsed() < LOGIN_LAUNCH_COOLDOWN {
+                return Err(crate::tr!(
+                    "請稍候再試：此帳號的官方 agy 登入視窗剛開啟過"
+                ));
+            }
+        }
+    }
+
+    let probe_work = dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("t3-deskcat")
+        .join("agy-probe");
+    let _ = fs::create_dir_all(&probe_work);
+    let (exe, _fp) = resolve_validated_agy_exe(None, !is_native, &probe_work).await?;
+
+    if let Some(ref dir) = p_home {
+        let _ = fs::create_dir_all(dir.join("AppData").join("Roaming"));
+        let _ = fs::create_dir_all(dir.join("AppData").join("Local"));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+        // Plaintext static script via -File (no -EncodedCommand, no -WindowStyle Hidden, no -ExecutionPolicy Bypass).
+        let mut cmd = if let Some(script_path) = locate_login_helper_script() {
+            let mut c = std::process::Command::new("powershell.exe");
+            c.arg("-NoProfile").arg("-File").arg(script_path);
+            c
+        } else {
+            let mut c = std::process::Command::new(&exe);
+            c.args(["-p", "/usage"]);
+            c
+        };
+        if let Some(ref dir) = p_home {
+            cmd.current_dir(dir);
+            cmd.env_clear();
+            for (k, v) in build_isolated_env(std::env::vars_os(), dir) {
+                cmd.env(k, v);
+            }
+            cmd.env("DESKCAT_LOGIN_HOME", dir);
+        } else {
+            cmd.env_remove("BROWSER")
+                .env_remove("ELECTRON_RUN_AS_NODE")
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+                .env("DESKCAT_LOGIN_HOME", "(系統預設環境)");
+        }
+        cmd.env("DESKCAT_LOGIN_EXE", &exe)
+            .env(
+                "DESKCAT_LOGIN_LABEL",
+                display_name.chars().take(80).collect::<String>(),
+            )
+            .creation_flags(CREATE_NEW_CONSOLE);
+        cmd.spawn()
+            .map_err(|e| crate::tr!("無法開啟官方 agy 登入視窗：{err}", err = e))?;
+        if let Ok(mut map) = last_login_launch_map().lock() {
+            map.insert(account_id.to_string(), Instant::now());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, p_home, display_name);
+        Err(crate::tr!("此平台請於終端機手動執行 agy 登入"))
+    }
+}
+
+pub fn clear_agy_profile_login(account_id: &str) -> Result<(), String> {
+    let dir = profile_home_for_account(account_id)
+        .ok_or_else(|| crate::tr!("不支援清除此帳號的獨立設定目錄"))?;
+    if dir.exists() {
+        fs::remove_dir_all(&dir)
+            .map_err(|e| crate::tr!("無法移除獨立設定目錄：{err}", err = e))?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn fetch_antigravity_cli_quota_with_mode(
@@ -587,8 +1087,11 @@ pub(crate) async fn fetch_antigravity_cli_quota_with_mode(
         ));
     }
 
-    let min_ver = match mode {
-        AgyProbeMode::Standalone => MIN_STANDALONE_VERSION,
+    let isolated = matches!(mode, AgyProbeMode::ProfileHome(_));
+    let min_ver = if isolated {
+        MIN_ISOLATED_VERSION
+    } else {
+        MIN_STANDALONE_VERSION
     };
 
     let ver = match check_agy_version(exe, &fp, &mode, work_dir).await {
@@ -609,6 +1112,12 @@ pub(crate) async fn fetch_antigravity_cli_quota_with_mode(
         ));
     }
 
+    if isolated {
+        if let Err(msg) = ensure_isolated_canary(exe, &fp).await {
+            return FetchOutcome::local(error(id, name, now, "error", msg));
+        }
+    }
+
     let run = match spawn_usage_subprocess(exe, &mode, work_dir).await {
         Ok(r) => r,
         Err(msg) => return FetchOutcome::network(error(id, name, now, "error", msg)),
@@ -625,14 +1134,14 @@ pub(crate) async fn fetch_antigravity_cli_quota_with_mode(
         ));
     }
 
+    let expired_msg = if isolated {
+        crate::tr!("憑證已過期：請點擊「登入 agy」重新授權此帳號")
+    } else {
+        crate::tr!("憑證已過期：請在終端機執行 agy 重新登入")
+    };
+
     if run.auth_hit {
-        return FetchOutcome::network(error(
-            id,
-            name,
-            now,
-            "expired",
-            crate::tr!("憑證已過期：請在終端機執行 agy 重新登入"),
-        ));
+        return FetchOutcome::network(error(id, name, now, "expired", expired_msg));
     }
 
     if run.timed_out {
@@ -672,7 +1181,7 @@ pub(crate) async fn fetch_antigravity_cli_quota_with_mode(
                     name,
                     now,
                     "expired",
-                    crate::tr!("憑證已過期：請在終端機執行 agy 重新登入"),
+                    expired_msg,
                 ));
             }
             let lower_msg = msg.to_ascii_lowercase();
@@ -838,5 +1347,50 @@ mod tests {
         let loaded = load_latched_keys(&tmp);
         assert!(loaded.contains(&fp.as_key()));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn profile_slug_and_isolated_env_are_safe() {
+        // Shared cross-language test vectors — must match server/antigravity-cli.test.mjs character-for-character.
+        let vectors = [
+            ("ag:antigravity_ryan", "antigravity_ryan-815b74e36a"),
+            ("ag:a b", "a_b-2a4e809af4"),
+            ("ag:a  b", "a__b-e6472c1763"),
+            ("ag:a_b", "a_b-0a7e1cf4e2"),
+            ("ag:Ryan", "ryan-793094f574"),
+            ("ag:ryan", "ryan-08f31530ef"),
+            ("ag:中文", "__-dd8e6aceb7"),
+            ("ag:CON", "con-c6480f37f8"),
+            ("ag:../a/b", "_a_b-44bf19f202"),
+        ];
+        for (input, expected) in vectors {
+            assert_eq!(
+                profile_slug_for_account(input).as_deref(),
+                Some(expected),
+                "slug mismatch for {input}"
+            );
+        }
+        assert_eq!(profile_slug_for_account("ag:agy"), None);
+        assert_eq!(profile_slug_for_account(""), None);
+        assert_eq!(profile_slug_for_account(".."), None);
+        assert_eq!(profile_slug_for_account("ag:.."), None);
+
+        let fake_home = PathBuf::from(r"C:\Temp\dc-profile-test");
+        let base = vec![
+            (OsString::from("PATH"), OsString::from("C:\\Windows")),
+            (OsString::from("GEMINI_HOME"), OsString::from("C:\\Leak")),
+            (OsString::from("GEMINI_API_KEY"), OsString::from("secret")),
+            (OsString::from("BROWSER"), OsString::from("chrome")),
+        ];
+        let iso = build_isolated_env(base, &fake_home);
+        let map: HashMap<String, String> = iso
+            .into_iter()
+            .map(|(k, v)| (k.to_string_lossy().to_ascii_uppercase(), v.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(map.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").map(String::as_str), Some("1"));
+        assert_eq!(map.get("USERPROFILE").map(String::as_str), Some(r"C:\Temp\dc-profile-test"));
+        assert!(!map.contains_key("GEMINI_HOME"));
+        assert!(!map.contains_key("GEMINI_API_KEY"));
+        assert!(!map.contains_key("BROWSER"));
     }
 }
