@@ -1007,6 +1007,7 @@ export function clearAgyProfileLogin(accountId, env = process.env, home = homedi
   if (path) {
     try {
       rmSync(path, { force: true });
+      rmSync(observationPath(observationConfigDir(env, home), accountId.trim(), true), { force: true });
       rmSync(observationBindingPath(path), { force: true });
     } catch (err) {
       throw new Error(`無法移除此帳號的額度觀測資料：${err.message}`);

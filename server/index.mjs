@@ -12,6 +12,7 @@ import QRCode from "qrcode";
 import {
   buildIsolatedEnv,
   clearAgyProfileLogin,
+  fetchAntigravityCliQuota,
   findAgy,
   hasProfileSignin,
   launchAgyProfileLogin,
@@ -28,7 +29,7 @@ import {
   readLocalCodexQuota,
 } from "./providers.mjs";
 import { setPriceOverrides, UsageLedger } from "./usage.mjs";
-import { antigravityCachedView, readAntigravityObservation, historicalAntigravityQuota, observationConfigDir } from "./agy-observation.mjs";
+import { antigravityCachedView, readAntigravityObservation, historicalAntigravityQuota, observationConfigDir, saveOfficialAntigravityObservation } from "./agy-observation.mjs";
 import { createAgyConnect } from "./agy-connect.mjs";
 import { createAutoRelayMonitor } from "./auto-relay.mjs";
 import {
@@ -48,6 +49,8 @@ import { cockpitReader } from "./cockpit.mjs";
 import { DispositionStore } from "./dispositions.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
+let officialQuotaAccount = null;
+const lastOfficialQuotaAttempt = new Map();
 const DIST_DIR = join(REPO_ROOT, "dist");
 const SERVER_BOOT_TS = Date.now();
 function currentBuildId() {
@@ -513,6 +516,7 @@ function recentRate(series, now, current) {
 
 function computeForecast(acc, history, now) {
   if (acc.status !== "ok" && acc.status !== "stale") return null;
+  if (acc.provider === "antigravity" && acc.status !== "ok") return null;
   let best = null;
   for (const w of acc.primaryWindows ?? []) {
     if (w.label.includes(" ") || w.remainingPercent <= 0) continue;
@@ -559,6 +563,7 @@ function computeForecast(acc, history, now) {
 
 function computeBurnRate(acc, history, now) {
   if (acc.status !== "ok" && acc.status !== "stale") return null;
+  if (acc.provider === "antigravity" && acc.status !== "ok") return null;
   const candidates = (acc.primaryWindows ?? [])
     .filter((w) => !w.label.includes(" "))
     .map((w) => ({ len: windowSecs(w.label), w }))
@@ -711,7 +716,7 @@ function detectActiveAccountId(discovered, now) {
 
 function computeRankedPicks(accounts, settings, forecasts, now, opts) {
   const providerFilter = ["claude", "antigravity", "codex"].includes(opts.providerFilter) ? opts.providerFilter : null;
-  const visible = accounts.filter((a) => !isHidden(settings, a.id) && (!providerFilter || a.provider === providerFilter));
+  const visible = accounts.filter((a) => !a.t3Disabled && !isHidden(settings, a.id) && (!providerFilter || a.provider === providerFilter));
   const strategy = opts.strategy ?? "use_before_reset_weekly";
   const scope = providerFilter ? "global" : (opts.scope ?? "per_provider");
   const limit = Math.max(1, Math.min(6, Number(opts.count ?? 1)));
@@ -1533,7 +1538,7 @@ async function _doRefresh(reason) {
       }
     } else if (acc.provider === "antigravity") {
       if (acc.t3InstanceId && t3Disabled.has(acc.t3InstanceId)) {
-        results.set(acc.id, { ...placeholder, status: "idle", error: "T3 已停用這個實例，不查詢額度" });
+        results.set(acc.id, { ...placeholder, status: "idle", error: "T3 已停用這個實例，不查詢額度", t3Disabled: true });
         continue;
       }
       const t3 = acc.kind === "antigravity" ? (await fetchAntigravityQuota(acc)).quota : null;
@@ -1967,10 +1972,44 @@ async function handleInvoke(cmd, args, ctx = {}) {
     }
     return view;
   }
+  if (cmd === "refresh_official_agy_quota") {
+    requireLoopback();
+    const accountId = String(args?.accountId ?? "");
+    const found = state.discovered.find((a) => a.id === accountId && a.kind === "antigravity");
+    const home = found && !isHidden(state.settings, accountId) && hasProfileSignin(accountId) && profileHomeForAccount(accountId);
+    if (!home) {
+      throw Object.assign(new Error("請先連結這個 Google 帳號"), { code: 400 });
+    }
+    if (found.t3InstanceId && t3DisabledInstanceIds().has(found.t3InstanceId)) {
+      throw Object.assign(new Error("T3 已停用這個實例，不查詢額度"), { code: 403 });
+    }
+    const now = nowSec();
+    if (officialQuotaAccount || now - (lastOfficialQuotaAttempt.get(accountId) ?? 0) < 60) {
+      throw Object.assign(new Error("官方額度查詢進行中或剛完成，請稍候再試"), { code: 409 });
+    }
+    officialQuotaAccount = accountId;
+    lastOfficialQuotaAttempt.set(accountId, now);
+    try {
+      const { quota } = await fetchAntigravityCliQuota(found, { profileHome: home });
+      if (quota.status !== "ok") throw Object.assign(new Error(quota.error || "官方未回傳額度"), { code: 503 });
+      if (!hasProfileSignin(accountId)) throw Object.assign(new Error("帳號連結已變更"), { code: 409 });
+      saveOfficialAntigravityObservation(CONFIG_DIR, quota);
+      if (state.refreshPromise) {
+        // A refresh that started before the file write may still have the previous reading.
+        await state.refreshPromise.catch(() => {});
+      }
+      return await runRefresh("discover");
+    } finally {
+      officialQuotaAccount = null;
+    }
+  }
   if (cmd === "view_official_agy_quota") {
     requireLoopback();
     const accountId = String(args?.accountId ?? "");
     const found = state.allDiscovered.find((account) => account.id === accountId && account.kind === "antigravity");
+    if (found?.t3InstanceId && t3DisabledInstanceIds().has(found.t3InstanceId)) {
+      throw Object.assign(new Error("T3 已停用這個實例，不查詢額度"), { code: 403 });
+    }
     const home = found && hasProfileSignin(accountId) && profileHomeForAccount(accountId);
     const exe = home && findAgy();
     if (!home || !exe || process.platform !== "win32") {
@@ -2007,6 +2046,9 @@ async function handleInvoke(cmd, args, ctx = {}) {
     const accountId = String(args?.accountId ?? "").trim();
     if (!accountId || !accountId.startsWith("ag:") || accountId === "ag:agy") {
       throw Object.assign(new Error("不支援的帳號識別碼"), { code: 400 });
+    }
+    if (officialQuotaAccount === accountId) {
+      throw Object.assign(new Error("官方額度查詢進行中，請稍候再試"), { code: 409 });
     }
     clearAgyProfileLogin(accountId);
     state.cache.clearLastGood(accountId);

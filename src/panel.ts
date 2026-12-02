@@ -582,6 +582,7 @@ function obsTitle(w: ShownWindow, showUsed: boolean, value: number): string {
 }
 
 function quotaSourceLabel(src: string | undefined): string {
+  if (src === "agy_usage") return t("官方額度查詢");
   if (src === "agy_statusline") return t("agy 狀態列");
   if (src === "t3_cache") return t("T3 快取");
   if (src === "deskcat_history") return t("DeskCat 紀錄");
@@ -791,6 +792,7 @@ function renderLocalUsageBody(
   snap: DashboardSnapshot,
   variant: "classic" | "dense" | "ios" | "glass",
 ): string {
+  if (acc.t3Disabled) return `<span class="status stale">${escapeHtml(t("T3 已停用"))}</span>`;
   const u = snap.usageSummary?.[acc.id];
   const tip = escapeHtml(localUsageTip(acc, u));
   const hasUsage = Boolean(u && (u.tokensWeek > 0 || u.tokens5h > 0));
@@ -884,6 +886,7 @@ function pickWindows(acc: AccountQuota, showExtra: boolean): ShownWindow[] {
 
 function accountNameTitle(acc: AccountQuota): string {
   const base = `${acc.name} · ${ageLabel(acc.updatedAt)}`;
+  if (acc.quotaSource === "agy_usage") return `${base} · ${quotaSourceLabel(acc.quotaSource)}`;
   if (acc.id === "ag:agy") {
     return `${base}\n${t("agy CLI 目前登入帳號")}`;
   }
@@ -2112,7 +2115,8 @@ function openCtxMenu(accId: string, clientX: number, clientY: number) {
   const hasProfile = Boolean(currentSnapshot?.agyProfileSignedIn?.[accId]);
   const loginItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-login"]');
   const viewItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-view"]');
-  viewItem?.classList.toggle("hidden", !(isAg && hasProfile && !isTauri));
+  viewItem?.classList.toggle("hidden", !(isAg && hasProfile && !isTauri && !acc.t3Disabled));
+  accCtxMenu.querySelector('[data-ctx="agy-refresh"]')?.classList.toggle("hidden", !(isAg && hasProfile && !isTauri && !acc.t3Disabled));
   const logoutItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-logout"]');
   loginItem?.classList.toggle("hidden", !isAg || accId === "ag:agy" || hasProfile);
   if (logoutItem) {
@@ -2341,6 +2345,12 @@ accCtxMenu.addEventListener("click", (e) => {
     triggerAgyProfileLogin(id);
   } else if (act === "agy-view") {
     void invoke("view_official_agy_quota", { accountId: id }).catch((err) => window.alert(t(String(err))));
+  } else if (act === "agy-refresh") {
+    btnRefresh.classList.add("spinning");
+    void invoke<DashboardSnapshot>("refresh_official_agy_quota", { accountId: id })
+      .then(renderDashboard)
+      .catch((err) => window.alert(String(err)))
+      .finally(stopSpinSmoothly);
   } else if (act === "agy-logout") {
     const acc = currentSnapshot?.accounts.find((a) => a.id === id);
     const label = acc ? displayName(acc) : id;
