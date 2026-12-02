@@ -3223,6 +3223,9 @@ html.remote .scroll {
 }
 
 .agy-connect {
+  position: fixed;
+  inset: 0;
+  margin: auto;
   color: var(--label);
   max-width: min(360px, calc(100% - 32px));
   max-height: calc(100% - 32px);
@@ -3237,7 +3240,8 @@ html.remote .scroll {
 .agy-connect #agy-connect-status { color: var(--label-2); }
 .agy-connect label span { display: block; margin-bottom: 6px; }
 .agy-connect .modal-input { width: 100%; font-size: 16px; }
-.agy-connect .btn { min-height: 40px; }
+.agy-connect .btn { min-height: 44px; }
+.agy-connect a.btn { justify-self: start; text-decoration: none; }
 .agy-connect .hidden { display: none; }
 
 /* ---------------------------------------------------------------- frameless window resize handles */
@@ -4952,4 +4956,5 @@ html.remote .scroll {
 .agy-connect-embed, .agy-connect-embed body { background: var(--elevated); }
 .agy-connect-embed #app > :not(#agy-connect) { visibility: hidden; }
 .agy-connect-embed .agy-connect::backdrop { background: var(--elevated); }
-.agy-connect-embed .agy-connect { box-shadow: none; }
+.agy-connect-embed .agy-connect { max-width: 100%; max-height: 100%; border: 0; box-shadow: none; }
+.agy-connect-embed .agy-connect h2, .agy-connect-embed #agy-connect-close { display: none; }
