@@ -1,4 +1,4 @@
-import { call as invoke } from "./bridge";
+import { call as invoke, isTauri } from "./bridge";
 import { t } from "./i18n";
 
 /** Mirrors `getStatus()` in `server/auto-relay.mjs`. The web server never sends webhook URLs. */
@@ -171,33 +171,47 @@ export function renderRelay(root: HTMLElement, s: RelayStatus | null, error = ""
 const POLL_MS = 20_000;
 
 export async function setupRelay(root: HTMLElement) {
+  // The relay monitor runs only in the web server, never in the Tauri app: keep the card hidden there.
+  if (isTauri) {
+    paintHidden(root);
+    return;
+  }
   let last: RelayStatus | null = null;
   let busy = false;
-  // Bumped by every switch. A poll answer is painted only if no switch started since it was
-  // asked for: one that left before the switch would paint the old state back.
-  let epoch = 0;
+  // Every request takes a ticket when it leaves. An answer is painted only if no newer answer was
+  // painted and no switch started after it left: an older answer never paints over a newer state,
+  // whichever order the answers land in.
+  let ticket = 0;
+  let painted = 0;
+  let switchTicket = 0;
   const paint = (v: RelayStatus | null, error = "") => {
     last = v;
     renderRelay(root, v, error);
   };
   const poll = async () => {
     if (document.hidden || busy) return;
-    const asked = epoch;
+    const mine = ++ticket;
     try {
       const v = await invoke<RelayStatus>("get_auto_relay_status");
-      if (v && asked === epoch && !busy) paint(v);
+      if (v && !busy && mine > painted && mine > switchTicket) {
+        painted = mine;
+        paint(v);
+      }
     } catch {
-      /* keep the last view; the next poll tries again */
+      /* keep the last view (or the hidden card); the next poll tries again */
     }
   };
   root.addEventListener("change", async (ev) => {
     const input = ev.target as HTMLInputElement;
     if (!input.classList.contains("rl-switch") || busy) return;
     busy = true;
-    epoch += 1;
+    const mine = ++ticket;
+    switchTicket = mine;
     input.disabled = true;
     try {
-      paint(await invoke<RelayStatus>("set_auto_relay_enabled", { enabled: input.checked }));
+      const v = await invoke<RelayStatus>("set_auto_relay_enabled", { enabled: input.checked });
+      painted = Math.max(painted, mine);
+      paint(v);
     } catch (err) {
       paint(last, t("切換失敗：{e}", { e: err instanceof Error ? err.message : String(err) }));
     } finally {
@@ -209,15 +223,15 @@ export async function setupRelay(root: HTMLElement) {
     writeCollapsed(!readCollapsed());
     renderRelay(root, last);
   });
-  try {
-    paint(await invoke<RelayStatus>("get_auto_relay_status"));
-  } catch {
-    // Builds without the relay monitor (the Tauri app) have no such command: keep the card hidden.
-    paint(null);
-    return;
-  }
+  // Polling starts whatever the first answer is: a server that was briefly away shows the card
+  // once it answers again.
   window.setInterval(() => void poll(), POLL_MS);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) void poll();
   });
+  await poll();
+}
+
+function paintHidden(root: HTMLElement) {
+  renderRelay(root, null);
 }

@@ -774,10 +774,242 @@ test("adding an executor from the command line never undoes a switch made meanwh
     assert.equal(mon.setEnabled(false).rev, 1);
     child.stdin.end(HOOK("extra"));
     assert.equal((await exited)[0], 0);
+    // The switch lives in its own file, which only the server writes: read it the way the server does.
+    const st = mon.getStatus();
+    assert.equal(st.enabled, false);
+    assert.equal(st.rev, 1);
+    assert.equal(readJson(dir, "auto-relay-switch.json").enabled, false);
     const cfg = readJson(dir, "auto-relay.json");
-    assert.equal(cfg.enabled, false);
-    assert.equal(cfg.rev, 1);
     assert.deepEqual(cfg.executors.map((e) => e.id), ["codex", "agy", "extra"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- third review round
+
+test("an owner that finished while DeskCat checked on it is confirmed, not overtaken", async () => {
+  const dir = setup();
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5") };
+    const posted = [];
+    // The owner's run ends just as DeskCat asks about it; the thread already runs on ag_b.
+    const executorBusy = (id) => {
+      if (id === "codex" && now >= T0 + 200_000) {
+        threads["th-1"] = { status: "running", latestRunId: "run:th-1:6", providerInstanceId: "ag_b", updatedAt: "2026-12-02T06:13:20Z" };
+      }
+      return false;
+    };
+    const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads, { executorBusy }), fetchImpl: okFetch(posted), nowFn: () => now });
+    await mon.scanOnce();
+    now = T0 + 200_000;
+    await mon.scanOnce();
+    assert.equal(posted.length, 1);
+    assert.equal(readQueue(dir).pending[0]?.executorId ?? "codex", "codex");
+    now = T0 + 220_000;
+    await mon.scanOnce();
+    assert.equal(mon.getStatus().recentEvents[0].status, "relayed");
+    assert.equal(posted.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a switch to manual during the last refusal leaves the failed run for auto mode", async () => {
+  const dir = setup({ executors: ["codex"] });
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5") };
+    let posts = 0;
+    let mon;
+    const fetchImpl = async () => {
+      posts += 1;
+      if (posts === 1) {
+        mon.setEnabled(false);
+        return { ok: false, status: 503, text: async () => "" };
+      }
+      return { ok: true, status: 202, text: async () => "ok" };
+    };
+    mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl, nowFn: () => now });
+    await mon.scanOnce();
+    assert.equal(posts, 1);
+    assert.equal(Object.keys(readState(dir).dispatched).length, 0);
+    assert.equal(mon.getStatus().needsManual, 0);
+    mon.setEnabled(true);
+    now = T0 + 20_000;
+    await mon.scanOnce();
+    assert.equal(posts, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a hand-off cancelled by the switch to manual leaves the event's target as it was", async () => {
+  const dir = setup();
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5") };
+    const posted = [];
+    let mon;
+    const executorBusy = (id) => {
+      // The panel switches to manual while DeskCat checks on the owner.
+      if (id === "codex" && now >= T0 + 200_000) mon.setEnabled(false);
+      return false;
+    };
+    mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads, { executorBusy }), fetchImpl: okFetch(posted), nowFn: () => now });
+    await mon.scanOnce();
+    // By the hand-off another account is the better pick.
+    writeFileSync(join(dir, "quota_v1.json"), JSON.stringify({ schemaVersion: 1, accounts: [mkAccount("ag_a", 0, 40), mkAccount("ag_b", 20, 20), mkAccount("ag_c", 95, 95)] }), "utf8");
+    now = T0 + 200_000;
+    await mon.scanOnce();
+    assert.equal(posted.length, 1);
+    const ev = readState(dir).recentEvents[0];
+    assert.deepEqual([ev.status, ev.executorId, ev.to], ["dispatched", "codex", "ag_b"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("executors never see an event whose state write failed", async () => {
+  const dir = setup({ executors: ["codex"] });
+  const statePath = join(dir, "auto-relay-state.json");
+  const rename = fs.renameSync;
+  try {
+    const threads = { "th-1": failed("run:th-1:5") };
+    const posted = [];
+    let failedOnce = false;
+    fs.renameSync = (from, to) => {
+      if (to === statePath && !failedOnce) {
+        failedOnce = true;
+        throw new Error("simulated state rename failure");
+      }
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+    const r = await createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch(posted), nowFn: () => T0 }).scanOnce();
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+    assert.match(String(r.error), /simulated state rename failure/);
+    assert.equal(posted.length, 0);
+    assert.deepEqual(readQueue(dir).pending, []);
+  } finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an executor removed from the config mid-scan is never rung", async () => {
+  const dir = setup();
+  try {
+    const threads = { "th-1": failed("run:th-1:5") };
+    const posted = [];
+    const fetchImpl = async (url, opts) => {
+      posted.push({ url, body: JSON.parse(opts.body) });
+      if (/secret-codex/.test(url)) {
+        const cfg = readJson(dir, "auto-relay.json");
+        cfg.executors = cfg.executors.filter((e) => e.id !== "agy");
+        writeFileSync(join(dir, "auto-relay.json"), JSON.stringify(cfg), "utf8");
+        return { ok: false, status: 503, text: async () => "" };
+      }
+      return { ok: true, status: 202, text: async () => "ok" };
+    };
+    const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl, nowFn: () => T0 });
+    await mon.scanOnce();
+    assert.equal(posted.length, 1);
+    assert.equal(readState(dir).recentEvents[0].reason, "doorbell_failed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the account a relay just landed on stays taken even after its event is trimmed away", async () => {
+  const dir = setup();
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5") };
+    const posted = [];
+    const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch(posted), nowFn: () => now });
+    await mon.scanOnce();
+    threads["th-1"] = { status: "running", latestRunId: "run:th-1:6", providerInstanceId: "ag_b", updatedAt: "2026-12-02T06:10:30Z" };
+    now = T0 + 40_000;
+    await mon.scanOnce();
+    assert.equal(mon.getStatus().recentEvents[0].status, "relayed");
+    // Newer events push the relayed one out of the list; the list itself still lags.
+    const st = readState(dir);
+    st.recentEvents = Array.from({ length: 25 }, (_, i) => ({ at: new Date(now).toISOString(), eventId: `x-${i}`, threadId: `x-${i}`, status: "resolved" }));
+    writeFileSync(join(dir, "auto-relay-state.json"), JSON.stringify(st), "utf8");
+    threads["th-1"].listOverride = failed("run:th-1:5");
+    threads["th-2"] = failed("run:th-2:2", "ag_a", "2026-12-02T06:10:50Z");
+    now = T0 + 60_000;
+    const r = await createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch(posted), nowFn: () => now }).scanOnce();
+    assert.equal(r.dispatched.length, 1);
+    assert.equal(r.dispatched[0].to, "ag_c");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the first doorbells of a new event stop at the in-flight limit", async () => {
+  const dir = setup({ executors: ["e1", "e2", "e3", "e4"], cfg: { maxInFlightMs: 35_000 } });
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5", "ag_a", "2026-12-02T06:09:59Z") };
+    const at = [];
+    const fetchImpl = async () => {
+      at.push(now - T0);
+      now += 14_000;
+      return { ok: false, status: 503, text: async () => "" };
+    };
+    const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl, nowFn: () => now });
+    await mon.scanOnce();
+    assert.deepEqual(at, [0, 14_000, 28_000]);
+    const ev = mon.getStatus().recentEvents[0];
+    assert.deepEqual([ev.status, ev.reason], ["needs_manual", "too_old"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a relay past its limit is never published again, also when auto mode comes back or no project is left", async () => {
+  const dir = setup({ cfg: { maxInFlightMs: 35_000 } });
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5") };
+    const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch([]), nowFn: () => now });
+    await mon.scanOnce();
+    mon.setEnabled(false);
+    now = T0 + 60_000;
+    mon.setEnabled(true);
+    assert.deepEqual(readQueue(dir).pending, []);
+    // With no project left, the scan stops early but still ends the relay.
+    const cfg = readJson(dir, "auto-relay.json");
+    cfg.projects = [];
+    writeFileSync(join(dir, "auto-relay.json"), JSON.stringify(cfg), "utf8");
+    const r = await mon.scanOnce();
+    assert.equal(r.reason, "no_projects");
+    const ev = mon.getStatus().recentEvents[0];
+    assert.deepEqual([ev.status, ev.reason], ["needs_manual", "too_old"]);
+    assert.deepEqual(readQueue(dir).pending, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a tool rewriting auto-relay.json never flips the switch", async () => {
+  const dir = setup();
+  try {
+    const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner({}), fetchImpl: okFetch([]), nowFn: () => T0 });
+    assert.equal(mon.setEnabled(false).enabled, false);
+    // A stale copy, read before the switch, written back afterwards.
+    const stale = readJson(dir, "auto-relay.json");
+    stale.enabled = true;
+    stale.executors[0].threadId = "exec-codex-new";
+    writeFileSync(join(dir, "auto-relay.json"), JSON.stringify(stale), "utf8");
+    const st = mon.getStatus();
+    assert.equal(st.enabled, false);
+    assert.equal(st.executors[0].threadKnown, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
