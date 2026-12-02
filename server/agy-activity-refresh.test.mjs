@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   AgyActivityRefresher,
@@ -193,11 +196,19 @@ test("batch serializes probes with jitter and circuit-breaks on 429 cooldown", a
   assert.deepEqual(res.updated, ["ag:two"]);
   assert.equal(res.circuitBroken, true);
 
-  // `ag:one` is now in 180s backoff.
-  clock = 30_100;
+  // `ag:one` is now in 180s 429 rate-limit backoff for scheduled, manual smart refresh, AND single manual.
+  clock = 30_061;
   assert.deepEqual(
     refresher.shouldRefreshAccount({ accountId: "ag:one", activityTs: 30_050, lastObservedAt: 20_000, now: clock }),
-    { due: false, why: "backoff" },
+    { due: false, why: "ratelimit_backoff" },
+  );
+  assert.deepEqual(
+    refresher.shouldRefreshAccount({ accountId: "ag:one", activityTs: 30_050, lastObservedAt: 20_000, reason: "manual", now: clock }),
+    { due: false, why: "ratelimit_backoff" },
+  );
+  await assert.rejects(
+    () => refresher.runSingleManual("ag:one", async () => ({ ok: true })),
+    (err) => err.code === 429 && err.retryAfterSecs === 119,
   );
   clock = 30_181;
   assert.deepEqual(
@@ -244,4 +255,167 @@ test("single manual probe blocks concurrent batch/manual runs with 409 and honor
   clock = 40_060;
   const again = await refresher.runSingleManual("ag:kai", async () => ({ ok: true }));
   assert.equal(again.ok, true);
+});
+
+test("manual smart batch waits behind an in-flight single manual probe without overlapping or duplicating", async () => {
+  let clock = 50_000;
+  const obs = new Map([["ag:kai", 40_000], ["ag:lk519", 40_000]]);
+  let active = 0;
+  let maxActive = 0;
+  const order = [];
+
+  const refresher = new AgyActivityRefresher({
+    now: () => clock,
+    sleep: async () => {},
+    jitterRangeMs: [0, 0],
+  });
+
+  let releaseSingle;
+  const singleGate = new Promise((r) => { releaseSingle = r; });
+
+  const single = refresher.runSingleManual("ag:kai", async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    order.push("single:ag:kai:start");
+    await singleGate;
+    obs.set("ag:kai", clock);
+    order.push("single:ag:kai:end");
+    active -= 1;
+    return { ok: true };
+  });
+
+  const getCandidates = () => [
+    { acc: { id: "ag:kai", name: "Kai" }, activityTs: 49_990, lastObservedAt: obs.get("ag:kai"), t3CacheUpdatedAt: 0 },
+    { acc: { id: "ag:lk519", name: "lk" }, activityTs: 49_980, lastObservedAt: obs.get("ag:lk519"), t3CacheUpdatedAt: 0 },
+  ];
+
+  // Trigger manual smart refresh while single manual probe is still running.
+  const batchPromise = refresher.runBatch(
+    getCandidates,
+    async (acc) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      order.push(`batch:${acc.id}`);
+      obs.set(acc.id, clock);
+      await Promise.resolve();
+      active -= 1;
+      return { ok: true };
+    },
+    { reason: "manual", intervalSecs: 180 },
+  );
+
+  // Let microtasks flush; batch must not start yet.
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(order, ["single:ag:kai:start"]);
+  assert.equal(refresher.isBusy("ag:kai"), true);
+
+  releaseSingle();
+  const [singleRes, batchRes] = await Promise.all([single, batchPromise]);
+  assert.equal(singleRes.ok, true);
+  assert.equal(maxActive, 1);
+  // `ag:kai` was already refreshed by the single probe, so batch only probes `ag:lk519`.
+  assert.deepEqual(batchRes.updated, ["ag:lk519"]);
+  assert.deepEqual(order, ["single:ag:kai:start", "single:ag:kai:end", "batch:ag:lk519"]);
+  assert.equal(refresher.isBusy(), false);
+});
+
+test("failing idle account caps scheduled retries and persists settled/429 state across restarts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "deskcat-agy-state-"));
+  const statePath = join(dir, "agy-activity-state.json");
+  try {
+    let clock = 1000;
+    let errorSpawns = 0;
+    let expiredSpawns = 0;
+
+    const refresher = new AgyActivityRefresher({
+      now: () => clock,
+      sleep: async () => {},
+      jitterRangeMs: [0, 0],
+      statePath,
+    });
+
+    const candidates = [
+      { acc: { id: "ag:err", name: "Err" }, activityTs: 1000, lastObservedAt: 0, t3CacheUpdatedAt: 0 },
+      { acc: { id: "ag:exp", name: "Exp" }, activityTs: 1000, lastObservedAt: 0, t3CacheUpdatedAt: 0 },
+    ];
+
+    // Simulate 24 hours of 30s ticks with no new activity.
+    for (let t = 1000; t <= 1000 + 86_400; t += 30) {
+      clock = t;
+      await refresher.runBatch(
+        () => candidates,
+        async (acc) => {
+          if (acc.id === "ag:err") {
+            errorSpawns += 1;
+            return { ok: false, status: "error", error: "network timeout" };
+          }
+          expiredSpawns += 1;
+          return { ok: false, status: "expired", error: "signed out" };
+        },
+        { reason: "scheduled", intervalSecs: 180 },
+      );
+    }
+
+    assert.equal(errorSpawns, 2, "transient failure on idle account must settle after 2 attempts");
+    assert.equal(expiredSpawns, 1, "expired account must stop after 1 attempt");
+
+    // Simulate a server restart with a fresh AgyActivityRefresher reading the persisted statePath.
+    const restarted = new AgyActivityRefresher({
+      now: () => clock,
+      sleep: async () => {},
+      jitterRangeMs: [0, 0],
+      statePath,
+    });
+
+    let postRestartSpawns = 0;
+    clock += 30;
+    await restarted.runBatch(
+      () => candidates,
+      async () => {
+        postRestartSpawns += 1;
+        return { ok: false, status: "error" };
+      },
+      { reason: "scheduled", intervalSecs: 180 },
+    );
+    assert.equal(postRestartSpawns, 0, "restarted refresher must stay silent for already-settled idle accounts");
+
+    // New conversation activity on ag:err re-enables probing for the new activityTs.
+    candidates[0].activityTs = clock;
+    await restarted.runBatch(
+      () => candidates,
+      async (acc) => {
+        postRestartSpawns += 1;
+        assert.equal(acc.id, "ag:err");
+        return { ok: false, status: "cooldown", error: "HTTP 429" };
+      },
+      { reason: "scheduled", intervalSecs: 180 },
+    );
+    assert.equal(postRestartSpawns, 1);
+
+    // Another restart 61s later must STILL enforce the persisted 429 backoff on manual & single paths.
+    clock += 61;
+    const restarted2 = new AgyActivityRefresher({
+      now: () => clock,
+      sleep: async () => {},
+      jitterRangeMs: [0, 0],
+      statePath,
+    });
+    assert.deepEqual(
+      restarted2.shouldRefreshAccount({
+        accountId: "ag:err",
+        activityTs: clock,
+        lastObservedAt: 0,
+        reason: "manual",
+        now: clock,
+      }),
+      { due: false, why: "ratelimit_backoff" },
+    );
+    await assert.rejects(
+      () => restarted2.runSingleManual("ag:err", async () => ({ ok: true })),
+      (err) => err.code === 429,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

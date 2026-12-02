@@ -4,10 +4,16 @@
 // - Never probes idle accounts: an account is only eligible when local transcript activity
 //   (`activityTs`) is strictly newer than its latest quota observation (`lastObservedAt`).
 // - Never runs when T3's own local cache already covers the latest activity (`t3CacheUpdatedAt >= activityTs`).
+// - Never retries a failing idle account indefinitely: per-activity failure cap (2 attempts for transient
+//   errors, 1 attempt for expired auth) persisted across restarts so idle failures settle quietly.
 // - Strictly serialized globally (at most 1 `agy` subprocess at a time), with 2–3s jitter between accounts.
 // - Per-account interval throttling (default 180s, user-configurable 60–3600s or 0=disabled),
 //   plus a single settle refresh 60s after activity stops (guarded by 60s minimum spacing).
-// - Exponential backoff on error/rate-limit, and immediate batch circuit-break on 429/cooldown.
+// - Exponential backoff on error/rate-limit, immediate batch circuit-break on 429/cooldown,
+//   and 429 backoff enforced across scheduled, manual smart refresh, and single manual probes.
+
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 
 export const DEFAULT_AGY_ACTIVE_REFRESH_SECS = 180;
 export const MIN_AGY_ACTIVE_REFRESH_SECS = 60;
@@ -19,6 +25,7 @@ export const AGY_RATELIMIT_BASE_SECS = 180;
 export const AGY_BACKOFF_MAX_SECS = 1800;
 export const AGY_INTER_ACCOUNT_MIN_MS = 2000;
 export const AGY_INTER_ACCOUNT_MAX_MS = 3000;
+export const AGY_MAX_FAIL_RETRIES_PER_ACTIVITY = 2;
 
 export function normalizeAgyActiveRefreshSecs(val) {
   if (val === 0 || val === "0") return 0;
@@ -35,24 +42,101 @@ export class AgyActivityRefresher {
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
     random = Math.random,
     log = () => {},
+    statePath = null,
     jitterRangeMs = [AGY_INTER_ACCOUNT_MIN_MS, AGY_INTER_ACCOUNT_MAX_MS],
     settleDelaySecs = AGY_SETTLE_DELAY_SECS,
     manualCooldownSecs = AGY_MANUAL_COOLDOWN_SECS,
+    maxFailRetriesPerActivity = AGY_MAX_FAIL_RETRIES_PER_ACTIVITY,
   } = {}) {
     this.now = now;
     this.sleep = sleep;
     this.random = random;
     this.log = log;
+    this.statePath = statePath;
     this.jitterRangeMs = jitterRangeMs;
     this.settleDelaySecs = settleDelaySecs;
     this.manualCooldownSecs = manualCooldownSecs;
+    this.maxFailRetriesPerActivity = Math.max(1, Math.trunc(Number(maxFailRetriesPerActivity) || AGY_MAX_FAIL_RETRIES_PER_ACTIVITY));
 
     this.inFlightAccountId = null;
     this.batchRunning = false;
+    this.pendingCount = 0;
     this._queue = Promise.resolve();
     this.lastAttemptAt = new Map();
     this.backoffUntil = new Map();
+    this.backoffStatus = new Map();
     this.failStreak = new Map();
+    this.failedActivity = new Map();
+
+    if (this.statePath) this._loadState();
+  }
+
+  _loadState() {
+    try {
+      const raw = JSON.parse(readFileSync(this.statePath, "utf8"));
+      const accounts = raw?.accounts;
+      if (!accounts || typeof accounts !== "object") return;
+      for (const [id, entry] of Object.entries(accounts)) {
+        if (!entry || typeof entry !== "object") continue;
+        if (Number.isFinite(entry.lastAttemptAt) && entry.lastAttemptAt > 0) {
+          this.lastAttemptAt.set(id, entry.lastAttemptAt);
+        }
+        if (Number.isFinite(entry.backoffUntil) && entry.backoffUntil > 0) {
+          this.backoffUntil.set(id, entry.backoffUntil);
+        }
+        if (typeof entry.backoffStatus === "string" && entry.backoffStatus) {
+          this.backoffStatus.set(id, entry.backoffStatus);
+        }
+        if (Number.isFinite(entry.failStreak) && entry.failStreak > 0) {
+          this.failStreak.set(id, Math.trunc(entry.failStreak));
+        }
+        if (
+          entry.failedActivity &&
+          typeof entry.failedActivity === "object" &&
+          Number.isFinite(entry.failedActivity.activityTs) &&
+          entry.failedActivity.activityTs > 0 &&
+          Number.isFinite(entry.failedActivity.attempts) &&
+          entry.failedActivity.attempts > 0
+        ) {
+          this.failedActivity.set(id, {
+            activityTs: entry.failedActivity.activityTs,
+            attempts: Math.trunc(entry.failedActivity.attempts),
+            status: String(entry.failedActivity.status || "error"),
+          });
+        }
+      }
+    } catch {
+      // Missing or corrupted state file is non-fatal; starts with clean maps.
+    }
+  }
+
+  _saveState() {
+    if (!this.statePath) return;
+    try {
+      const ids = new Set([
+        ...this.lastAttemptAt.keys(),
+        ...this.backoffUntil.keys(),
+        ...this.backoffStatus.keys(),
+        ...this.failStreak.keys(),
+        ...this.failedActivity.keys(),
+      ]);
+      const accounts = {};
+      for (const id of ids) {
+        const entry = {};
+        if (this.lastAttemptAt.has(id)) entry.lastAttemptAt = this.lastAttemptAt.get(id);
+        if (this.backoffUntil.has(id)) entry.backoffUntil = this.backoffUntil.get(id);
+        if (this.backoffStatus.has(id)) entry.backoffStatus = this.backoffStatus.get(id);
+        if (this.failStreak.has(id)) entry.failStreak = this.failStreak.get(id);
+        if (this.failedActivity.has(id)) entry.failedActivity = this.failedActivity.get(id);
+        if (Object.keys(entry).length > 0) accounts[id] = entry;
+      }
+      mkdirSync(dirname(this.statePath), { recursive: true });
+      const tmp = `${this.statePath}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ version: 1, accounts }, null, 2), "utf8");
+      renameSync(tmp, this.statePath);
+    } catch (err) {
+      this.log(`agy activity state save failed: ${err?.message || err}`);
+    }
   }
 
   isBusy(accountId = null) {
@@ -63,7 +147,10 @@ export class AgyActivityRefresher {
   clearAccount(accountId) {
     this.lastAttemptAt.delete(accountId);
     this.backoffUntil.delete(accountId);
+    this.backoffStatus.delete(accountId);
     this.failStreak.delete(accountId);
+    this.failedActivity.delete(accountId);
+    this._saveState();
   }
 
   _jitterMs() {
@@ -77,9 +164,12 @@ export class AgyActivityRefresher {
   _recordSuccess(accountId) {
     this.failStreak.delete(accountId);
     this.backoffUntil.delete(accountId);
+    this.backoffStatus.delete(accountId);
+    this.failedActivity.delete(accountId);
+    this._saveState();
   }
 
-  _recordFailure(accountId, status, ts) {
+  _recordFailure(accountId, status, ts, activityTs = 0) {
     const streak = (this.failStreak.get(accountId) ?? 0) + 1;
     this.failStreak.set(accountId, streak);
     let delay;
@@ -90,6 +180,33 @@ export class AgyActivityRefresher {
       delay = Math.min(AGY_BACKOFF_MAX_SECS, base * (2 ** (streak - 1)));
     }
     this.backoffUntil.set(accountId, ts + delay);
+    this.backoffStatus.set(accountId, status);
+
+    const act = Number(activityTs) || 0;
+    const prev = this.failedActivity.get(accountId);
+    if (act > 0) {
+      if (prev && act <= prev.activityTs) {
+        this.failedActivity.set(accountId, {
+          activityTs: prev.activityTs,
+          attempts: prev.attempts + 1,
+          status,
+        });
+      } else {
+        this.failedActivity.set(accountId, {
+          activityTs: act,
+          attempts: 1,
+          status,
+        });
+      }
+    } else if (prev) {
+      this.failedActivity.set(accountId, {
+        activityTs: prev.activityTs,
+        attempts: prev.attempts + 1,
+        status,
+      });
+    }
+
+    this._saveState();
     return delay;
   }
 
@@ -113,6 +230,12 @@ export class AgyActivityRefresher {
     if (t3 >= act) return { due: false, why: "t3_cache_fresh" };
     if (act <= obs) return { due: false, why: "no_new_activity" };
 
+    const backoff = this.backoffUntil.get(accountId) ?? 0;
+    const bStatus = this.backoffStatus.get(accountId) ?? "";
+    if (now < backoff && bStatus === "cooldown") {
+      return { due: false, why: "ratelimit_backoff" };
+    }
+
     const lastAttempt = this.lastAttemptAt.get(accountId) ?? 0;
     const elapsedSinceAttempt = lastAttempt > 0 ? now - lastAttempt : Number.POSITIVE_INFINITY;
 
@@ -126,8 +249,15 @@ export class AgyActivityRefresher {
     const interval = normalizeAgyActiveRefreshSecs(intervalSecs);
     if (interval === 0) return { due: false, why: "disabled" };
 
-    const backoff = this.backoffUntil.get(accountId) ?? 0;
     if (now < backoff) return { due: false, why: "backoff" };
+
+    const failed = this.failedActivity.get(accountId);
+    if (failed && act <= failed.activityTs) {
+      const maxAttempts = failed.status === "expired" ? 1 : this.maxFailRetriesPerActivity;
+      if (failed.attempts >= maxAttempts) {
+        return { due: false, why: "failed_settled" };
+      }
+    }
 
     if (elapsedSinceAttempt >= interval) {
       return { due: true, why: "active_interval" };
@@ -165,35 +295,60 @@ export class AgyActivityRefresher {
 
   /**
    * Runs one explicit user-triggered single-account official quota probe.
-   * Refuses with HTTP 409 if any official probe is currently running or this account is within cooldown.
+   * Refuses with HTTP 429 during rate-limit backoff, or HTTP 409 if any probe is queued/running
+   * or this account is within the 60s manual cooldown.
    */
-  async runSingleManual(accountId, probeFn) {
+  runSingleManual(accountId, probeFn, { activityTs = 0 } = {}) {
     const now = this.now();
-    const lastAttempt = this.lastAttemptAt.get(accountId) ?? 0;
-    if (this.inFlightAccountId || this.batchRunning || (lastAttempt > 0 && now - lastAttempt < this.manualCooldownSecs)) {
-      throw Object.assign(new Error("官方額度查詢進行中或剛完成，請稍候再試"), { code: 409 });
+    if (this.inFlightAccountId || this.batchRunning || this.pendingCount > 0) {
+      return Promise.reject(Object.assign(new Error("官方額度查詢進行中，請稍候再試"), { code: 409 }));
     }
+    const backoff = this.backoffUntil.get(accountId) ?? 0;
+    const bStatus = this.backoffStatus.get(accountId) ?? "";
+    if (now < backoff && bStatus === "cooldown") {
+      const waitSecs = Math.max(1, Math.ceil(backoff - now));
+      return Promise.reject(
+        Object.assign(new Error(`官方額度查詢暫時受限（429），請約 ${waitSecs} 秒後再試`), {
+          code: 429,
+          retryAfterSecs: waitSecs,
+        }),
+      );
+    }
+    const lastAttempt = this.lastAttemptAt.get(accountId) ?? 0;
+    if (lastAttempt > 0 && now - lastAttempt < this.manualCooldownSecs) {
+      return Promise.reject(Object.assign(new Error("官方額度查詢剛完成，請稍候再試"), { code: 409 }));
+    }
+
     this.inFlightAccountId = accountId;
     this.lastAttemptAt.set(accountId, now);
-    try {
-      const result = await probeFn();
-      if (result?.ok) {
-        this._recordSuccess(accountId);
-      } else {
-        this._recordFailure(accountId, result?.status || "error", this.now());
+    this.pendingCount += 1;
+
+    const execute = async () => {
+      try {
+        const result = await probeFn();
+        if (result?.ok) {
+          this._recordSuccess(accountId);
+        } else {
+          this._recordFailure(accountId, result?.status || "error", this.now(), activityTs);
+        }
+        return result;
+      } catch (err) {
+        this._recordFailure(accountId, err?.quotaStatus || "error", this.now(), activityTs);
+        throw err;
+      } finally {
+        this.inFlightAccountId = null;
+        this.pendingCount = Math.max(0, this.pendingCount - 1);
       }
-      return result;
-    } catch (err) {
-      this._recordFailure(accountId, err?.quotaStatus || "error", this.now());
-      throw err;
-    } finally {
-      this.inFlightAccountId = null;
-    }
+    };
+
+    const next = this._queue.then(execute, execute);
+    this._queue = next.then(() => {}, () => {});
+    return next;
   }
 
   /**
    * Runs a serialized batch of active accounts with inter-account jitter and circuit-breaking.
-   * - `scheduled`: returns immediately if a batch is already running (non-overlapping).
+   * - `scheduled`: returns immediately if any probe/batch is already queued or running (non-overlapping).
    * - `manual` (smart refresh button): awaits any active serialized work, then processes remaining due accounts.
    */
   runBatch(getCandidates, probeFn, {
@@ -201,10 +356,11 @@ export class AgyActivityRefresher {
     intervalSecs = DEFAULT_AGY_ACTIVE_REFRESH_SECS,
     onAccountUpdated = null,
   } = {}) {
-    if (reason === "scheduled" && (this.batchRunning || this.inFlightAccountId)) {
+    if (reason === "scheduled" && (this.batchRunning || this.inFlightAccountId || this.pendingCount > 0)) {
       return Promise.resolve({ updated: [], skippedBusy: true, circuitBroken: false });
     }
 
+    this.pendingCount += 1;
     const execute = async () => {
       this.batchRunning = true;
       const updated = [];
@@ -252,7 +408,7 @@ export class AgyActivityRefresher {
               if (onAccountUpdated) await onAccountUpdated(fresh.acc, res);
             } else {
               const status = res?.status || "error";
-              const backoffSecs = this._recordFailure(fresh.acc.id, status, this.now());
+              const backoffSecs = this._recordFailure(fresh.acc.id, status, this.now(), fresh.activityTs);
               this.log(`agy activity refresh ${status} id=${fresh.acc.id} backoff=${backoffSecs}s err=${res?.error || ""}`);
               if (status === "cooldown") {
                 circuitBroken = true;
@@ -260,7 +416,7 @@ export class AgyActivityRefresher {
               }
             }
           } catch (err) {
-            const backoffSecs = this._recordFailure(fresh.acc.id, err?.quotaStatus || "error", this.now());
+            const backoffSecs = this._recordFailure(fresh.acc.id, err?.quotaStatus || "error", this.now(), fresh.activityTs);
             this.log(`agy activity refresh error id=${fresh.acc.id} backoff=${backoffSecs}s err=${err?.message || err}`);
           } finally {
             this.inFlightAccountId = null;
@@ -269,6 +425,7 @@ export class AgyActivityRefresher {
         return { updated, skippedBusy: false, circuitBroken };
       } finally {
         this.batchRunning = false;
+        this.pendingCount = Math.max(0, this.pendingCount - 1);
       }
     };
 

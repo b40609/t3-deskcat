@@ -111,7 +111,11 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     cmd.includes("disposition") ||
     cmd === "get_snapshot" ||
     cmd === "refresh_now" ||
-    cmd === "refresh_official_agy_quota"
+    cmd === "rescan_accounts" ||
+    cmd === "update_settings" ||
+    cmd === "clear_custom_images" ||
+    cmd === "refresh_official_agy_quota" ||
+    cmd === "logout_agy_profile"
   ) {
     const token = getActionToken();
     if (token) headers["X-DeskCat-Action-Token"] = token;

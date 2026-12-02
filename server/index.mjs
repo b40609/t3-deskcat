@@ -1077,7 +1077,11 @@ const state = {
   loggedIds: "",
 };
 
-const agyRefresher = new AgyActivityRefresher({ now: nowSec, log: logLine });
+const agyRefresher = new AgyActivityRefresher({
+  now: nowSec,
+  log: logLine,
+  statePath: join(CONFIG_DIR, "agy-activity-state.json"),
+});
 
 function collectAgyActivityCandidates() {
   const now = nowSec();
@@ -2062,9 +2066,13 @@ async function handleInvoke(cmd, args, ctx = {}) {
     if (found.t3InstanceId && t3DisabledInstanceIds().has(found.t3InstanceId)) {
       throw Object.assign(new Error("T3 已停用這個實例，不查詢額度"), { code: 403 });
     }
-    const res = await agyRefresher.runSingleManual(accountId, () => probeAndSaveOfficialAgy(found, home));
+    const res = await agyRefresher.runSingleManual(
+      accountId,
+      () => probeAndSaveOfficialAgy(found, home),
+      { activityTs: recentActivityTs(found) },
+    );
     if (!res.ok) {
-      const code = res.status === "conflict" ? 409 : 503;
+      const code = res.status === "conflict" ? 409 : res.status === "cooldown" ? 429 : 503;
       throw Object.assign(new Error(res.error || "官方未回傳額度"), { code });
     }
     if (state.refreshPromise) {
@@ -2161,6 +2169,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
     const prevAutostart = Boolean(state.settings.launchAtStartup);
     const prevMobile = state.settings.mobileEnabled !== false;
     const prevPort = validPort(state.settings.mobilePort, currentPort);
+    const prevAgyRefreshSecs = normalizeAgyActiveRefreshSecs(state.settings.agyActiveRefreshSecs);
     const prevIgnored = new Set(Array.isArray(state.settings.ignoredAccounts) ? state.settings.ignoredAccounts : []);
     const merged = { ...state.settings, ...next };
     if (!isLoopback) {
@@ -2193,6 +2202,9 @@ async function handleInvoke(cmd, args, ctx = {}) {
         }, 60);
       } else if ((merged.mobileEnabled !== false) !== prevMobile) {
         syncTailscaleListener();
+      }
+      if (merged.agyActiveRefreshSecs > 0 && merged.agyActiveRefreshSecs !== prevAgyRefreshSecs) {
+        void triggerAgyActivityRefresh("scheduled").catch((e) => logLine(`agy activity refresh error: ${e.message}`));
       }
     }
     const nextIgnored = new Set(merged.ignoredAccounts);
@@ -2261,7 +2273,7 @@ async function handleRequest(req, res) {
       const out = await handleInvoke(cmd, args, { isLoopback: isLoopbackIp(peer), headers: req.headers });
       return send(res, 200, "application/json; charset=utf-8", JSON.stringify(out));
     } catch (err) {
-      const code = [400, 403, 409, 503].includes(err.code) ? err.code : 500;
+      const code = [400, 403, 409, 429, 503].includes(err.code) ? err.code : 500;
       return send(res, code, "text/plain; charset=utf-8", err.message || "internal error");
     }
   }
