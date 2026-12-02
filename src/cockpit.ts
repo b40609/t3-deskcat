@@ -981,7 +981,8 @@ function renderOverviewPane() {
                 const value = typeof pct === "number" && Number.isFinite(pct) ? pct + "%" : "未知";
                 return reset ? value + "（重置 " + fmtShortTime(reset) + "）" : value;
               };
-              return `<div class="row-sub">${esc(label)} · ${esc(state)} · 5 小時 ${esc(windowText(bucket.five_hour_remaining_pct, bucket.five_hour_resets_at))} · 週 ${esc(windowText(bucket.weekly_remaining_pct, bucket.weekly_resets_at))}</div>`;
+              const observationLabel = denied ? "上次觀測剩餘" : "剩餘";
+              return `<div class="row-sub">${esc(label)} · ${esc(state)} · ${observationLabel} · 5 小時 ${esc(windowText(bucket.five_hour_remaining_pct, bucket.five_hour_resets_at))} · 週 ${esc(windowText(bucket.weekly_remaining_pct, bucket.weekly_resets_at))}</div>`;
             });
             return `<li class="data-row"><div class="row-main"><div class="row-title-line"><span class="pill mono">agy</span><span class="row-title mono">${esc(a.instance || "default")}</span></div>
               ${rejectionNote ? `<div class="row-sub">${esc(rejectionNote)}</div>` : ""}

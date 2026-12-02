@@ -375,7 +375,7 @@ let failed = false;
   }));
   report.checks.desktopOverview = overviewMetrics;
   const evidence = await page.locator("body").innerText();
-  report.checks.quotaEvidence = ["T3 用量拒絕紀錄", "gemini-4-carbon", "耗盡視窗待確認", "來源 deskcat"].every((s) => evidence.includes(s));
+  report.checks.quotaEvidence = ["T3 用量拒絕紀錄", "gemini-4-carbon", "耗盡視窗待確認", "來源 deskcat", "Gemini · 供應商拒絕 · 上次觀測剩餘"].every((s) => evidence.includes(s));
   if (!report.checks.quotaEvidence) failed = true;
   if (overviewMetrics.overflowX > 0 || overviewMetrics.projectCount !== 3 || overviewMetrics.specCallouts !== 1 || !overviewMetrics.unavailReasonShown) {
     failed = true;
