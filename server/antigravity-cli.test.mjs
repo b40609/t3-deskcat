@@ -488,7 +488,7 @@ test("isolated profileHome enforces fail-closed canary before probing real profi
           skipVersionCache: true,
           skipCanaryCache: true,
           dryRun: true,
-          nowMs: 205_000,
+          nowMs: 202_000,
         }),
       /剛開啟過/,
     );

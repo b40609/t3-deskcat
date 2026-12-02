@@ -24,5 +24,6 @@ if ([string]::IsNullOrWhiteSpace($exe) -or -not (Test-Path -LiteralPath $exe)) {
 }
 
 Write-Host ""
-Write-Host "完成後可按任意鍵關閉此視窗..." -ForegroundColor Green
-$null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+try {
+    $null = Read-Host "完成後請按 Enter 鍵關閉此視窗"
+} catch {}

@@ -29,7 +29,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 const PROBE_TIMEOUT_MS = 30_000;
 const VERSION_TIMEOUT_MS = 5_000;
 const PIPE_DRAIN_TIMEOUT_MS = 2_000;
-const LOGIN_LAUNCH_COOLDOWN_MS = 30_000;
+const LOGIN_LAUNCH_COOLDOWN_MS = 5_000;
 const MAX_OUTPUT_BYTES = 512 * 1024;
 const MIN_VALID_RESET_TS = 946_684_800; // 2000-01-01T00:00:00Z
 const LOGIN_SCRIPT_PATH = resolve(import.meta.dirname, "..", "scripts", "agy-login.ps1");
@@ -973,17 +973,17 @@ export async function launchAgyProfileLogin(accountId, displayName, env = proces
   }
 
   if (process.platform === "win32") {
-    // Launch visible console directly via signed conhost.exe + static scripts/agy-login.ps1
-    // (no -WindowStyle Hidden, no -EncodedCommand, no -ExecutionPolicy Bypass, no cmd.exe).
-    const conhost = join(env.SystemRoot || env.WINDIR || "C:\\Windows", "System32", "conhost.exe");
+    // Use `cmd.exe /c start` (without detached DETACHED_PROCESS) so a foreground visible console
+    // always pops up even when Node itself runs under `conhost.exe --headless -WindowStyle Hidden`.
+    // Arguments are strictly static (no user input, no -EncodedCommand, no -WindowStyle Hidden);
+    // all dynamic values travel exclusively via environment variables.
     const spawnArgs = existsSync(LOGIN_SCRIPT_PATH)
-      ? ["powershell.exe", "-NoProfile", "-File", LOGIN_SCRIPT_PATH]
-      : [exe, "-p", "/usage"];
-    const launcher = spawn(conhost, spawnArgs, {
+      ? ["/c", "start", "T3 DeskCat agy", "powershell.exe", "-NoProfile", "-File", LOGIN_SCRIPT_PATH]
+      : ["/c", "start", "T3 DeskCat agy", exe, "-p", "/usage"];
+    const launcher = spawn("cmd.exe", spawnArgs, {
       cwd: pHome || home,
       env: childEnv,
-      detached: true,
-      windowsHide: false,
+      windowsHide: true,
       stdio: "ignore",
     });
     launcher.unref();
