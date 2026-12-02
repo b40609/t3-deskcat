@@ -181,7 +181,9 @@ const COCKPIT_V21 = {
       accounts: [
         { instance: "cl_a", provider: "claude", used_pct: 22, resets_at: "2026-12-06T04:00:00Z" },
         { instance: "codex_main", provider: "codex", used_pct: 14, resets_at: "2026-12-07T00:00:00Z" },
-        { instance: "ag_main", provider: "agy", used_pct: 63, resets_at: "2026-12-03T01:00:00Z" },
+        { instance: "ag_main", provider: "agy", used_pct: null, source: "deskcat", observed_at: "2026-12-02T10:52:00Z",
+          rejection: { at: "2026-12-02T14:34:48Z", bucket: "gemini", active: true, model: "gemini-4-carbon", source: "t3_failure" },
+          buckets: { gemini: { stale: true, weekly_remaining_pct: 54, quota_state: "known_exhausted" } } },
       ],
     },
   },
@@ -284,6 +286,9 @@ async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=
 
   await page.route(`${ORIGIN}/**`, async (route) => {
     const url = new URL(route.request().url());
+    if (url.pathname === "/manifest.webmanifest") {
+      return route.fulfill({ contentType: "application/manifest+json", body: JSON.stringify({ name: "DeskCat", start_url: "/panel.html" }) });
+    }
     if (url.pathname.startsWith("/api/invoke/")) {
       const cmd = url.pathname.slice("/api/invoke/".length);
       const payload = route.request().postDataJSON?.() ?? {};
@@ -369,6 +374,9 @@ let failed = false;
     unavailReasonShown: document.body.textContent?.includes("尚未建立 specs 目錄") ?? false,
   }));
   report.checks.desktopOverview = overviewMetrics;
+  const evidence = await page.locator("body").innerText();
+  report.checks.quotaEvidence = ["T3 用量拒絕紀錄", "gemini-4-carbon", "耗盡視窗待確認", "來源 deskcat", "Gemini · 供應商拒絕 · 上次觀測剩餘"].every((s) => evidence.includes(s));
+  if (!report.checks.quotaEvidence) failed = true;
   if (overviewMetrics.overflowX > 0 || overviewMetrics.projectCount !== 3 || overviewMetrics.specCallouts !== 1 || !overviewMetrics.unavailReasonShown) {
     failed = true;
   }
@@ -490,6 +498,29 @@ let failed = false;
   report.shots.push(shotPhoneMem);
 
   report.checks.phoneWebKit = { ...mobileMetrics, errors };
+  // Hold the first settings response until both taps have been delivered.
+  let releaseSettings;
+  const gate = new Promise((resolve) => { releaseSettings = resolve; });
+  await page.route("**/api/invoke/get_settings", async (route) => {
+    await gate;
+    await route.fulfill({ json: { language: "zh-TW" } });
+  });
+  const periods = [];
+  await page.route("**/api/invoke/usage_report", async (route) => {
+    periods.push(route.request().postDataJSON().period);
+    await route.fulfill({ json: { slot: "day", from: 0, to: 0, models: [], rows: [] } });
+  });
+  await page.goto(ORIGIN + "/analytics.html", { waitUntil: "domcontentloaded" });
+  await page.locator('#seg-metric [data-v="tokens"]').tap();
+  await page.locator('#seg-period [data-v="month"]').tap();
+  releaseSettings();
+  await page.locator("#kpis > *").first().waitFor();
+  report.checks.analyticsEarlyTaps = {
+    metric: await page.locator("#seg-metric .active").getAttribute("data-v"),
+    period: await page.locator("#seg-period .active").getAttribute("data-v"),
+    requested: periods,
+  };
+  if (report.checks.analyticsEarlyTaps.metric !== "tokens" || report.checks.analyticsEarlyTaps.period !== "month" || periods[0] !== "month") failed = true;
   if (
     errors.length > 0 ||
     mobileMetrics.overflowX > 0 ||

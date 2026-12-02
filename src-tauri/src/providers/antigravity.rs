@@ -11,9 +11,10 @@
 //!
 //! Since T3 Code PR #43026 (merged 2026-11-25) T3 no longer reads Antigravity limits at all
 //! (Google said calling its internal APIs can get an account flagged; limits may return
-//! once Antigravity exposes them over ACP). So an instance without `usageLimits.windows`, or
-//! whose last check is older than `MAX_CACHE_AGE_SECS`, is reported as `idle` with that
-//! note, never as 0% or 100%. The parser stays so limits show up again if T3 resumes.
+//! once Antigravity exposes them over ACP). So an instance without `usageLimits.windows` is
+//! reported as `idle` with that note, never as 0% or 100%. Recorded windows are observations:
+//! older than `MAX_CACHE_AGE_SECS` or past a reset they stay as `stale` history with their
+//! observation time, never rolled over to 100%. The parser stays so limits show up again if T3 resumes.
 
 use crate::models::{AccountQuota, ProviderKind, QuotaWindow};
 use crate::providers::FetchOutcome;
@@ -61,7 +62,7 @@ pub(crate) fn cache_has_fresh_limits(cache_path: &Path, now: i64) -> bool {
     if checked_at.is_some_and(|ts| now - ts > MAX_CACHE_AGE_SECS) {
         return false;
     }
-    let (primary, extra) = parse_t3_windows(&limits, now);
+    let (primary, extra) = parse_t3_windows(&limits);
     !primary.is_empty() || !extra.is_empty()
 }
 
@@ -100,7 +101,7 @@ pub(crate) fn read_t3_observation(path: &Path, id: &str, name: &str, now: i64) -
         return None;
     }
     // This is an observation, so preserve the recorded value across window resets.
-    let (primary, extra) = parse_t3_windows(&limits, 0);
+    let (primary, extra) = parse_t3_windows(&limits);
     let basis = if primary.is_empty() { &extra } else { &primary };
     let effective_remaining = basis.iter().map(|w| w.remaining_percent).min()?;
     let stale = limits.get("incomplete").and_then(Value::as_bool) == Some(true)
@@ -138,33 +139,42 @@ fn no_cache_message(detail: Option<&str>) -> String {
 /// Converts T3's `usageLimits` (`{ checkedAt, windows: [{ id, usedPercent, resetsAt }], unavailable }`)
 /// into DeskCat windows. Known ids: `gemini-5h` / `gemini-weekly` (Gemini Models),
 /// `3p-5h` / `3p-weekly` (Claude & GPT), `gemini-argon-*` (Argon).
+///
+/// Values are observations: `updated_at` is `checkedAt`; a window past its reset or a check older
+/// than a day keeps its recorded value and becomes `stale` (history / pending update), never 100%.
+/// Windows without an observation time cannot be dated and are not shown.
 pub(crate) fn quota_from_usage_limits(id: String, name: String, limits: &Value, now: i64) -> AccountQuota {
     let checked_at = limits
         .get("checkedAt")
         .and_then(Value::as_str)
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|d| d.timestamp());
-    if let Some(ts) = checked_at.filter(|&ts| now - ts > MAX_CACHE_AGE_SECS) {
-        let day = chrono::DateTime::from_timestamp(ts, 0)
-            .map(|d| d.format("%Y-%m-%d").to_string())
-            .unwrap_or_default();
-        let detail = crate::tr!("最後一筆快取是 {day}，已過期", day = day);
-        return error_account(id, name, ts, "idle", no_cache_message(Some(&detail)));
-    }
-    let (primary, extra) = parse_t3_windows(limits, now);
+    let (primary, extra) = parse_t3_windows(limits);
+    let unavailable = limits
+        .get("unavailable")
+        .and_then(|u| u.get("message"))
+        .and_then(Value::as_str);
     if primary.is_empty() && extra.is_empty() {
-        let detail = limits
-            .get("unavailable")
-            .and_then(|u| u.get("message"))
-            .and_then(Value::as_str);
-        return error_account(id, name, checked_at.unwrap_or(now), "idle", no_cache_message(detail));
+        if let Some(ts) = checked_at.filter(|&ts| now - ts > MAX_CACHE_AGE_SECS) {
+            let day = chrono::DateTime::from_timestamp(ts, 0)
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            let detail = crate::tr!("最後一筆快取是 {day}，已過期", day = day);
+            return error_account(id, name, ts, "idle", no_cache_message(Some(&detail)));
+        }
+        return error_account(id, name, checked_at.unwrap_or(now), "idle", no_cache_message(unavailable));
     }
+    let Some(updated_at) = checked_at.filter(|&ts| ts <= now + 60) else {
+        return error_account(id, name, now, "idle", no_cache_message(unavailable));
+    };
     let effective = primary
         .iter()
         .map(|w| w.remaining_percent)
         .min()
         .or_else(|| extra.iter().map(|w| w.remaining_percent).min())
         .unwrap_or(0);
+    let stale = now - updated_at > MAX_CACHE_AGE_SECS
+        || primary.iter().chain(&extra).any(|w| w.reset_at.is_some_and(|reset| reset <= now));
     AccountQuota {
         id,
         provider: ProviderKind::Antigravity,
@@ -173,13 +183,15 @@ pub(crate) fn quota_from_usage_limits(id: String, name: String, limits: &Value, 
         effective_remaining: effective,
         primary_windows: primary,
         extra_windows: extra,
-        status: "ok".to_string(),
-        error: None,
-        updated_at: checked_at.unwrap_or(now),
+        status: if stale { "stale" } else { "ok" }.to_string(),
+        error: stale.then(|| crate::tr!("顯示上次記錄的額度")),
+        updated_at,
     }
 }
 
-pub(crate) fn parse_t3_windows(limits: &Value, now: i64) -> (Vec<QuotaWindow>, Vec<QuotaWindow>) {
+/// Parses T3 windows as recorded observations: reset times are kept even when already past
+/// (callers mark those windows stale); the value is never rolled over to a guessed 100%.
+pub(crate) fn parse_t3_windows(limits: &Value) -> (Vec<QuotaWindow>, Vec<QuotaWindow>) {
     let mut gemini_5h: Option<QuotaWindow> = None;
     let mut gemini_wk: Option<QuotaWindow> = None;
     let mut extras: Vec<QuotaWindow> = Vec::new();
@@ -203,18 +215,13 @@ pub(crate) fn parse_t3_windows(limits: &Value, now: i64) -> (Vec<QuotaWindow>, V
         if !is_weekly && !is_5h {
             continue;
         }
-        let mut remaining = (100.0 - used).round().clamp(0.0, 100.0) as i32;
-        let mut reset_at = w
+        let remaining = (100.0 - used).round().clamp(0.0, 100.0) as i32;
+        let reset_at = w
             .get("resetsAt")
             .and_then(Value::as_str)
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|d| d.timestamp())
             .filter(|&ts| ts >= MIN_VALID_RESET_TS);
-        // The cached window already rolled over: its usage restarted from zero.
-        if matches!(reset_at, Some(ts) if ts <= now) {
-            remaining = 100;
-            reset_at = None;
-        }
         let win_tag = if is_weekly { "Wk" } else { "5h" };
         let window = |label: String| QuotaWindow {
             id: Some(raw_id.to_string()),
@@ -478,10 +485,11 @@ mod tests {
     }
 
     #[test]
-    fn t3_cache_missing_fields_are_skipped_and_rolled_windows_reset() {
+    fn t3_cache_missing_fields_are_skipped_and_passed_resets_stay_history() {
         let now = ts("2026-12-01T00:00:00Z");
         let raw = json!({
             "usageLimits": {
+                "checkedAt": "2026-11-30T23:00:00Z",
                 "windows": [
                     { "id": "gemini-5h" },
                     { "usedPercent": 40 },
@@ -493,14 +501,38 @@ mod tests {
         })
         .to_string();
         let q = quota_from_cache_text("ag:a".into(), "A".into(), Some(&raw), now);
-        assert_eq!(q.status, "ok");
-        // gemini-weekly's reset is in the past -> window rolled over.
+        // gemini-weekly's reset is in the past -> recorded value kept, account is history.
+        assert_eq!(q.status, "stale");
+        assert_eq!(q.error.as_deref(), Some("顯示上次記錄的額度"));
         assert_eq!(q.primary_windows.len(), 1);
-        assert_eq!((q.primary_windows[0].label.as_str(), q.primary_windows[0].remaining_percent, q.primary_windows[0].reset_at), ("Wk", 100, None));
+        assert_eq!(
+            (q.primary_windows[0].label.as_str(), q.primary_windows[0].remaining_percent, q.primary_windows[0].reset_at),
+            ("Wk", 70, Some(ts("2026-11-28T16:17:21Z")))
+        );
+        assert_eq!(q.effective_remaining, 70);
         // Over-100% usage clamps to 0; epoch-zero reset is dropped.
         assert_eq!((q.extra_windows[0].remaining_percent, q.extra_windows[0].reset_at), (0, None));
-        // No checkedAt -> now.
-        assert_eq!(q.updated_at, now);
+        assert_eq!(q.updated_at, ts("2026-11-30T23:00:00Z"));
+    }
+
+    #[test]
+    fn regression_t3_cache_never_invents_full_windows_or_undated_numbers() {
+        let now = ts("2026-12-01T00:00:00Z");
+        let windows = json!([{ "id": "gemini-5h", "usedPercent": 60, "resetsAt": "2026-11-30T22:00:00Z" }]);
+        let dated = json!({ "usageLimits": { "checkedAt": "2026-11-30T20:00:00Z", "windows": windows } }).to_string();
+        let q = quota_from_cache_text("ag:a".into(), "A".into(), Some(&dated), now);
+        assert_eq!(q.status, "stale");
+        assert_eq!(q.primary_windows[0].remaining_percent, 40);
+        assert_eq!(q.primary_windows[0].reset_at, Some(ts("2026-11-30T22:00:00Z")));
+        assert!(q.primary_windows.iter().chain(&q.extra_windows).all(|w| w.remaining_percent != 100));
+        for raw in [
+            json!({ "usageLimits": { "windows": windows } }).to_string(),
+            json!({ "usageLimits": { "checkedAt": "2026-12-02T00:00:00Z", "windows": windows } }).to_string(),
+        ] {
+            let undated = quota_from_cache_text("ag:a".into(), "A".into(), Some(&raw), now);
+            assert_eq!(undated.status, "idle");
+            assert!(undated.primary_windows.is_empty());
+        }
     }
 
     #[test]
@@ -550,15 +582,15 @@ mod tests {
     }
 
     #[test]
-    fn t3_cache_older_than_a_day_is_idle_history() {
+    fn t3_cache_older_than_a_day_is_stale_history_with_source_time() {
         let raw = json!({ "usageLimits": { "checkedAt": "2026-11-23T01:31:50Z",
             "windows": [{ "id": "gemini-weekly", "usedPercent": 11.5, "resetsAt": "2026-11-28T16:17:21Z" }] } })
         .to_string();
         let q = quota_from_cache_text("ag:a".into(), "A".into(), Some(&raw), ts("2026-12-01T00:00:00Z"));
-        assert_eq!(q.status, "idle");
-        assert!(q.primary_windows.is_empty() && q.extra_windows.is_empty());
+        assert_eq!(q.status, "stale");
         assert_eq!(q.updated_at, ts("2026-11-23T01:31:50Z"));
-        assert!(q.error.unwrap().contains("2026-11-23"));
+        assert_eq!(q.primary_windows[0].remaining_percent, 89);
+        assert_eq!(q.primary_windows[0].reset_at, Some(ts("2026-11-28T16:17:21Z")));
     }
 
     #[tokio::test]
@@ -566,9 +598,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("deskcat-t3cache-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("antigravity_x.json");
-        std::fs::write(&path, json!({ "usageLimits": { "windows": [{ "id": "gemini-5h", "usedPercent": 25 }] } }).to_string()).unwrap();
+        let checked = chrono::Utc::now().to_rfc3339();
+        std::fs::write(&path, json!({ "usageLimits": { "checkedAt": checked, "windows": [{ "id": "gemini-5h", "usedPercent": 25 }] } }).to_string()).unwrap();
         let out = fetch_antigravity_quota("ag:x".into(), "X".into(), &path).await;
         assert!(!out.network_hit);
+        assert_eq!(out.quota.status, "ok");
         assert_eq!(out.quota.primary_windows[0].remaining_percent, 75);
         let now = ts("2026-12-01T00:00:00Z");
         let incomplete = json!({ "usageLimits": {

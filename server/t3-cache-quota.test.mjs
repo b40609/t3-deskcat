@@ -66,6 +66,7 @@ test("missing fields are skipped, not guessed", () => {
     "X",
     {
       usageLimits: {
+        checkedAt: "2026-11-30T23:00:00Z",
         windows: [
           { id: "gemini-weekly" }, // no usedPercent
           { usedPercent: 10 }, // no id
@@ -78,12 +79,38 @@ test("missing fields are skipped, not guessed", () => {
   );
   assert.equal(q.status, "ok");
   assert.deepEqual(q.primaryWindows.map((w) => [w.label, w.remainingPercent, w.resetAt]), [["5h", 0, null]]);
-  assert.equal(q.updatedAt, NOW, "no checkedAt -> now");
+  assert.equal(q.updatedAt, Date.parse("2026-11-30T23:00:00Z") / 1000, "updatedAt = checkedAt");
 });
 
-test("window whose reset already passed counts as reset", () => {
-  const q = buildT3CacheQuota("ag:x", "X", { usageLimits: { windows: [{ id: "gemini-weekly", usedPercent: 90, resetsAt: "2026-11-28T00:00:00Z" }] } }, NOW);
-  assert.deepEqual(q.primaryWindows.map((w) => [w.remainingPercent, w.resetAt]), [[100, null]]);
+test("windows without an observation time are not shown as a quota", () => {
+  const doc = { usageLimits: { windows: [{ id: "gemini-5h", usedPercent: 40, resetsAt: "2026-12-01T03:00:00Z" }] } };
+  for (const lim of [doc.usageLimits, { ...doc.usageLimits, checkedAt: "2026-12-02T00:00:00Z" }]) {
+    const q = buildT3CacheQuota("ag:x", "X", { usageLimits: lim }, NOW);
+    assert.equal(q.status, "idle");
+    assert.deepEqual(q.primaryWindows, []);
+  }
+});
+
+test("regression: a passed reset keeps the recorded value as history, never a guessed 100%", () => {
+  const q = buildT3CacheQuota(
+    "ag:x",
+    "X",
+    { usageLimits: { checkedAt: "2026-11-30T20:00:00Z", windows: [
+      { id: "gemini-5h", usedPercent: 60, resetsAt: "2026-11-30T22:00:00Z" },
+      { id: "gemini-weekly", usedPercent: 90, resetsAt: "2026-12-05T00:00:00Z" },
+    ] } },
+    NOW,
+  );
+  assert.equal(q.status, "stale");
+  assert.equal(q.error, "顯示上次記錄的額度");
+  assert.equal(q.quotaSource, "t3_cache");
+  assert.equal(q.updatedAt, Date.parse("2026-11-30T20:00:00Z") / 1000, "observation time kept");
+  assert.deepEqual(
+    q.primaryWindows.map((w) => [w.label, w.remainingPercent, w.resetAt]),
+    [["5h", 40, Date.parse("2026-11-30T22:00:00Z") / 1000], ["Wk", 10, Date.parse("2026-12-05T00:00:00Z") / 1000]],
+  );
+  assert.equal(q.effectiveRemaining, 10);
+  assert.equal(q.primaryWindows.some((w) => w.remainingPercent === 100), false);
 });
 
 test("empty / unavailable / missing cache is idle, never 0% or 100%", () => {
@@ -109,7 +136,9 @@ test("fetchAntigravityQuota reads the cache file only, with no network", async (
   const dir = mkdtempSync(join(tmpdir(), "deskcat-t3cache-"));
   try {
     const cachePath = join(dir, "antigravity_x.json");
-    const freshDoc = { ...FULL, usageLimits: { ...FULL.usageLimits, checkedAt: new Date().toISOString() } };
+    const later = new Date(Date.now() + 3 * 3600 * 1000).toISOString(); // fixture resets must lie ahead of the real clock
+    const freshDoc = { ...FULL, usageLimits: { ...FULL.usageLimits, checkedAt: new Date().toISOString(),
+      windows: FULL.usageLimits.windows.map((w) => (w.resetsAt ? { ...w, resetsAt: later } : w)) } };
     writeFileSync(cachePath, JSON.stringify(freshDoc));
     const out = await fetchAntigravityQuota({ id: "ag:x", name: "X", cachePath });
     assert.equal(out.networkHit, false);
@@ -128,12 +157,10 @@ test("fetchAntigravityQuota reads the cache file only, with no network", async (
   }
 });
 
-test("cached limits older than a day are history, reported idle with the last check date", () => {
+test("cached limits older than a day stay history (stale) with their source time", () => {
   const doc = { usageLimits: { checkedAt: "2026-11-23T01:31:50Z", windows: [{ id: "gemini-weekly", usedPercent: 11.5, resetsAt: "2026-11-28T16:17:21Z" }] } };
   const q = buildT3CacheQuota("ag:old", "Old", doc, Date.parse("2026-12-01T00:00:00Z") / 1000);
-  assert.equal(q.status, "idle");
-  assert.equal(q.primaryWindows.length + q.extraWindows.length, 0);
+  assert.equal(q.status, "stale");
   assert.equal(q.updatedAt, Date.parse("2026-11-23T01:31:50Z") / 1000);
-  assert.match(q.error, /2026-11-23/);
-  assert.ok(q.error.startsWith(AG_NO_CACHE_MSG));
+  assert.deepEqual(q.primaryWindows.map((w) => [w.remainingPercent, w.resetAt]), [[89, Date.parse("2026-11-28T16:17:21Z") / 1000]]);
 });

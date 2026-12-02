@@ -96,6 +96,7 @@ h1 { font-size: 32px; font-weight: 700; letter-spacing: 0.2px; }
 .bar { height: 6px; border-radius: 3px; background: var(--fill); margin-top: 6px; overflow: hidden; }
 .bar span { display: block; height: 100%; border-radius: 3px; }
 .b-good { background: var(--green); } .b-warn { background: var(--orange); } .b-bad { background: var(--red); } .b-used { background: var(--blue); }
+.b-hist { background: var(--label-3); } .wl i.hist { color: var(--label-3); }
 .note { font-size: 12px; color: var(--label-3); margin-top: 6px; }
 .note.warn { color: var(--orange); }
 .notice { margin: 0 0 10px; padding: 10px 14px; border-radius: 14px; font-size: 14px; background: color-mix(in srgb, var(--orange) 16%, transparent); }
@@ -206,6 +207,13 @@ function relReset(resetAt) {
   return `${Math.max(1, m)}分後重設`;
 }
 
+// Antigravity windows are observations: past a reset = pending update; on an outdated account = history.
+function agyObs(a, w) {
+  if (a.provider !== "antigravity") return null;
+  if (w.resetAt && w.resetAt <= nowSec()) return "pending";
+  return a.status === "ok" ? null : "history";
+}
+
 function accountHtml(a) {
   const idle = a.status === "idle";
   const idleWithData = idle && a.windows.length > 0;
@@ -229,12 +237,16 @@ function accountHtml(a) {
     body = all.length ? `<div class="wins">${all.map((w) => {
       const rem = Math.max(0, Math.min(100, w.remainingPercent));
       const t = tone(rem), val = used ? 100 - rem : rem;
-      const cls = used && t !== "bad" ? "used" : t;
+      const obs = agyObs(a, w);
+      const cls = obs ? "hist" : used && t !== "bad" ? "used" : t;
       const mark = fi && a.forecast.label === w.label ? ` <span class="${fi.lv}">⚠</span>` : "";
-      return `<div class="wrow"><div class="wl"><b>${esc(windowName(w.label, a.provider))}${mark}</b><span>${w.resetAt ? esc(relReset(w.resetAt)) : ""}</span><i>${used ? "用 " : "剩 "}${val}%</i></div>
-        <div class="bar"><span class="b-${cls}" style="width:${val}%"></span></div></div>`;
+      const reset = obs === "pending" ? "已過重置" : w.resetAt ? relReset(w.resetAt) : "";
+      const shown = obs === "pending" ? "待更新" : `${obs === "history" ? "歷史 " : ""}${used ? "用 " : "剩 "}${val}%`;
+      return `<div class="wrow${obs ? ` obs-${obs}` : ""}"><div class="wl"><b>${esc(windowName(w.label, a.provider))}${mark}</b><span>${esc(reset)}</span><i${obs ? ` class="hist"` : ""}>${shown}</i></div>
+        <div class="bar"><span class="b-${cls}" style="width:${obs === "pending" ? 0 : val}%"></span></div></div>`;
     }).join("")}</div>` : `<div class="status cool">沒有用量資料</div>`;
     if (expiredLastKnown) body += `<div class="note warn">憑證過期 · 上次額度</div>`;
+    else if (a.provider === "antigravity" && a.status === "stale") body += `<div class="note warn">歷史觀測 · ${age(a.updatedAt)}</div>`;
     else if (a.status === "stale" && nowSec() - a.updatedAt >= 600) body += `<div class="note">${age(a.updatedAt)}</div>`;
   }
   const titleAttr = idleWithData ? ` title="${esc(`${a.name} · ${age(a.updatedAt)}`)}"` : "";

@@ -58,7 +58,7 @@ export function readAntigravityObservation(configDir, id, name, now) {
     const { usageLimits } = JSON.parse(readFileSync(path, "utf8"));
     const updatedAt = Date.parse(usageLimits?.checkedAt) / 1000;
     if (!Number.isFinite(updatedAt) || updatedAt > now + 60) return null;
-    const { primary, extras } = parseT3UsageWindows(usageLimits.windows, now, { assumeReset: false });
+    const { primary, extras } = parseT3UsageWindows(usageLimits.windows);
     const windows = [...primary, ...extras];
     if (!windows.length) return null;
     const stale = usageLimits.incomplete === true || now - updatedAt > AG_MAX_CACHE_AGE_SECS ||
@@ -77,4 +77,21 @@ export function readAntigravityObservation(configDir, id, name, now) {
 export function historicalAntigravityQuota(quota, name) {
   if (!quota?.primaryWindows?.length && !quota?.extraWindows?.length) return null;
   return { ...quota, name, status: "stale", error: "顯示上次記錄的額度", quotaSource: quota.quotaSource ?? "deskcat_history" };
+}
+
+/** True when an Antigravity observation is older than a day or any window already passed its reset. */
+export function antigravityOutdated(quota, now) {
+  const windows = [...(quota?.primaryWindows ?? []), ...(quota?.extraWindows ?? [])];
+  return now - (quota?.updatedAt ?? 0) > AG_MAX_CACHE_AGE_SECS ||
+    windows.some((window) => window.resetAt != null && window.resetAt <= now);
+}
+
+/**
+ * Cached-view rule for Antigravity (replaces the generic "passed reset -> 100%" rule):
+ * values, reset times, source and observation time stay as recorded; an outdated "ok" view
+ * becomes "stale" so every window reads as history / pending update.
+ */
+export function antigravityCachedView(quota, now) {
+  if (quota.status !== "ok" || !antigravityOutdated(quota, now)) return quota;
+  return { ...quota, status: "stale", error: "顯示上次記錄的額度" };
 }
