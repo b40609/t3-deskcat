@@ -15,6 +15,7 @@ export default defineConfig({
         panel: resolve(__dirname, "panel.html"),
         bubble: resolve(__dirname, "bubble.html"),
         analytics: resolve(__dirname, "analytics.html"),
+        cockpit: resolve(__dirname, "cockpit.html"),
       },
     },
   },

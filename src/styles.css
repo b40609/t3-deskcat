@@ -4590,6 +4590,11 @@ html.remote .scroll {
   cursor: pointer;
 }
 
+.wr-toggle > span:first-of-type {
+  flex: none;
+  white-space: nowrap;
+}
+
 .wr-chev {
   width: 12px;
   height: 12px;
@@ -4616,8 +4621,17 @@ html.remote .scroll {
   font-variant-numeric: tabular-nums;
 }
 
+.wr-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
 .wr-refresh,
-.wr-open {
+.wr-cockpit,
+.wr-open,
+.wr-launch {
   flex: none;
   border: 1px solid var(--stroke);
   border-radius: 999px;
@@ -4631,10 +4645,21 @@ html.remote .scroll {
   cursor: pointer;
 }
 
+.wr-launch {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--stroke));
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
 .wr-refresh:hover,
+.wr-cockpit:hover,
 .wr-open:hover {
   background: var(--fill-strong);
   color: var(--label);
+}
+
+.wr-launch:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
 .wr-refresh:disabled {
@@ -4643,7 +4668,9 @@ html.remote .scroll {
 }
 
 .wr-refresh:focus-visible,
+.wr-cockpit:focus-visible,
 .wr-open:focus-visible,
+.wr-launch:focus-visible,
 .wr-toggle:focus-visible {
   outline: 2px solid var(--focus-ring, var(--accent));
   outline-offset: 2px;
@@ -4699,6 +4726,11 @@ html.remote .scroll {
 
 .wr-sick .wr-dot {
   background: var(--bad);
+}
+
+.wr-spec .wr-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .wr-main {

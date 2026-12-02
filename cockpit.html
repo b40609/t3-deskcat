@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-TW">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark light" />
+    <title>OmniKit 指揮中心</title>
+    <link rel="stylesheet" href="/src/cockpit.css" />
+  </head>
+  <body>
+    <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+      <symbol id="i-radar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 12l6.3-6.3"/></symbol>
+      <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5z"/><path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20"/></symbol>
+      <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3l9 4.5-9 4.5-9-4.5z"/><path d="M3 12l9 4.5 9-4.5"/><path d="M3 16.5l9 4.5 9-4.5"/></symbol>
+      <symbol id="i-route" viewBox="0 0 24 24"><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18h4a3.5 3.5 0 0 0 0-7h-1a3.5 3.5 0 0 1 0-7h4"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3.5v5.5c0 5-3.4 8.3-8 9.8-4.6-1.5-8-4.8-8-9.8V6.5z"/><path d="M9 12.2l2.1 2.1 4.2-4.3"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5"/><path d="M20 4v4.5h-4.5"/></symbol>
+      <symbol id="i-launch" viewBox="0 0 24 24"><path d="M7 17L17 7"/><path d="M9 7h8v8"/></symbol>
+      <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 3h6l-1 6 4 4H6l4-4z"/><path d="M12 13v8"/></symbol>
+      <symbol id="i-cat" viewBox="0 0 24 24"><path d="M5 9V4l4 3h6l4-3v5a7 7 0 0 1-14 0z"/><circle cx="9.5" cy="11" r="1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="11" r="1" fill="currentColor" stroke="none"/><path d="M10.5 14c.9.8 2.1.8 3 0"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></symbol>
+      <symbol id="i-warn" viewBox="0 0 24 24"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.8-3.8"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+      <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 4l-8 8 8 8"/></symbol>
+    </svg>
+
+    <div class="cockpit-shell">
+      <header class="topbar">
+        <div class="brand-row">
+          <h1>OmniKit 指揮中心</h1>
+          <span id="contract-badge" class="pill">載入快照中…</span>
+          <span id="remote-badge" class="pill pill-warn" hidden>Tailscale 唯讀檢視</span>
+        </div>
+        <div class="topbar-actions">
+          <span id="generated-meta" class="meta-text"></span>
+          <a href="/panel.html" id="lnk-panel" class="btn btn-subtle" hidden>
+            <svg class="ic"><use href="#i-back" /></svg>
+            <span>額度抽屜</span>
+          </a>
+          <button type="button" id="btn-refresh-cockpit" class="btn btn-subtle">
+            <svg class="ic"><use href="#i-refresh" /></svg>
+            <span>刷新快照</span>
+          </button>
+        </div>
+      </header>
+
+      <div id="global-alert" class="banner" role="status" hidden></div>
+
+      <nav class="cockpit-tabs" role="tablist" aria-label="指揮中心核心分頁">
+        <button type="button" class="ctab active" role="tab" aria-selected="true" data-tab="overview">
+          <svg class="ic"><use href="#i-radar" /></svg>
+          <span>戰情與專案看板</span>
+          <span id="badge-overview" class="tab-count" hidden></span>
+        </button>
+        <button type="button" class="ctab" role="tab" aria-selected="false" data-tab="memory">
+          <svg class="ic"><use href="#i-book" /></svg>
+          <span>規則與記憶中樞</span>
+        </button>
+        <button type="button" class="ctab" role="tab" aria-selected="false" data-tab="workbench">
+          <svg class="ic"><use href="#i-layers" /></svg>
+          <span>工作台與啟動預算</span>
+        </button>
+        <button type="button" class="ctab" role="tab" aria-selected="false" data-tab="dispatch">
+          <svg class="ic"><use href="#i-route" /></svg>
+          <span>分派統計與自進化</span>
+        </button>
+        <button type="button" class="ctab" role="tab" aria-selected="false" data-tab="doctor">
+          <svg class="ic"><use href="#i-shield" /></svg>
+          <span>Doctor 與 DeskCat</span>
+          <span id="badge-doctor" class="tab-count" hidden></span>
+        </button>
+      </nav>
+
+      <main class="cockpit-main">
+        <!-- 1. 戰情與專案看板 -->
+        <section class="tab-pane" id="pane-overview" data-pane="overview" role="tabpanel">
+          <div id="overview-content" class="stack-lg"></div>
+        </section>
+
+        <!-- 2. 規則與記憶中樞 -->
+        <section class="tab-pane" id="pane-memory" data-pane="memory" role="tabpanel" hidden>
+          <div class="surface">
+            <div class="surface-head">
+              <h2>跨對話 × 跨模型記憶檢索（omnikit-mem）</h2>
+              <span class="meta-text">FTS5 中文 bigram + unicode61 · 零外部額度消耗</span>
+            </div>
+            <form id="mem-search-form" class="search-bar">
+              <select id="mem-project-select" class="ctrl-select" aria-label="篩選專案">
+                <option value="">全部專案（跨專案檢索）</option>
+              </select>
+              <div class="input-wrap">
+                <svg class="ic input-ic"><use href="#i-search" /></svg>
+                <input
+                  type="search"
+                  id="mem-query-input"
+                  class="ctrl-input"
+                  placeholder="輸入關鍵詞查定案、規格與報告（留空顯示該專案開場熱頭）"
+                  autocomplete="off"
+                />
+              </div>
+              <button type="submit" id="btn-mem-search" class="btn btn-primary">檢索記憶</button>
+            </form>
+            <div id="mem-results" class="mem-results"></div>
+          </div>
+          <div id="memory-governance" class="stack-lg"></div>
+        </section>
+
+        <!-- 3. 工作台與啟動預算 -->
+        <section class="tab-pane" id="pane-workbench" data-pane="workbench" role="tabpanel" hidden>
+          <div id="workbench-content" class="stack-lg"></div>
+        </section>
+
+        <!-- 4. 分派統計與自進化 -->
+        <section class="tab-pane" id="pane-dispatch" data-pane="dispatch" role="tabpanel" hidden>
+          <div id="dispatch-content" class="stack-lg"></div>
+        </section>
+
+        <!-- 5. Doctor 健檢與 DeskCat 模組 -->
+        <section class="tab-pane" id="pane-doctor" data-pane="doctor" role="tabpanel" hidden>
+          <div id="doctor-content" class="stack-lg"></div>
+        </section>
+      </main>
+    </div>
+
+    <!-- 右側滑出式派工抽屜（防誤觸：點擊暗幕不關閉表單） -->
+    <div id="launch-drawer" class="drawer-layer" hidden>
+      <div class="drawer-backdrop" id="drawer-backdrop" aria-hidden="true"></div>
+      <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+        <div class="drawer-head">
+          <h2 id="drawer-title">建立獨立 Worktree 並派工</h2>
+          <button type="button" id="btn-drawer-close" class="icon-btn" aria-label="關閉派工抽屜">
+            <svg class="ic"><use href="#i-close" /></svg>
+          </button>
+        </div>
+        <form id="launch-form" class="drawer-body">
+          <input type="hidden" id="launch-project-id" />
+          <input type="hidden" id="launch-spec-id" />
+          <input type="hidden" id="launch-next-ac" />
+
+          <div class="field">
+            <label for="launch-project-display">目標專案與本機倉庫</label>
+            <input type="text" id="launch-project-display" class="ctrl-input" readonly />
+          </div>
+
+          <div class="field-grid">
+            <div class="field">
+              <label for="launch-base-ref">基底分支（Base Ref）</label>
+              <input type="text" id="launch-base-ref" class="ctrl-input mono" value="origin/main" required />
+            </div>
+            <div class="field">
+              <label for="launch-branch">新 Worktree 分支名稱</label>
+              <input type="text" id="launch-branch" class="ctrl-input mono" required />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="launch-prompt">派工任務說明（將送入新 T3 對話首輪）</label>
+            <textarea id="launch-prompt" class="ctrl-textarea" rows="6" required></textarea>
+          </div>
+
+          <div id="launch-feedback" class="banner" hidden></div>
+
+          <div class="drawer-foot">
+            <button type="button" id="btn-drawer-cancel" class="btn btn-subtle">取消</button>
+            <button type="submit" id="btn-drawer-submit" class="btn btn-primary">
+              <svg class="ic"><use href="#i-launch" /></svg>
+              <span>建立 Worktree 並派工</span>
+            </button>
+          </div>
+        </form>
+      </aside>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <script type="module" src="/src/cockpit.ts"></script>
+  </body>
+</html>

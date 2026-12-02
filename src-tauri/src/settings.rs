@@ -82,6 +82,7 @@ pub fn sanitize(s: &mut AppSettings) {
     s.panel_width = s.panel_width.map(|w| w.clamp(320, 680));
     s.panel_height = s.panel_height.map(|h| h.clamp(420, 1080));
     s.hotkey = s.hotkey.trim().to_string();
+    s.drawer_hotkey = s.drawer_hotkey.trim().to_string();
     s.claude_min_interval_secs = s.claude_min_interval_secs.clamp(60, 1800);
     if s.mobile_port < 1024 {
         s.mobile_port = 8765;

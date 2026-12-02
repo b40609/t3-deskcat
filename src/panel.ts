@@ -1,10 +1,10 @@
 import { mainWindows, normalizeStrategy } from "./focus";
 import { applyI18n, LANGUAGES, locale, setLang, t, weekday } from "./i18n";
-import { call as invoke, hasWebViewHost, isRemote, isTauri, postHostMessage, subscribe } from "./bridge";
+import { call as invoke, hasWebViewHost, isDesktop, isRemote, isTauri, postHostMessage, subscribe } from "./bridge";
 import { createAnalyticsView } from "./analyticsView";
 import { providerBadgeLabel } from "./modelFormat";
 import { normalizePetTheme } from "./themeRenderer";
-import { setupWarRoom } from "./warroom";
+import { expandWarRoom, setupWarRoom } from "./warroom";
 import { setupRelay } from "./relay";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -49,6 +49,7 @@ const renameOrig = $("rename-orig");
 const inpRename = $<HTMLInputElement>("inp-rename");
 const btnRenameCancel = $("btn-rename-cancel");
 
+const btnCockpit = $("btn-cockpit");
 const btnLayout = $("btn-layout");
 const btnRefresh = $("btn-refresh");
 const btnPin = $("btn-pin");
@@ -95,6 +96,8 @@ const hudPinnedWrap = $("hud-pinned-wrap");
 const hudPinnedList = $("hud-pinned-list");
 const hudHint = $("hud-hint");
 const inpShowPet = $<HTMLInputElement>("inp-show-pet");
+const inpPetPrivacyMask = $<HTMLInputElement>("inp-pet-privacy-mask");
+const valDrawerHotkey = $("val-drawer-hotkey");
 const petOptions = $("pet-options");
 const segControls = Array.from(document.querySelectorAll<HTMLElement>(".segmented[data-key]"));
 const segAccDetail = $("seg-acc-detail");
@@ -1693,6 +1696,8 @@ function syncSettingsForm(s: AppSettings) {
   selLanguage.value = s.language ?? "system";
   const showPet = s.showPet !== false;
   inpShowPet.checked = showPet;
+  inpPetPrivacyMask.checked = s.petPrivacyMask !== false;
+  valDrawerHotkey.textContent = s.drawerHotkey ? s.drawerHotkey : t("已停用");
   petOptions.classList.toggle("hidden", !showPet);
   const activeTheme = normalizePetTheme(s.petTheme);
   themeButtons.forEach((btn) => btn.classList.toggle("active", btn.dataset.theme === activeTheme));
@@ -1964,6 +1969,13 @@ function setSettingsVisible(show: boolean) {
   }
   else if (recordingHotkey) stopRecording();
 }
+btnCockpit.addEventListener("click", () => {
+  if (isDesktop) {
+    invoke("open_cockpit", { tab: "overview" }).catch(() => {});
+  } else {
+    window.location.href = "/cockpit.html";
+  }
+});
 btnSettings.addEventListener("click", () => setSettingsVisible(!showingSettings));
 btnBack.addEventListener("click", () => setSettingsVisible(false));
 
@@ -2350,6 +2362,8 @@ if (isTauri) {
         btnPin.classList.toggle("active", pinned);
         btnPin.title = pinned ? t("已釘選（點擊取消）") : t("釘選常駐");
         if (currentSettings) currentSettings = { ...currentSettings, panelPinned: pinned };
+      } else if (msg && msg.type === "focus_warroom") {
+        focusWarRoomCard();
       }
     } catch {
       // ignore malformed host message
@@ -2534,6 +2548,9 @@ function renderPinnedPicker(
 }
 
 inpShowPet.addEventListener("change", () => commitSettings({ showPet: inpShowPet.checked }, true));
+inpPetPrivacyMask.addEventListener("change", () =>
+  commitSettings({ petPrivacyMask: inpPetPrivacyMask.checked }, true),
+);
 
 segAccDetail.querySelectorAll<HTMLButtonElement>(".seg-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -3324,6 +3341,32 @@ selLanguage.addEventListener("change", () =>
   commitSettings({ language: selLanguage.value as AppSettings["language"] }, true),
 );
 
+function focusWarRoomCard() {
+  if (showingSub) closeSub();
+  if (showingSettings) setSettingsVisible(false);
+  if (activeDashTab !== "quota") setDashTab("quota");
+  const root = document.getElementById("sec-warroom");
+  if (root) {
+    expandWarRoom(root);
+    requestAnimationFrame(() => {
+      root.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+}
+
+document.addEventListener("focusin", (ev) => {
+  const el = ev.target as HTMLElement | null;
+  if (!isRemote && el instanceof HTMLInputElement && el.type === "password" && cfg().petPrivacyMask !== false) {
+    invoke("set_pet_privacy_shield", { active: true }).catch(() => {});
+  }
+});
+document.addEventListener("focusout", (ev) => {
+  const el = ev.target as HTMLElement | null;
+  if (!isRemote && el instanceof HTMLInputElement && el.type === "password") {
+    invoke("set_pet_privacy_shield", { active: false }).catch(() => {});
+  }
+});
+
 async function init() {
   setLang(null);
   applyI18n();
@@ -3335,6 +3378,9 @@ async function init() {
   await subscribe<string>("open-dash-tab", (tab) => {
     setSettingsVisible(false);
     setDashTab(tab === "analytics" ? "analytics" : "quota");
+  });
+  await subscribe<boolean>("focus-warroom", () => {
+    focusWarRoomCard();
   });
 
   const warroomRoot = document.getElementById("sec-warroom");

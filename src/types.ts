@@ -174,6 +174,8 @@ export interface AppSettings {
   panelWidth?: number | null;
   panelHeight?: number | null;
   hotkey?: string;
+  drawerHotkey?: string;
+  petPrivacyMask?: boolean;
   compactAccounts?: boolean;
   // data
   claudeMinIntervalSecs?: number;
@@ -205,6 +207,8 @@ export interface DashboardSnapshot {
   buildId?: string | null;
   /** Current pace of each account's shortest window, % per hour. */
   burnRates?: Record<string, number>;
+  /** Transient local flag when a password input is focused. */
+  petPrivacyShield?: boolean;
 }
 
 /** What the coding agents are doing, from their local session logs. */

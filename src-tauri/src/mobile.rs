@@ -252,7 +252,7 @@ async fn handle(mut stream: TcpStream, remote: std::sync::Arc<Remote>) {
             respond(&mut stream, "200 OK", "application/manifest+json", MANIFEST.as_bytes()).await
         }
         "/icon.png" | "/apple-touch-icon.png" => respond(&mut stream, "200 OK", "image/png", ICON).await,
-        p if p == "/analytics.html" || p.starts_with("/assets/") => {
+        p if p == "/analytics.html" || p == "/cockpit.html" || p.starts_with("/assets/") => {
             let rel = p.trim_start_matches('/');
             if rel.contains("..") {
                 return respond(&mut stream, "404 Not Found", "text/plain", b"not found").await;
