@@ -711,5 +711,15 @@
   "觀測於 {time}": "Observed {time}",
   "agy 狀態列": "agy status line",
   "T3 快取": "T3 cache",
-  "DeskCat 紀錄": "DeskCat record"
+  "DeskCat 紀錄": "DeskCat record",
+  "Gemini 額度自動更新": "Auto-refresh Gemini quota",
+  "使用中更新間隔": "Active account interval",
+  "1 分鐘": "1 min",
+  "3 分鐘（預設）": "3 min (default)",
+  "5 分鐘": "5 min",
+  "10 分鐘": "10 min",
+  "15 分鐘": "15 min",
+  "30 分鐘": "30 min",
+  "停用（僅手動）": "Off (manual only)",
+  "只在使用中的帳號有新對話時更新，閒置帳號不查詢": "Only probes active accounts after new conversation activity; idle accounts are skipped"
 }

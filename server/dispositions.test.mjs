@@ -156,6 +156,48 @@ test("revoked or expired pairing tokens are refused", () => {
   }
 });
 
+test("quota refresh authorization allows loopback and paired phone (including legacy single-scope pairing) and rejects unpaired/revoked", () => {
+  const { store, nowRef, cleanup } = freshStore();
+  try {
+    assert.equal(store.canRefreshQuota({ isLoopback: true, headers: {} }), true);
+    assert.equal(store.authorizeQuotaRefresh({ isLoopback: true, headers: {} }), "desktop");
+
+    // Unpaired remote -> denied.
+    assert.equal(store.canRefreshQuota({ isLoopback: false, headers: {} }), false);
+    assert.throws(
+      () => store.authorizeQuotaRefresh({ isLoopback: false, headers: {} }),
+      (e) => e.code === 403 && /未配對/.test(e.message),
+    );
+
+    // Newly minted pairing -> allowed.
+    const { token, scope } = store.createPairing();
+    assert.ok(scope.includes("refresh_official_agy_quota"));
+    const phoneHdr = { "x-deskcat-action-token": token };
+    assert.equal(store.canRefreshQuota({ isLoopback: false, headers: phoneHdr }), true);
+    assert.equal(store.authorizeQuotaRefresh({ isLoopback: false, headers: phoneHdr }), "phone");
+
+    // Legacy pairing file containing only `set_omnikit_disposition` -> still allowed without re-pairing.
+    const legacy = JSON.parse(readFileSync(store.pairingPath, "utf8"));
+    legacy.scope = ["set_omnikit_disposition"];
+    writeFileSync(store.pairingPath, JSON.stringify(legacy), "utf8");
+    assert.equal(store.canRefreshQuota({ isLoopback: false, headers: phoneHdr }), true);
+    assert.equal(store.authorizeQuotaRefresh({ isLoopback: false, headers: phoneHdr }), "phone");
+
+    // Expired or revoked -> denied.
+    nowRef.t += PAIRING_TTL_MS + 1;
+    assert.equal(store.canRefreshQuota({ isLoopback: false, headers: phoneHdr }), false);
+    assert.throws(
+      () => store.authorizeQuotaRefresh({ isLoopback: false, headers: phoneHdr }),
+      (e) => e.code === 403 && /配對無效/.test(e.message),
+    );
+    nowRef.t -= PAIRING_TTL_MS;
+    store.revokePairing();
+    assert.equal(store.canRefreshQuota({ isLoopback: false, headers: phoneHdr }), false);
+  } finally {
+    cleanup();
+  }
+});
+
 // ---------------------------------------------------------------- HTTP: real peer addresses + CSRF guard
 
 function tailscaleIp() {

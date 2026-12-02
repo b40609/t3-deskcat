@@ -30,6 +30,11 @@ import {
 } from "./providers.mjs";
 import { setPriceOverrides, UsageLedger } from "./usage.mjs";
 import { antigravityCachedView, readAntigravityObservation, historicalAntigravityQuota, observationConfigDir, saveOfficialAntigravityObservation } from "./agy-observation.mjs";
+import {
+  AgyActivityRefresher,
+  DEFAULT_AGY_ACTIVE_REFRESH_SECS,
+  normalizeAgyActiveRefreshSecs,
+} from "./agy-activity-refresh.mjs";
 import { createAgyConnect } from "./agy-connect.mjs";
 import { createAutoRelayMonitor } from "./auto-relay.mjs";
 import {
@@ -49,8 +54,6 @@ import { cockpitReader } from "./cockpit.mjs";
 import { DispositionStore } from "./dispositions.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
-let officialQuotaAccount = null;
-const lastOfficialQuotaAttempt = new Map();
 const DIST_DIR = join(REPO_ROOT, "dist");
 const SERVER_BOOT_TS = Date.now();
 function currentBuildId() {
@@ -219,6 +222,7 @@ const DEFAULT_SETTINGS = {
   panelOpacity: 100,
   compactAccounts: false,
   claudeMinIntervalSecs: 60,
+  agyActiveRefreshSecs: DEFAULT_AGY_ACTIVE_REFRESH_SECS,
   showForecast: true,
   showUsageStats: false,
   trayStyle: "icon",
@@ -234,13 +238,16 @@ const DESKTOP_ONLY_KEYS = [
   "panelX", "panelY", "panelWidth", "panelHeight", "petX", "petY",
   "hudCount", "hudLayout", "hudStrategy", "hudScope", "hudPinActive", "hudPinnedIds",
   "extraAccountDirs", "ignoredAccounts", "mobileEnabled", "mobilePort",
+  "agyActiveRefreshSecs",
   "customImageWorking", "customImageSweating", "customImageSleeping",
 ];
 
 function loadSettings() {
   try {
     const parsed = JSON.parse(readFileSync(SETTINGS_PATH, "utf8"));
-    return { ...DEFAULT_SETTINGS, ...parsed };
+    const merged = { ...DEFAULT_SETTINGS, ...parsed };
+    merged.agyActiveRefreshSecs = normalizeAgyActiveRefreshSecs(merged.agyActiveRefreshSecs);
+    return merged;
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
@@ -1064,10 +1071,60 @@ const state = {
   usageToday: {},
   usageSummary: {},
   agyProfileSignedIn: {},
+  agyT3CacheUpdatedAt: new Map(),
   lastUsageScan: 0,
   refreshPromise: null,
   loggedIds: "",
 };
+
+const agyRefresher = new AgyActivityRefresher({ now: nowSec, log: logLine });
+
+function collectAgyActivityCandidates() {
+  const now = nowSec();
+  const t3Disabled = t3DisabledInstanceIds();
+  const candidates = [];
+  for (const acc of state.discovered) {
+    if (acc.kind !== "antigravity") continue;
+    if (isHidden(state.settings, acc.id)) continue;
+    if (acc.t3InstanceId && t3Disabled.has(acc.t3InstanceId)) continue;
+    if (!hasProfileSignin(acc.id)) continue;
+    const home = profileHomeForAccount(acc.id);
+    if (!home) continue;
+    const activityTs = recentActivityTs(acc);
+    const observed = readAntigravityObservation(CONFIG_DIR, acc.id, acc.name, now);
+    const t3CacheUpdatedAt = state.agyT3CacheUpdatedAt.get(acc.id) ?? 0;
+    const lastObservedAt = Math.max(observed?.updatedAt ?? 0, t3CacheUpdatedAt);
+    candidates.push({ acc, home, activityTs, lastObservedAt, t3CacheUpdatedAt });
+  }
+  return candidates;
+}
+
+async function probeAndSaveOfficialAgy(acc, home) {
+  const { quota } = await fetchAntigravityCliQuota(acc, { profileHome: home });
+  if (quota.status !== "ok") {
+    return { ok: false, status: quota.status, error: quota.error || "官方未回傳額度" };
+  }
+  if (!hasProfileSignin(acc.id)) {
+    return { ok: false, status: "conflict", error: "帳號連結已變更" };
+  }
+  saveOfficialAntigravityObservation(CONFIG_DIR, quota);
+  return { ok: true, quota };
+}
+
+function triggerAgyActivityRefresh(reason = "scheduled") {
+  return agyRefresher.runBatch(
+    collectAgyActivityCandidates,
+    (acc, item) => probeAndSaveOfficialAgy(acc, item.home),
+    {
+      reason,
+      intervalSecs: state.settings.agyActiveRefreshSecs,
+      onAccountUpdated: async () => {
+        if (state.refreshPromise) await state.refreshPromise.catch(() => {});
+        await runRefresh("discover").catch(() => {});
+      },
+    },
+  );
+}
 
 // ============================================================================
 // Desktop support helpers (loopback-only: notifications, autostart, Tailscale,
@@ -1544,6 +1601,7 @@ async function _doRefresh(reason) {
       const t3 = acc.kind === "antigravity" ? (await fetchAntigravityQuota(acc)).quota : null;
       const observed = readAntigravityObservation(CONFIG_DIR, acc.id, acc.name, now);
       const t3WithWindows = t3 && (t3.primaryWindows.length || t3.extraWindows.length) ? { ...t3, quotaSource: "t3_cache" } : null;
+      state.agyT3CacheUpdatedAt.set(acc.id, t3WithWindows?.updatedAt ?? 0);
       const chosen = observed && (!t3WithWindows || observed.updatedAt >= t3WithWindows.updatedAt)
         ? observed
         : t3WithWindows;
@@ -1641,6 +1699,9 @@ async function _doRefresh(reason) {
   evaluateNotifications(accounts, doneTs);
 
   state.snapshot = buildSnapshot(accounts, doneTs);
+  if (reason === "scheduled" || reason === "startup") {
+    void triggerAgyActivityRefresh("scheduled").catch((e) => logLine(`agy activity refresh error: ${e.message}`));
+  }
   return state.snapshot;
 }
 
@@ -1724,10 +1785,17 @@ async function handleInvoke(cmd, args, ctx = {}) {
   const requireLoopback = () => {
     if (!isLoopback) throw Object.assign(new Error("desktop only"), { code: 403 });
   };
+  const decorateSnapshot = (snap) => {
+    if (!snap) return snap;
+    const canRefreshOfficialAgy = dispositions.canRefreshQuota({ isLoopback, headers: ctx.headers });
+    return isLoopback
+      ? { ...snap, canRefreshOfficialAgy, petPrivacyShield: Date.now() < (state.petPrivacyShieldUntil ?? 0) }
+      : { ...snap, canRefreshOfficialAgy };
+  };
 
   if (cmd === "get_snapshot") {
     const base = state.snapshot ?? (await runRefresh("startup"));
-    return isLoopback ? { ...base, petPrivacyShield: Date.now() < (state.petPrivacyShieldUntil ?? 0) } : base;
+    return decorateSnapshot(base);
   }
   if (cmd === "get_omnikit_warroom") {
     return await getWarRoom();
@@ -1836,10 +1904,21 @@ async function handleInvoke(cmd, args, ctx = {}) {
     return state.settings;
   }
   if (cmd === "refresh_now") {
-    return await runRefresh("manual");
+    const snap = await runRefresh("manual");
+    if (dispositions.canRefreshQuota({ isLoopback, headers: ctx.headers })) {
+      const batch = await triggerAgyActivityRefresh("manual").catch((e) => {
+        logLine(`manual agy smart refresh error: ${e.message}`);
+        return { updated: [] };
+      });
+      if (batch.updated.length > 0) {
+        if (state.refreshPromise) await state.refreshPromise.catch(() => {});
+        return decorateSnapshot(await runRefresh("discover"));
+      }
+    }
+    return decorateSnapshot(snap);
   }
   if (cmd === "rescan_accounts") {
-    return await runRefresh("discover");
+    return decorateSnapshot(await runRefresh("discover"));
   }
   if (cmd === "usage_report") {
     const period = typeof args?.period === "string" ? args.period : "week";
@@ -1949,7 +2028,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
     };
     writeJsonAtomic(SETTINGS_PATH, state.settings, true);
     if (state.snapshot) state.snapshot = buildSnapshot(state.snapshot.accounts, nowSec());
-    return state.snapshot ?? (await runRefresh("startup"));
+    return decorateSnapshot(state.snapshot ?? (await runRefresh("startup")));
   }
   if (cmd === "get_activity") {
     requireLoopback();
@@ -1973,7 +2052,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
     return view;
   }
   if (cmd === "refresh_official_agy_quota") {
-    requireLoopback();
+    dispositions.authorizeQuotaRefresh({ isLoopback, headers: ctx.headers });
     const accountId = String(args?.accountId ?? "");
     const found = state.discovered.find((a) => a.id === accountId && a.kind === "antigravity");
     const home = found && !isHidden(state.settings, accountId) && hasProfileSignin(accountId) && profileHomeForAccount(accountId);
@@ -1983,25 +2062,16 @@ async function handleInvoke(cmd, args, ctx = {}) {
     if (found.t3InstanceId && t3DisabledInstanceIds().has(found.t3InstanceId)) {
       throw Object.assign(new Error("T3 已停用這個實例，不查詢額度"), { code: 403 });
     }
-    const now = nowSec();
-    if (officialQuotaAccount || now - (lastOfficialQuotaAttempt.get(accountId) ?? 0) < 60) {
-      throw Object.assign(new Error("官方額度查詢進行中或剛完成，請稍候再試"), { code: 409 });
+    const res = await agyRefresher.runSingleManual(accountId, () => probeAndSaveOfficialAgy(found, home));
+    if (!res.ok) {
+      const code = res.status === "conflict" ? 409 : 503;
+      throw Object.assign(new Error(res.error || "官方未回傳額度"), { code });
     }
-    officialQuotaAccount = accountId;
-    lastOfficialQuotaAttempt.set(accountId, now);
-    try {
-      const { quota } = await fetchAntigravityCliQuota(found, { profileHome: home });
-      if (quota.status !== "ok") throw Object.assign(new Error(quota.error || "官方未回傳額度"), { code: 503 });
-      if (!hasProfileSignin(accountId)) throw Object.assign(new Error("帳號連結已變更"), { code: 409 });
-      saveOfficialAntigravityObservation(CONFIG_DIR, quota);
-      if (state.refreshPromise) {
-        // A refresh that started before the file write may still have the previous reading.
-        await state.refreshPromise.catch(() => {});
-      }
-      return await runRefresh("discover");
-    } finally {
-      officialQuotaAccount = null;
+    if (state.refreshPromise) {
+      // A refresh that started before the file write may still have the previous reading.
+      await state.refreshPromise.catch(() => {});
     }
+    return decorateSnapshot(await runRefresh("discover"));
   }
   if (cmd === "view_official_agy_quota") {
     requireLoopback();
@@ -2047,14 +2117,15 @@ async function handleInvoke(cmd, args, ctx = {}) {
     if (!accountId || !accountId.startsWith("ag:") || accountId === "ag:agy") {
       throw Object.assign(new Error("不支援的帳號識別碼"), { code: 400 });
     }
-    if (officialQuotaAccount === accountId) {
+    if (agyRefresher.isBusy(accountId)) {
       throw Object.assign(new Error("官方額度查詢進行中，請稍候再試"), { code: 409 });
     }
     clearAgyProfileLogin(accountId);
+    agyRefresher.clearAccount(accountId);
     state.cache.clearLastGood(accountId);
     state.cache.clearExpired(accountId);
     state.cache.save();
-    return await runRefresh("manual");
+    return decorateSnapshot(await runRefresh("manual"));
   }
   if (cmd === "get_hud_data") {
     requireLoopback();
@@ -2107,6 +2178,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
     if (Object.prototype.hasOwnProperty.call(merged, "mobilePort")) {
       merged.mobilePort = validPort(merged.mobilePort, prevPort);
     }
+    merged.agyActiveRefreshSecs = normalizeAgyActiveRefreshSecs(merged.agyActiveRefreshSecs);
     state.settings = merged;
     setPriceOverrides(merged.modelPrices);
     writeJsonAtomic(SETTINGS_PATH, merged, true);
@@ -2127,7 +2199,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
     const restoredAny = Array.from(prevIgnored).some((id) => !nextIgnored.has(id));
     const addedAny = Array.from(nextIgnored).some((id) => !prevIgnored.has(id));
     if (restoredAny) {
-      return await runRefresh("discover");
+      return decorateSnapshot(await runRefresh("discover"));
     }
     if (addedAny && state.snapshot) {
       const kept = state.snapshot.accounts.filter((a) => !nextIgnored.has(a.id));
@@ -2136,12 +2208,12 @@ async function handleInvoke(cmd, args, ctx = {}) {
       const now = nowSec();
       writeQuotaContract(kept, byId, state.cache, now);
       state.snapshot = buildSnapshot(kept, now);
-      return state.snapshot;
+      return decorateSnapshot(state.snapshot);
     }
     if (state.snapshot) {
       state.snapshot = buildSnapshot(state.snapshot.accounts, nowSec());
     }
-    return state.snapshot ?? (await runRefresh("startup"));
+    return decorateSnapshot(state.snapshot ?? (await runRefresh("startup")));
   }
   if (cmd === "get_auto_relay_status") {
     return autoRelay.getStatus();

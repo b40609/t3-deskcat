@@ -239,6 +239,25 @@
                 <div class="group-footer" id="account-sort-hint"></div>
               </section>
 
+              <section class="group desktop-only">
+                <div class="group-header" data-i18n>Gemini 額度自動更新</div>
+                <div class="list">
+                  <div class="row">
+                    <span data-i18n>使用中更新間隔</span>
+                    <select id="sel-agy-refresh-interval" class="select">
+                      <option value="60" data-i18n>1 分鐘</option>
+                      <option value="180" data-i18n>3 分鐘（預設）</option>
+                      <option value="300" data-i18n>5 分鐘</option>
+                      <option value="600" data-i18n>10 分鐘</option>
+                      <option value="900" data-i18n>15 分鐘</option>
+                      <option value="1800" data-i18n>30 分鐘</option>
+                      <option value="0" data-i18n>停用（僅手動）</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="group-footer" data-i18n>只在使用中的帳號有新對話時更新，閒置帳號不查詢</div>
+              </section>
+
               <section class="group">
                 <div class="group-header" data-i18n>帳號管理</div>
                 <div class="list" id="acc-settings"></div>

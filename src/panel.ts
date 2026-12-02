@@ -1,6 +1,6 @@
 import { mainWindows, normalizeStrategy } from "./focus";
 import { applyI18n, LANGUAGES, locale, setLang, t, weekday } from "./i18n";
-import { call as invoke, hasWebViewHost, isDesktop, isRemote, isTauri, postHostMessage, subscribe } from "./bridge";
+import { call as invoke, capturePairingFromHash, hasWebViewHost, isDesktop, isRemote, isTauri, postHostMessage, subscribe } from "./bridge";
 import { createAnalyticsView } from "./analyticsView";
 import { providerBadgeLabel } from "./modelFormat";
 import { normalizePetTheme } from "./themeRenderer";
@@ -123,6 +123,7 @@ const accSettingsEl = $("acc-settings");
 const selAccountSort = $<HTMLSelectElement>("sel-account-sort");
 const inpAccountGroup = $<HTMLInputElement>("inp-account-group");
 const accountSortHint = $("account-sort-hint");
+const selAgyRefreshInterval = $<HTMLSelectElement>("sel-agy-refresh-interval");
 const secIgnoredAccounts = $("sec-ignored-accounts");
 const ignoredAccountsList = $("ignored-accounts-list");
 const inpNotifyReset = $<HTMLInputElement>("inp-notify-reset");
@@ -191,6 +192,7 @@ const fallbackSettings: AppSettings = {
   hotkey: "Ctrl+Alt+Q",
   compactAccounts: false,
   claudeMinIntervalSecs: 90,
+  agyActiveRefreshSecs: 180,
   showForecast: true,
   showUsageStats: false,
   trayStyle: "number",
@@ -1844,6 +1846,17 @@ function syncSettingsForm(s: AppSettings) {
   if (document.activeElement !== selAccountSort) selAccountSort.value = accSort;
   inpAccountGroup.checked = accGrouped;
   accountSortHint.textContent = accountSortHintText(accSort as AccountSortMode, accGrouped);
+  if (document.activeElement !== selAgyRefreshInterval) {
+    const rawInterval = s.agyActiveRefreshSecs ?? 180;
+    const valStr = String(rawInterval);
+    if (!Array.from(selAgyRefreshInterval.options).some((o) => o.value === valStr)) {
+      const opt = document.createElement("option");
+      opt.value = valStr;
+      opt.textContent = rawInterval % 60 === 0 ? `${rawInterval / 60} min` : `${rawInterval}s`;
+      selAgyRefreshInterval.appendChild(opt);
+    }
+    selAgyRefreshInterval.value = valStr;
+  }
   if (currentSnapshot) renderAccountSettings(currentSnapshot.accounts);
   renderIgnoredAccounts();
 
@@ -2120,16 +2133,18 @@ function closeCtxMenu() {
 function openCtxMenu(accId: string, clientX: number, clientY: number) {
   ctxAccId = accId;
   const acc = currentSnapshot?.accounts.find((a) => a.id === accId);
-  const isAg = !isRemote && acc?.provider === "antigravity" && accId.startsWith("ag:");
+  const isAgAccount = acc?.provider === "antigravity" && accId.startsWith("ag:");
+  const isAgDesktop = !isRemote && isAgAccount;
+  const canRefreshAgy = !isTauri && (!isRemote || Boolean(currentSnapshot?.canRefreshOfficialAgy));
   const hasProfile = Boolean(currentSnapshot?.agyProfileSignedIn?.[accId]);
   const loginItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-login"]');
   const viewItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-view"]');
-  viewItem?.classList.toggle("hidden", !(isAg && hasProfile && !isTauri && !acc.t3Disabled));
-  accCtxMenu.querySelector('[data-ctx="agy-refresh"]')?.classList.toggle("hidden", !(isAg && hasProfile && !isTauri && !acc.t3Disabled));
+  viewItem?.classList.toggle("hidden", !(isAgDesktop && hasProfile && !isTauri && !acc.t3Disabled));
+  accCtxMenu.querySelector('[data-ctx="agy-refresh"]')?.classList.toggle("hidden", !(isAgAccount && canRefreshAgy && hasProfile && !acc.t3Disabled));
   const logoutItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-logout"]');
-  loginItem?.classList.toggle("hidden", !isAg || accId === "ag:agy" || hasProfile);
+  loginItem?.classList.toggle("hidden", !isAgDesktop || accId === "ag:agy" || hasProfile);
   if (logoutItem) {
-    logoutItem.classList.toggle("hidden", !(isAg && accId !== "ag:agy" && hasProfile));
+    logoutItem.classList.toggle("hidden", !(isAgDesktop && accId !== "ag:agy" && hasProfile));
   }
   accCtxMenu.classList.remove("hidden");
   const sr = shell.getBoundingClientRect();
@@ -2676,6 +2691,10 @@ selAccountSort.addEventListener("change", () => {
 inpAccountGroup.addEventListener("change", () => {
   lastDisplayOrder = [];
   commitSettings({ accountGroupByProvider: inpAccountGroup.checked }, true);
+});
+selAgyRefreshInterval.addEventListener("change", () => {
+  const secs = Number(selAgyRefreshInterval.value);
+  commitSettings({ agyActiveRefreshSecs: Number.isFinite(secs) ? secs : 180 }, true);
 });
 
 // ---- settings tabs
@@ -3462,6 +3481,11 @@ document.addEventListener("focusout", (ev) => {
 });
 
 async function init() {
+  capturePairingFromHash();
+  window.addEventListener("hashchange", () => {
+    if (!capturePairingFromHash()) return;
+    void invoke<DashboardSnapshot>("get_snapshot").then(renderDashboard).catch(() => {});
+  });
   setLang(null);
   applyI18n();
   document.body.classList.toggle("remote", isRemote);

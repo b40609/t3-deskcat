@@ -182,6 +182,7 @@ export interface AppSettings {
   compactAccounts?: boolean;
   // data
   claudeMinIntervalSecs?: number;
+  agyActiveRefreshSecs?: number;
   // forecast / stats / tray
   showForecast?: boolean;
   showUsageStats?: boolean;
@@ -212,6 +213,8 @@ export interface DashboardSnapshot {
   burnRates?: Record<string, number>;
   /** Transient local flag when a password input is focused. */
   petPrivacyShield?: boolean;
+  /** True for desktop loopback or a paired mobile client allowed to trigger official Antigravity quota probes. */
+  canRefreshOfficialAgy?: boolean;
 }
 
 /** What the coding agents are doing, from their local session logs. */
