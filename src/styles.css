@@ -4504,8 +4504,7 @@ html.remote .scroll {
 }
 
 /* ---------------------------------------------------------------- Antigravity observations
-   History (outdated observation) and pending update (window passed its reset) are muted and
-   labelled, so a recorded number is never read as the live quota. */
+   History (>24h outdated un-reset observation) is muted and labelled so stale readings stand out. */
 .bar .hist {
   background: var(--label-3);
   opacity: 0.55;

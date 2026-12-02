@@ -1817,6 +1817,7 @@ async fn run_refresh(
             });
             let historical = retained.map(|mut quota| {
                 quota.name = name;
+                quota_cache::rollover_passed_resets(&mut quota, now_start);
                 quota.status = "stale".into();
                 quota.error = Some(tr!("顯示上次記錄的額度"));
                 quota

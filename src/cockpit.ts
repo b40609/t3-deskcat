@@ -977,7 +977,7 @@ function renderOverviewPane() {
               const state = denied ? "供應商拒絕" : exhausted || bucket.quota_state === "known_exhausted" ? "已達上限" : bucket.stale ? "歷史觀測"
                 : bucket.quota_state === "known_available" ? "最近觀測可用" : "待確認";
               const windowText = (pct?: number | null, reset?: string | null) => {
-                if (reset && Date.parse(reset) <= Date.now()) return "已過重置時間，待更新";
+                if (reset && Date.parse(reset) <= Date.now()) return "100%";
                 const value = typeof pct === "number" && Number.isFinite(pct) ? pct + "%" : "未知";
                 return reset ? value + "（重置 " + fmtShortTime(reset) + "）" : value;
               };

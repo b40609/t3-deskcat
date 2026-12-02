@@ -359,7 +359,7 @@ class QuotaCache {
     acc.status = status;
     acc.error = note ?? null;
 
-    // Antigravity numbers are observations: a passed reset is "pending update", never 100%.
+    // Antigravity windows past reset roll over to 100%; observations older than a day become stale history.
     if (acc.provider === "antigravity") return antigravityCachedView(acc, now);
 
     let changed = false;
@@ -1547,7 +1547,7 @@ async function _doRefresh(reason) {
       const chosen = observed && (!t3WithWindows || observed.updatedAt >= t3WithWindows.updatedAt)
         ? observed
         : t3WithWindows;
-      const retained = historicalAntigravityQuota(state.cache.last_good[acc.id], acc.name);
+      const retained = historicalAntigravityQuota(state.cache.last_good[acc.id], acc.name, now);
       if (chosen?.status === "ok" && (!retained || chosen.updatedAt >= retained.updatedAt)) {
         results.set(acc.id, state.cache.reconcile(chosen, null, now));
       } else {

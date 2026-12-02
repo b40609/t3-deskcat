@@ -207,11 +207,11 @@ function relReset(resetAt) {
   return `${Math.max(1, m)}分後重設`;
 }
 
-// Antigravity windows are observations: past a reset = pending update; on an outdated account = history.
-function agyObs(a, w) {
-  if (a.provider !== "antigravity") return null;
-  if (w.resetAt && w.resetAt <= nowSec()) return "pending";
-  return a.status === "ok" ? null : "history";
+// Windows past reset roll back to 100%; outdated (>24h) un-reset Antigravity windows show as history.
+function agyObs(a, rem, resetAt) {
+  if (a.provider !== "antigravity" || a.status === "ok") return null;
+  if (rem >= 100 && resetAt == null) return null;
+  return "history";
 }
 
 function accountHtml(a) {
@@ -234,16 +234,19 @@ function accountHtml(a) {
   else {
     const used = data.usageDisplay === "used";
     const all = [...a.windows, ...(a.extraWindows || [])];
+    const now = nowSec();
     body = all.length ? `<div class="wins">${all.map((w) => {
-      const rem = Math.max(0, Math.min(100, w.remainingPercent));
+      const passed = w.resetAt && w.resetAt <= now;
+      const rem = passed ? 100 : Math.max(0, Math.min(100, w.remainingPercent));
+      const resetAt = passed ? null : w.resetAt;
       const t = tone(rem), val = used ? 100 - rem : rem;
-      const obs = agyObs(a, w);
+      const obs = agyObs(a, rem, resetAt);
       const cls = obs ? "hist" : used && t !== "bad" ? "used" : t;
       const mark = fi && a.forecast.label === w.label ? ` <span class="${fi.lv}">⚠</span>` : "";
-      const reset = obs === "pending" ? "已過重置" : w.resetAt ? relReset(w.resetAt) : "";
-      const shown = obs === "pending" ? "待更新" : `${obs === "history" ? "歷史 " : ""}${used ? "用 " : "剩 "}${val}%`;
+      const reset = resetAt ? relReset(resetAt) : "";
+      const shown = `${obs === "history" ? "歷史 " : ""}${used ? "用 " : "剩 "}${val}%`;
       return `<div class="wrow${obs ? ` obs-${obs}` : ""}"><div class="wl"><b>${esc(windowName(w.label, a.provider))}${mark}</b><span>${esc(reset)}</span><i${obs ? ` class="hist"` : ""}>${shown}</i></div>
-        <div class="bar"><span class="b-${cls}" style="width:${obs === "pending" ? 0 : val}%"></span></div></div>`;
+        <div class="bar"><span class="b-${cls}" style="width:${val}%"></span></div></div>`;
     }).join("")}</div>` : `<div class="status cool">沒有用量資料</div>`;
     if (expiredLastKnown) body += `<div class="note warn">憑證過期 · 上次額度</div>`;
     else if (a.provider === "antigravity" && a.status === "stale") body += `<div class="note warn">歷史觀測 · ${age(a.updatedAt)}</div>`;

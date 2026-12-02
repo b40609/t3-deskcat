@@ -83,13 +83,13 @@ const accounts = [
   acc("ag:local-light", "antigravity", "ag-light", "idle", [], { error: "無官方額度（本機統計）" }),
   acc("ag:local-empty", "antigravity", "ag-empty", "idle", [], { error: "無官方額度（本機統計）" }),
   acc("a-err", "antigravity", "ag-error", "error", [], { error: "fixture: read failed" }),
-  // Antigravity observations: a window past its reset is "pending update", an outdated account is history.
-  acc("ag:obs-pending", "antigravity", "ag-obs-pending", "stale", [win("5h", 20, -h), win("Wk", 70, 4 * 24 * h)],
-    { error: "顯示上次記錄的額度", updatedAt: now - 3 * h, quotaSource: "agy_statusline", effectiveRemaining: 20 }),
+  // Windows past reset roll over to 100% green automatically; >24h un-reset windows stay history.
+  acc("ag:obs-pending", "antigravity", "ag-obs-pending", "ok", [win("5h", 20, -h), win("Wk", 70, 4 * 24 * h)],
+    { updatedAt: now - 3 * h, quotaSource: "agy_statusline", effectiveRemaining: 70 }),
   acc("ag:obs-history", "antigravity", "ag-obs-history", "stale", [win("Wk", 55, 2 * 24 * h)],
     { error: "顯示上次記錄的額度", updatedAt: now - 30 * h, quotaSource: "t3_cache" }),
-  acc("ag:obs-out-reset", "antigravity", "ag-obs-out-reset", "stale", [win("5h", 0, -600), win("Wk", 40, 5 * 24 * h)],
-    { error: "顯示上次記錄的額度", updatedAt: now - 2 * h, quotaSource: "agy_statusline" }),
+  acc("ag:obs-out-reset", "antigravity", "ag-obs-out-reset", "ok", [win("5h", 0, -600), win("Wk", 40, 5 * 24 * h)],
+    { updatedAt: now - 2 * h, quotaSource: "agy_statusline", effectiveRemaining: 40 }),
 ];
 const usageSummary = {
   "ag:local-heavy": {
@@ -290,7 +290,7 @@ async function rowChecks(page) {
   });
 }
 
-// Antigravity observations must never render as a live or guessed-full quota.
+// Antigravity windows past reset must auto-recover to 100% green (never "待更新" / grey); >24h keeps history.
 async function agyObservationChecks(page) {
   const out = await page.evaluate(() => {
     const row = (id) => document.querySelector(`[data-acc-id="${id}"]`);
@@ -308,9 +308,10 @@ async function agyObservationChecks(page) {
       classicWeeklyExhausted: text(row("a-wk-out")?.querySelector(".exhausted-chip")),
     };
   });
-  const pendingOk = /待更新|—/.test(out.pendingText ?? "") && out.pendingMarked > 0 && /歷史/.test(out.pendingText ?? "");
+  const fullVal = settings.usageDisplay === "used" ? /(?:^|\D)0\s*%(?:\D|$)/ : /(?:^|\D)100\s*%(?:\D|$)/;
+  const pendingOk = !/待更新|已過重置|歷史|—/.test(out.pendingText ?? "") && out.pendingMarked === 0 && fullVal.test(out.pendingText ?? "");
   const historyOk = /歷史/.test(out.historyText ?? "") && out.historyMarked > 0;
-  const noGuessedFull = ![out.pendingText, out.outResetText].some((t) => /(?:^|\D)100\s*%?(?:\D|$)/.test(t ?? ""));
+  const noGuessedFull = !/待更新|已過重置/.test(out.outResetText ?? "") && fullVal.test(out.outResetText ?? "");
   const classicQuotaOk = settings.panelTheme !== "default" || settings.panelLayout === "dense" ||
     out.classicWeeklyExhausted === "每週用完";
   return { ...out, pendingOk, historyOk, noGuessedFull, noFalseExhausted: out.outResetExhaustedChip === 0, classicQuotaOk };
