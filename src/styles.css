@@ -3222,6 +3222,28 @@ html.remote .scroll {
   margin-top: 4px;
 }
 
+.agy-connect {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  color: var(--label);
+  max-width: min(360px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.agy-connect:not([open]) { display: none; }
+.agy-connect::backdrop { background: rgb(0 0 0 / 50%); }
+.agy-connect form { display: grid; gap: 10px; }
+.agy-connect p, .agy-connect h2 { margin: 0; overflow-wrap: anywhere; }
+.agy-connect #agy-connect-status { color: var(--label-2); }
+.agy-connect label span { display: block; margin-bottom: 6px; }
+.agy-connect .modal-input { width: 100%; font-size: 16px; }
+.agy-connect .btn { min-height: 44px; }
+.agy-connect a.btn { justify-self: start; text-decoration: none; }
+.agy-connect .hidden { display: none; }
+
 /* ---------------------------------------------------------------- frameless window resize handles */
 
 .resize-handles {
@@ -4930,6 +4952,12 @@ html.remote .scroll {
   text-overflow: ellipsis;
 }
 
+
+.agy-connect-embed, .agy-connect-embed body { background: var(--elevated); }
+.agy-connect-embed #app > :not(#agy-connect) { visibility: hidden; }
+.agy-connect-embed .agy-connect::backdrop { background: var(--elevated); }
+.agy-connect-embed .agy-connect { max-width: 100%; max-height: 100%; border: 0; box-shadow: none; }
+.agy-connect-embed .agy-connect h2, .agy-connect-embed #agy-connect-close { display: none; }
 
 /* ---------------------------------------------------------------- Antigravity auto-relay */
 

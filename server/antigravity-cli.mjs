@@ -25,6 +25,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
+import { observationBindingPath, observationConfigDir, observationPath } from "./agy-observation.mjs";
 
 const PROBE_TIMEOUT_MS = 30_000;
 const VERSION_TIMEOUT_MS = 5_000;
@@ -1001,6 +1002,15 @@ export function clearAgyProfileLogin(accountId, env = process.env, home = homedi
     rmSync(pHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   } catch (err) {
     throw new Error(`無法移除獨立設定目錄：${err.message}`);
+  }
+  const path = observationPath(observationConfigDir(env, home), accountId.trim());
+  if (path) {
+    try {
+      rmSync(path, { force: true });
+      rmSync(observationBindingPath(path), { force: true });
+    } catch (err) {
+      throw new Error(`無法移除此帳號的額度觀測資料：${err.message}`);
+    }
   }
   return { cleared: true };
 }

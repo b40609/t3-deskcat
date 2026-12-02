@@ -288,7 +288,7 @@ export function pickT3UsageLimits(doc) {
  * any `*argon*` weekly -> extra `Argon Wk`. Windows whose `resetsAt` already passed are
  * treated as reset (100%, no reset time).
  */
-export function parseT3UsageWindows(windows, now = nowSec()) {
+export function parseT3UsageWindows(windows, now = nowSec(), { assumeReset = true } = {}) {
   let gemini5h = null;
   let geminiWk = null;
   const extras = [];
@@ -303,7 +303,7 @@ export function parseT3UsageWindows(windows, now = nowSec()) {
     let remaining = Math.min(100, Math.max(0, Math.round(100 - used)));
     let resetAt = parseRfc3339(typeof w.resetsAt === "string" ? w.resetsAt : null);
     if (resetAt != null && resetAt < AG_MIN_VALID_RESET_TS) resetAt = null;
-    if (resetAt != null && resetAt <= now) {
+    if (assumeReset && resetAt != null && resetAt <= now) {
       remaining = 100;
       resetAt = null;
     }
@@ -328,19 +328,22 @@ export function parseT3UsageWindows(windows, now = nowSec()) {
 }
 
 /** Builds an AccountQuota from a parsed T3 cache document (pure; used by tests too). */
-export function buildT3CacheQuota(id, name, doc, now = nowSec()) {
+export function buildT3CacheQuota(id, name, doc, now = nowSec(), { preserveObservation = false } = {}) {
   const lim = pickT3UsageLimits(doc);
   const idle = (detail) =>
     errorAccount(id, "antigravity", name, now, "idle", detail ? `${AG_NO_CACHE_MSG}：${detail}` : AG_NO_CACHE_MSG);
   if (!lim) return idle(null);
   const checkedAt = parseRfc3339(lim.checkedAt);
-  if (checkedAt != null && now - checkedAt > AG_MAX_CACHE_AGE_SECS) {
+  if (!preserveObservation && checkedAt != null && now - checkedAt > AG_MAX_CACHE_AGE_SECS) {
     const day = new Date(checkedAt * 1000).toISOString().slice(0, 10);
     const acc = idle(`最後一筆快取是 ${day}，已過期`);
     return { ...acc, updatedAt: checkedAt };
   }
-  const { primary, extras } = parseT3UsageWindows(lim.windows, now);
+  const { primary, extras } = parseT3UsageWindows(lim.windows, now, { assumeReset: !preserveObservation });
   if (!primary.length && !extras.length) return idle(lim.unavailableMsg);
+  if (preserveObservation && (checkedAt == null || checkedAt > now + 60)) return idle(lim.unavailableMsg);
+  const stale = preserveObservation && (now - checkedAt > AG_MAX_CACHE_AGE_SECS ||
+    [...primary, ...extras].some((window) => window.resetAt != null && window.resetAt <= now));
   const basis = primary.length ? primary : extras;
   const effective = Math.min(...basis.map((w) => w.remainingPercent));
   const checked = parseRfc3339(lim.checkedAt);
@@ -352,14 +355,14 @@ export function buildT3CacheQuota(id, name, doc, now = nowSec()) {
     effectiveRemaining: effective,
     primaryWindows: primary,
     extraWindows: extras,
-    status: "ok",
-    error: null,
+    status: stale ? "stale" : "ok",
+    error: stale ? "顯示上次記錄的額度" : null,
     updatedAt: checked ?? now,
   };
 }
 
 /** Reads a T3 Antigravity instance quota from `acc.cachePath` (local file only, no network). */
-export async function fetchAntigravityQuota(acc) {
+export async function fetchAntigravityQuota(acc, options) {
   const now = nowSec();
   let doc = null;
   try {
@@ -367,7 +370,7 @@ export async function fetchAntigravityQuota(acc) {
   } catch {
     doc = null; // missing / mid-write / unreadable -> honest "no cache yet", never 0% or 100%
   }
-  const quota = buildT3CacheQuota(acc.id, acc.name, doc, now);
+  const quota = buildT3CacheQuota(acc.id, acc.name, doc, now, options);
   doc = null;
   return { quota, networkHit: false, retryAfterSecs: null };
 }

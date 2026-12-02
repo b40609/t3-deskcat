@@ -737,10 +737,12 @@ function renderLocalUsageBody(
   const tip = escapeHtml(localUsageTip(acc, u));
   const hasUsage = Boolean(u && (u.tokensWeek > 0 || u.tokens5h > 0));
   const canAgyLogin = !isRemote && acc.provider === "antigravity" && acc.id.startsWith("ag:") && acc.id !== "ag:agy";
-  const loginTip = escapeHtml(t("開啟 agy 獨立登入"));
-  const badgeOrLogin = canAgyLogin
-    ? `<button type="button" class="lu-login-btn" data-agy-login="${escapeHtml(acc.id)}" title="${loginTip}">${escapeHtml(t("登入 agy"))}</button>`
-    : `<span class="lu-pill">${escapeHtml(t("本機"))}</span>`;
+  const loginTip = escapeHtml(t("點擊開啟官方 agy 登入此帳號的獨立設定目錄（不讀取 T3 憑證）"));
+  const connected = Boolean(snap.agyProfileSignedIn?.[acc.id]);
+  const viewAction = connected && !isTauri;
+  const badgeOrLogin = canAgyLogin && (!connected || viewAction)
+    ? `<button type="button" class="lu-login-btn" ${viewAction ? "data-agy-view" : "data-agy-login"}="${escapeHtml(acc.id)}" title="${viewAction ? escapeHtml(t("查看官方額度")) : loginTip}">${escapeHtml(t(viewAction ? "查看官方額度" : "連結 Google"))}</button>`
+    : `<span class="lu-pill">${escapeHtml(t(connected ? "已連結" : "本機"))}</span>`;
 
   if (!hasUsage) {
     const emptyText = u?.lastActiveAt
@@ -2022,11 +2024,10 @@ function openCtxMenu(accId: string, clientX: number, clientY: number) {
   const isAg = !isRemote && acc?.provider === "antigravity" && accId.startsWith("ag:");
   const hasProfile = Boolean(currentSnapshot?.agyProfileSignedIn?.[accId]);
   const loginItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-login"]');
+  const viewItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-view"]');
+  viewItem?.classList.toggle("hidden", !(isAg && hasProfile && !isTauri));
   const logoutItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-logout"]');
-  if (loginItem) {
-    loginItem.classList.toggle("hidden", !isAg);
-    loginItem.textContent = hasProfile || accId === "ag:agy" ? t("以官方 agy 重新登入…") : t("以官方 agy 登入…");
-  }
+  loginItem?.classList.toggle("hidden", !isAg || accId === "ag:agy" || hasProfile);
   if (logoutItem) {
     logoutItem.classList.toggle("hidden", !(isAg && accId !== "ag:agy" && hasProfile));
   }
@@ -2066,50 +2067,173 @@ dashQuota.addEventListener("contextmenu", (e) => {
   openCtxMenu(row.dataset.accId, e.clientX, e.clientY);
 });
 
-async function triggerAgyProfileLogin(accountId: string, triggerBtn?: HTMLButtonElement | null) {
-  if (triggerBtn) {
-    triggerBtn.disabled = true;
-    triggerBtn.textContent = t("已開視窗");
+type AgyConnectView = {
+  id: string | null;
+  phase: "waiting" | "submitting" | "connected" | "failed" | "expired" | "cancelled";
+  url: string | null;
+  method: "code" | "automatic" | null;
+};
+
+const agyDialog = document.querySelector<HTMLDialogElement>("#agy-connect")!;
+const agyForm = document.querySelector<HTMLFormElement>("#agy-connect-form")!;
+const agyAccount = document.querySelector<HTMLElement>("#agy-connect-account")!;
+const agyStatus = document.querySelector<HTMLElement>("#agy-connect-status")!;
+const agyBrowser = document.querySelector<HTMLAnchorElement>("#agy-connect-browser")!;
+const agyCode = document.querySelector<HTMLInputElement>("#agy-connect-code")!;
+const agyCodeLabel = document.querySelector<HTMLElement>("#agy-connect-code-label")!;
+const agySubmit = document.querySelector<HTMLButtonElement>("#agy-connect-submit")!;
+let agyAccountId = "";
+let agyFlowId: string | null = null;
+let agyViewingQuota = false;
+let agyBrowserOpened = false;
+let agyPoll: number | undefined;
+let agyEpoch = 0;
+const agyEmbed = new URLSearchParams(location.search).has("embed-agy");
+let agyParentOrigin: string | null = null;
+window.addEventListener("message", (event) => {
+  if (!agyEmbed || window.parent === window || event.source !== window.parent || !agyDialog.open ||
+      !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(event.origin)) return;
+  // DeskCat serves this embedded view only to the allowlisted Cockpit frame ancestor.
+  agyParentOrigin = event.origin;
+  if (event.data?.type === "deskcat-agy-start" && !agyFlowId && !agySubmit.disabled) {
+    if (agyViewingQuota) void runOfficialAgyQuota();
+    else void runAgyConnect("start");
   }
-  const wasSignedIn = Boolean(currentSnapshot?.agyProfileSignedIn?.[accountId]);
-  try {
-    await invoke("launch_agy_profile_login", { accountId });
-    // Poll lightweight `rescan_accounts` so newly signed-in profiles probe immediately without
-    // forcing unnecessary network hits on other cached accounts.
-    let detected = false;
-    for (const delayMs of [6000, 16000, 32000, 60000]) {
-      window.setTimeout(() => {
-        if (detected) return;
-        if (!wasSignedIn && currentSnapshot?.agyProfileSignedIn?.[accountId]) {
-          detected = true;
-          return;
-        }
-        invoke<DashboardSnapshot>("rescan_accounts")
-          .then((snap) => {
-            if (!wasSignedIn && snap?.agyProfileSignedIn?.[accountId]) detected = true;
-            renderDashboard(snap);
-          })
-          .catch(() => {});
-      }, delayMs);
-    }
-  } catch (err) {
-    const raw = err instanceof Error ? err.message : String(err);
-    window.alert(t(raw));
-  } finally {
-    if (triggerBtn) {
-      window.setTimeout(() => {
-        triggerBtn.disabled = false;
-        triggerBtn.textContent = t("登入 agy");
-      }, 2500);
-    }
+  if (event.data?.type === "deskcat-agy-cancel") closeAgyConnect();
+});
+
+window.addEventListener("pagehide", () => {
+  if (!agyEmbed || !agyFlowId) return;
+  void fetch("/api/invoke/agy_connect_update", {
+    method: "POST", keepalive: true,
+    headers: { "Content-Type": "application/json", "X-DeskCat-Invoke": "1" },
+    body: JSON.stringify({ flowId: agyFlowId, action: "cancel" }),
+  }).catch(() => {});
+});
+
+function closeAgyConnect() {
+  agyEpoch += 1;
+  window.clearTimeout(agyPoll);
+  if (agyFlowId) void invoke("agy_connect_update", { flowId: agyFlowId, action: "cancel" }).catch(() => {});
+  agyFlowId = null;
+  agyCode.value = "";
+  agyDialog.close();
+  if (agyEmbed && agyParentOrigin) window.parent.postMessage({ type: "deskcat-agy-close" }, agyParentOrigin);
+}
+
+function renderAgyConnect(view: AgyConnectView) {
+  agyFlowId = view.id;
+  const enteringCode = view.phase === "waiting" && view.method === "code";
+  agyCodeLabel.classList.toggle("hidden", !enteringCode);
+  agyBrowser.classList.toggle("hidden", !view.url);
+  if (view.url) agyBrowser.href = view.url; else agyBrowser.removeAttribute("href");
+  agySubmit.hidden = !enteringCode && ["waiting", "submitting", "connected"].includes(view.phase);
+  agySubmit.textContent = t(enteringCode ? "完成連結" : "重試");
+  const messages = {
+    waiting: view.url ? "請在瀏覽器選擇對應的 Google 帳號" : "正在準備 Google 登入",
+    submitting: "正在確認授權",
+    connected: "Google 帳號已連結",
+    failed: "連結未完成，請重試",
+    expired: "這次連結已逾時，請重試",
+    cancelled: "這次連結已取消",
+  };
+  agyStatus.textContent = t(messages[view.phase]);
+  if (view.url && !agyBrowserOpened) {
+    agyBrowserOpened = true;
+    void invoke("open_omnikit_url", { url: view.url }).catch(() => {});
+    if (enteringCode) agyCode.focus();
+  }
+  if (view.phase === "connected") {
+    if (agyEmbed && agyParentOrigin) window.parent.postMessage({ type: "deskcat-agy-connected" }, agyParentOrigin);
+    else void invoke<DashboardSnapshot>("rescan_accounts").then(renderDashboard).catch(() => {});
+  }
+  if (agyFlowId && ["waiting", "submitting"].includes(view.phase)) {
+    agyPoll = window.setTimeout(() => void runAgyConnect("status"), 850);
   }
 }
 
+async function runAgyConnect(action: "start" | "status" | "complete") {
+  const epoch = agyEpoch;
+  window.clearTimeout(agyPoll);
+  agySubmit.disabled = true;
+  try {
+    const promise = action === "start"
+      ? invoke<AgyConnectView>("agy_connect_start", { accountId: agyAccountId })
+      : invoke<AgyConnectView>("agy_connect_update", { flowId: agyFlowId, action, ...(action === "complete" ? { code: agyCode.value } : {}) });
+    if (action === "complete") agyCode.value = "";
+    const view = await promise;
+    if (epoch === agyEpoch) renderAgyConnect(view);
+    else if (action === "start" && view.id) void invoke("agy_connect_update", { flowId: view.id, action: "cancel" }).catch(() => {});
+  } catch (err) {
+    if (epoch !== agyEpoch) return;
+    agyStatus.textContent = t(err instanceof Error ? err.message : String(err));
+    agySubmit.hidden = false;
+  } finally {
+    if (epoch === agyEpoch) agySubmit.disabled = false;
+  }
+}
+
+async function runOfficialAgyQuota() {
+  agySubmit.disabled = true;
+  try {
+    await invoke("view_official_agy_quota", { accountId: agyAccountId });
+    agyStatus.textContent = t("已開啟官方額度");
+    agySubmit.hidden = true;
+  } catch (err) {
+    agyStatus.textContent = t(String(err));
+  } finally {
+    agySubmit.disabled = false;
+  }
+}
+
+function triggerAgyProfileLogin(accountId: string, start = true) {
+  const account = currentSnapshot?.accounts.find((row) => row.id === accountId && row.provider === "antigravity");
+  if (isRemote || !account || accountId === "ag:agy") return;
+  agyAccountId = account.id;
+  agyViewingQuota = !start && new URLSearchParams(location.search).has("view-agy");
+  document.querySelector("#agy-connect-title")!.textContent = t(agyViewingQuota ? "查看官方額度" : "連結 Google");
+  agyAccount.textContent = displayName(account);
+  agyStatus.textContent = "";
+  agyCodeLabel.classList.add("hidden");
+  agyBrowser.classList.add("hidden");
+  agySubmit.hidden = false;
+  agySubmit.textContent = t(agyViewingQuota ? "查看官方額度" : "連結 Google");
+  if (!agyDialog.open) agyDialog.showModal();
+  if (start && !agyFlowId) {
+    agyBrowserOpened = false;
+    void runAgyConnect("start");
+  }
+}
+
+agyForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (agyViewingQuota) {
+    void runOfficialAgyQuota();
+  } else if (agyCodeLabel.classList.contains("hidden")) {
+    agyBrowserOpened = false;
+    void runAgyConnect("start");
+  } else {
+    void runAgyConnect("complete");
+  }
+});
+document.querySelector("#agy-connect-close")?.addEventListener("click", closeAgyConnect);
+agyDialog.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  closeAgyConnect();
+});
+
 dashQuota.addEventListener("click", (e) => {
+  const viewBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-agy-view]");
+  if (viewBtn?.dataset.agyView) {
+    e.stopPropagation();
+    void invoke("view_official_agy_quota", { accountId: viewBtn.dataset.agyView })
+      .catch((err) => window.alert(t(String(err))));
+    return;
+  }
   const agyBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-agy-login]");
   if (agyBtn?.dataset.agyLogin) {
     e.stopPropagation();
-    void triggerAgyProfileLogin(agyBtn.dataset.agyLogin, agyBtn);
+    void triggerAgyProfileLogin(agyBtn.dataset.agyLogin);
     return;
   }
   const more = (e.target as HTMLElement).closest<HTMLElement>("[data-acc-more]");
@@ -2127,7 +2251,9 @@ accCtxMenu.addEventListener("click", (e) => {
   const act = btn.dataset.ctx;
   closeCtxMenu();
   if (act === "agy-login") {
-    void triggerAgyProfileLogin(id);
+    triggerAgyProfileLogin(id);
+  } else if (act === "agy-view") {
+    void invoke("view_official_agy_quota", { accountId: id }).catch((err) => window.alert(t(String(err))));
   } else if (act === "agy-logout") {
     const acc = currentSnapshot?.accounts.find((a) => a.id === id);
     const label = acc ? displayName(acc) : id;
@@ -3219,6 +3345,12 @@ async function init() {
   const existing = await invoke<DashboardSnapshot | null>("get_snapshot");
   if (existing) {
     renderDashboard(existing);
+    const accountId = new URLSearchParams(location.search).get("connect-agy");
+    if (accountId && !isRemote) {
+      document.documentElement.classList.toggle("agy-connect-embed", agyEmbed);
+      triggerAgyProfileLogin(accountId, false);
+      if (agyDialog.open && agyEmbed && window.parent !== window) window.parent.postMessage({ type: "deskcat-agy-ready" }, "*");
+    }
   } else {
     currentSettings = await invoke<AppSettings>("get_settings");
     syncSettingsForm(currentSettings);

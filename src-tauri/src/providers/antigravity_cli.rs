@@ -1061,9 +1061,28 @@ pub async fn launch_agy_profile_login(account_id: &str, display_name: &str) -> R
 pub fn clear_agy_profile_login(account_id: &str) -> Result<(), String> {
     let dir = profile_home_for_account(account_id)
         .ok_or_else(|| crate::tr!("不支援清除此帳號的獨立設定目錄"))?;
-    if dir.exists() {
-        fs::remove_dir_all(&dir)
-            .map_err(|e| crate::tr!("無法移除獨立設定目錄：{err}", err = e))?;
+    let config_dir = dirs::config_dir().map(|dir| dir.join("t3-deskcat"));
+    let observation = config_dir
+        .as_deref()
+        .and_then(|dir| super::antigravity::observation_path(dir, account_id.trim()));
+    clear_profile_login_files(&dir, observation.as_deref())
+}
+
+fn clear_profile_login_files(dir: &Path, observation: Option<&Path>) -> Result<(), String> {
+    if let Err(error) = fs::remove_dir_all(dir) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(crate::tr!("無法移除獨立設定目錄：{err}", err = error));
+        }
+    }
+    if let Some(path) = observation {
+        let binding = path.with_extension("binding.json");
+        for file in [path, binding.as_path()] {
+            if let Err(error) = fs::remove_file(file) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(crate::tr!("無法移除此帳號的額度觀測資料：{err}", err = error));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1321,6 +1340,65 @@ mod tests {
         fs::write(dir.join("cli-oauth-token"), "{}").unwrap();
         assert!(has_file_token(&tmp));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clearing_profile_removes_observation_and_allows_new_binding() {
+        use std::io::Write;
+        use std::process::Command;
+
+        let config_dir = std::env::temp_dir().join(format!(
+            "deskcat-agy-clear-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let id = "ag:test_profile";
+        let profile = config_dir.join("agy-profiles").join(profile_slug_for_account(id).unwrap());
+        fs::create_dir_all(&profile).unwrap();
+        let path = super::super::antigravity::observation_path(&config_dir, id).unwrap();
+        let binding = path.with_extension("binding.json");
+        let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/agy-quota-statusline.mjs");
+        let write_observation = |email: &str, remaining: f64| {
+            let mut child = Command::new("node")
+                .arg(&hook)
+                .env("DESKCAT_AGY_OBSERVATION_ID", id)
+                .env("DESKCAT_AGY_OBSERVATION_DIR", &config_dir)
+                .env_remove("DESKCAT_AGY_OBSERVATION_EMAIL")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("start the status-line hook");
+            let payload = serde_json::json!({
+                "product": "antigravity",
+                "email": email,
+                "quota": {"gemini-5h": {"remaining_fraction": remaining}}
+            });
+            child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+        };
+        let read_observation = || {
+            super::super::antigravity::read_t3_observation(&path, id, "Sample", Utc::now().timestamp())
+        };
+
+        write_observation("first@example.test", 0.5);
+        let original_binding = fs::read(&binding).unwrap();
+        assert_eq!(read_observation().unwrap().effective_remaining, 50);
+
+        clear_profile_login_files(&profile, Some(&path)).unwrap();
+        assert!(!profile.exists());
+        assert!(!path.exists());
+        assert!(!binding.exists());
+        assert!(read_observation().is_none());
+        clear_profile_login_files(&profile, Some(&path)).unwrap();
+
+        fs::create_dir_all(&profile).unwrap();
+        write_observation("second@example.test", 0.2);
+        assert_ne!(fs::read(&binding).unwrap(), original_binding);
+        assert_eq!(read_observation().unwrap().effective_remaining, 20);
+        fs::remove_dir_all(config_dir).unwrap();
     }
 
     #[test]

@@ -68,6 +68,8 @@ pub struct ContractAccount {
     pub plan: Option<String>,
     /// "t3" | "native_cli" | "extra_dir" | "legacy" | "unknown"
     pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_connected: Option<bool>,
     pub bindings: ContractBindings,
     /// "ok" | "stale" | "cooldown" | "idle" | "expired" | "error"
     /// ("idle": the token lapsed from disuse; numbers are last-known with resets applied.)
@@ -209,6 +211,7 @@ fn build_account(
         display_name: acc.name.clone(),
         plan: acc.plan.clone(),
         source_kind,
+        agy_connected: None,
         bindings,
         status: acc.status.clone(),
         usable,

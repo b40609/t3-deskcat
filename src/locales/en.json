@@ -679,5 +679,21 @@
   "執行器（依序接手，任一家沒額度就換下一棒）": "Executors (tried in order; if one runs out of quota the next takes over)",
   "最近接力": "Recent relays",
   "切換失敗：{e}": "Could not switch: {e}",
-  "已換號，需手動續跑": "Switched, resume it manually"
+  "已換號，需手動續跑": "Switched, resume it manually",
+  "連結 Google": "Connect Google",
+  "查看官方額度": "View official quota",
+  "已連結": "Connected",
+  "在瀏覽器開啟 Google": "Open Google in browser",
+  "貼上 Google 授權碼": "Paste the Google authorization code",
+  "完成連結": "Complete connection",
+  "重試": "Retry",
+  "請在瀏覽器選擇對應的 Google 帳號": "Select the matching Google account in your browser",
+  "正在準備 Google 登入": "Preparing Google sign-in",
+  "正在確認授權": "Confirming authorization",
+  "Google 帳號已連結": "Google account connected",
+  "連結未完成，請重試": "Connection incomplete. Try again.",
+  "這次連結已逾時，請重試": "This connection timed out. Try again.",
+  "這次連結已取消": "This connection was canceled.",
+  "已開啟官方額度": "Opened the official quota view",
+  "顯示上次記錄的額度": "Showing the last observed quota"
 }
