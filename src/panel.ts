@@ -910,6 +910,7 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?
 
   let body: string;
   let note = "";
+  let quotaChip = "";
   if (isExpired && !isExpiredLastKnown) {
     body = `<span class="status expired">${escapeHtml(acc.error ?? t("授權過期，請重登"))}</span>`;
   } else if (isIdle && !hasIdleData) {
@@ -924,6 +925,9 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?
     body = wins.length
       ? wins.map((w) => renderWindow(w, acc.provider, acc.id, isLockedByLonger(w, longerDepleted))).join("")
       : `<span class="status stale">${t("沒有用量資料")}</span>`;
+    if (!isExpired && acc.effectiveRemaining <= 0 && acc.primaryWindows.length > 0 && depletionStillObserved(acc)) {
+      quotaChip = exhaustedChip(acc, acc.primaryWindows);
+    }
     if (isExpiredLastKnown) {
       note = `<span class="acc-note warn" title="${escapeHtml(acc.error ?? "")}">${t("憑證過期")} · ${ageLabel(acc.updatedAt)}</span>`;
     } else if (isStale && acc.error) {
@@ -940,7 +944,7 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?
       <div class="row-main">
         <div class="row-title">
           <span class="name" title="${escapeHtml(accountNameTitle(acc))}">${escapeHtml(displayName(acc))}</span>
-          ${provChip}${plan}${note}
+          ${provChip}${plan}${quotaChip}${note}
           <button type="button" class="row-more-btn" data-acc-more="${escapeHtml(acc.id)}" title="${t("更多操作")}"><svg><use href="#i-more" /></svg></button>
         </div>
         <div class="wins">${body}</div>
@@ -1088,7 +1092,7 @@ function isLockedByLonger(
 /** Neutral pill naming which quota window hit 0% (prioritizes longer bottleneck: Mo > Wk > 5h). */
 function exhaustedChip(acc: AccountQuota, wins: AccountQuota["primaryWindows"]): string {
   const pool = wins.length ? wins : acc.primaryWindows;
-  const zeros = pool.filter((w) => w.remainingPercent <= 0);
+  const zeros = pool.filter((w) => w.remainingPercent <= 0 && antigravityWindowObs(acc, w) !== "pending");
   zeros.sort((a, b) => windowPriorityRank(a.label) - windowPriorityRank(b.label));
   const hit = zeros[0];
   const label = hit
