@@ -32,6 +32,7 @@ let activity: AgentActivity = { state: "unknown", accountId: null, lastWrite: 0 
 let hudItems: HudItem[] = [];
 let focus: Focus | null = null;
 let hoveredIdx = 0;
+let privacyShieldActive = false;
 
 const defaultSettings: AppSettings = {
   petSize: 64,
@@ -157,6 +158,21 @@ function renderSingleHudBody(
 
 function renderHudCard() {
   const settings = currentSnapshot?.settings ?? defaultSettings;
+  const shieldOn = privacyShieldActive && settings.petPrivacyMask !== false;
+  if (shieldOn) {
+    const skey = `shield|${petSize}|${settings.language ?? "system"}`;
+    if (skey === lastHudKey) return;
+    lastHudKey = skey;
+    hudCard.classList.remove("multi", "horizontal", "vertical", "dense-multi", "stale");
+    hudCard.innerHTML = `
+      <div class="hud-head">
+        <span class="hud-tile antigravity"><svg><use href="#m-antigravity" /></svg></span>
+        <span class="hud-name">${escapeHtml(t("貓爪隱私遮蔽中"))}</span>
+      </div>
+      <div class="hud-empty">${escapeHtml(t("偵測到密碼輸入，已暫停觀測"))}</div>
+    `;
+    return;
+  }
   const offline = !!currentSnapshot?.offline;
   const hudCount = Math.max(1, Math.min(4, settings.hudCount ?? 1));
   const hudLayout = settings.hudLayout === "horizontal" ? "horizontal" : "vertical";
@@ -280,6 +296,26 @@ function frame(now: number) {
     return;
   }
   lastHudKey = "";
+  if (privacyShieldActive && settings.petPrivacyMask !== false) {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const s = Math.min(canvas.width, canvas.height);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(s / 2, s / 2, s * 0.44, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(21, 24, 31, 0.94)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(108, 158, 255, 0.45)";
+    ctx.lineWidth = Math.max(1.5, s * 0.03);
+    ctx.stroke();
+    ctx.fillStyle = "#f2f4f8";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = `600 ${Math.max(10, Math.round(s * 0.16))}px "Segoe UI", sans-serif`;
+    ctx.fillText(t("遮蔽中"), s / 2, s / 2);
+    ctx.restore();
+    return;
+  }
   // Keep animation speed the same as the old 50 fps loop.
   tick = (tick + animSpeedFactor(settings) * (50 / 24)) % 10000;
   const effectiveMood = previewMoodOverride ?? currentMood;
@@ -334,6 +370,8 @@ function bubbleLines(): string[] {
 }
 
 function showBubble() {
+  const s = currentSnapshot?.settings ?? defaultSettings;
+  if (privacyShieldActive && s.petPrivacyMask !== false) return;
   bubbleShown = true;
   invoke("show_bubble", { lines: bubbleLines() }).catch(() => {});
 }
@@ -460,6 +498,13 @@ async function init() {
     previewTimeout = window.setTimeout(() => {
       previewMoodOverride = null;
     }, 3000);
+  });
+
+  await listen<boolean>("pet-privacy-shield", (event) => {
+    privacyShieldActive = Boolean(event.payload);
+    if (privacyShieldActive) hideBubble();
+    lastHudKey = "";
+    renderHudCard();
   });
 
   const existing = await invoke<DashboardSnapshot | null>("get_snapshot");

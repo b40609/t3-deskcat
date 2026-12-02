@@ -31,6 +31,17 @@ import { setPriceOverrides, UsageLedger } from "./usage.mjs";
 import { readAntigravityObservation, historicalAntigravityQuota, observationConfigDir } from "./agy-observation.mjs";
 import { createAgyConnect } from "./agy-connect.mjs";
 import { createAutoRelayMonitor } from "./auto-relay.mjs";
+import {
+  fixOmniKitDoctor,
+  getOmniKitCockpit,
+  getOmniKitDispatchStats,
+  getOmniKitDoctor,
+  getOmniKitWorkbench,
+  launchOmniKitWorktree,
+  refreshOmniKitCockpit,
+  retireLegacyCockpitServer,
+  searchOmniKitMem,
+} from "./cockpit.mjs";
 import { getWarRoom, refreshWarRoom, safeOpenUrl } from "./warroom.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -204,10 +215,12 @@ const DEFAULT_SETTINGS = {
   mobileEnabled: true,
   mobilePort: 8765,
   extraAccountDirs: [],
+  drawerHotkey: "Alt+O",
+  petPrivacyMask: true,
 };
 
 const DESKTOP_ONLY_KEYS = [
-  "launchAtStartup", "showPet", "hotkey", "panelPosition", "panelPinned",
+  "launchAtStartup", "showPet", "hotkey", "drawerHotkey", "petPrivacyMask", "panelPosition", "panelPinned",
   "panelX", "panelY", "panelWidth", "panelHeight", "petX", "petY",
   "hudCount", "hudLayout", "hudStrategy", "hudScope", "hudPinActive", "hudPinnedIds",
   "extraAccountDirs", "ignoredAccounts", "mobileEnabled", "mobilePort",
@@ -1698,7 +1711,8 @@ async function handleInvoke(cmd, args, ctx = {}) {
   };
 
   if (cmd === "get_snapshot") {
-    return state.snapshot ?? (await runRefresh("startup"));
+    const base = state.snapshot ?? (await runRefresh("startup"));
+    return isLoopback ? { ...base, petPrivacyShield: Date.now() < (state.petPrivacyShieldUntil ?? 0) } : base;
   }
   if (cmd === "get_omnikit_warroom") {
     return await getWarRoom();
@@ -1706,6 +1720,69 @@ async function handleInvoke(cmd, args, ctx = {}) {
   if (cmd === "refresh_omnikit_warroom") {
     requireLoopback(); // spawns the local OmniKit collector
     return await refreshWarRoom();
+  }
+  if (cmd === "get_omnikit_cockpit") {
+    return await getOmniKitCockpit();
+  }
+  if (cmd === "refresh_omnikit_cockpit") {
+    requireLoopback();
+    return await refreshOmniKitCockpit();
+  }
+  if (cmd === "get_omnikit_doctor") {
+    return await getOmniKitDoctor({ force: isLoopback && Boolean(args?.force) });
+  }
+  if (cmd === "fix_omnikit_doctor") {
+    requireLoopback();
+    return await fixOmniKitDoctor();
+  }
+  if (cmd === "get_omnikit_workbench") {
+    return await getOmniKitWorkbench({ force: isLoopback && Boolean(args?.force) });
+  }
+  if (cmd === "get_omnikit_dispatch_stats") {
+    return await getOmniKitDispatchStats({ force: isLoopback && Boolean(args?.force) });
+  }
+  if (cmd === "search_omnikit_mem") {
+    return await searchOmniKitMem({ projectId: args?.projectId, query: args?.query });
+  }
+  if (cmd === "launch_omnikit_worktree") {
+    requireLoopback();
+    return await launchOmniKitWorktree(args ?? {});
+  }
+  if (cmd === "retire_legacy_cockpit_server") {
+    requireLoopback();
+    return await retireLegacyCockpitServer();
+  }
+  if (cmd === "set_pet_privacy_shield") {
+    requireLoopback();
+    const active = Boolean(args?.active);
+    state.petPrivacyShieldUntil = active ? Date.now() + 180_000 : 0;
+    return { ok: true, active };
+  }
+  if (cmd === "open_cockpit") {
+    requireLoopback();
+    const q = new URLSearchParams({ host: "desktop" });
+    if (typeof args?.tab === "string" && /^[a-z0-9_-]{1,24}$/i.test(args.tab)) q.set("tab", args.tab);
+    if (typeof args?.projectId === "string" && /^[a-z0-9._-]{1,64}$/i.test(args.projectId)) q.set("project", args.projectId);
+    if (typeof args?.specId === "string" && /^[a-z0-9._-]{1,80}$/i.test(args.specId)) q.set("spec", args.specId);
+    if (typeof args?.nextAc === "string" && args.nextAc.trim()) q.set("ac", args.nextAc.trim().slice(0, 80));
+    const targetUrl = `http://127.0.0.1:${currentPort}/cockpit.html?${q.toString()}`;
+    if (process.platform === "win32") {
+      const edgeCandidates = [
+        join(process.env["ProgramFiles(x86)"] || "C:/Program Files (x86)", "Microsoft/Edge/Application/msedge.exe"),
+        join(process.env.ProgramFiles || "C:/Program Files", "Microsoft/Edge/Application/msedge.exe"),
+        join(process.env.LOCALAPPDATA || "", "Microsoft/Edge/Application/msedge.exe"),
+      ];
+      const edge = edgeCandidates.find((p) => p && existsSync(p));
+      if (edge) {
+        spawn(edge, [`--app=${targetUrl}`], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+        return { ok: true, url: targetUrl };
+      }
+      spawn("explorer.exe", [targetUrl], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+      return { ok: true, url: targetUrl };
+    }
+    const opener = process.platform === "darwin" ? "open" : "xdg-open";
+    spawn(opener, [targetUrl], { detached: true, stdio: "ignore" }).unref();
+    return { ok: true, url: targetUrl };
   }
   if (cmd === "open_omnikit_url") {
     requireLoopback();
@@ -2078,7 +2155,7 @@ async function handleRequest(req, res) {
     return send(res, 503, "text/plain; charset=utf-8", "Run `npm run build` first.");
   }
 
-  if (pathname === "/analytics.html" || pathname.startsWith("/assets/")) {
+  if (pathname === "/analytics.html" || pathname === "/cockpit.html" || pathname.startsWith("/assets/")) {
     const rel = pathname.replace(/^\/+/, "");
     if (rel.includes("..")) return send(res, 404, "text/plain", "not found");
     const full = resolve(DIST_DIR, rel);

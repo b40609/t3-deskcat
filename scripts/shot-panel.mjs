@@ -124,7 +124,7 @@ const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/cs
 const ORIGIN = "http://deskcat.fixture";
 
 const WARROOM_FIXTURE = {
-  present: true, stale: false, unsupported_schema: false, schema_version: 2, generated_at: "2026-12-01T01:00:00Z",
+  present: true, stale: false, unsupported_schema: false, schema_version: 2, contract_version: "2.1", b2_ready: true, generated_at: "2026-12-01T01:00:00Z",
   attention: [
     { kind: "needs_me", project_id: "t3-deskcat", project_name: "t3-deskcat", thread_id: "t1", title: "M1 cache quota + war room HUD acceptance review with a very long title",
       is_mainline: true, status_tag: "【等你決定】", reason: "等你回答", provider_instance_id: "claude_ryan", model: "claude-opus-5-5",
@@ -139,6 +139,9 @@ const WARROOM_FIXTURE = {
   running: [
     { kind: "running", project_id: "brand", project_name: "brand", thread_id: "t3", title: "跑測試", is_mainline: false, status_tag: "",
       reason: "", provider_instance_id: "codex_a", model: "gpt-6.2", updated_at: "2026-12-01T00:58:00Z", open_url: "https://example.com/t3" },
+  ],
+  pending_specs: [
+    { project_id: "OmniKit", project_name: "OmniKit", spec_id: "S-2026-12-02-wave3-cockpit", path: "specs/S-2026-12-02-wave3-cockpit.md", passed: 0, total: 7, pct: 0, next_ac: "AC-1", local_available: true },
   ],
   sick_count: 1, error: null,
 };

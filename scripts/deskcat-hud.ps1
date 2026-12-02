@@ -184,6 +184,26 @@ function Ensure-WebServer {
     return $false
 }
 
+function Open-CockpitApp([string]$Tab = "", [string]$ProjectId = "", [string]$SpecId = "", [string]$NextAc = "") {
+    $q = "host=desktop"
+    if ($Tab) { $q += "&tab=$([Uri]::EscapeDataString($Tab))" }
+    if ($ProjectId) { $q += "&project=$([Uri]::EscapeDataString($ProjectId))" }
+    if ($SpecId) { $q += "&spec=$([Uri]::EscapeDataString($SpecId))" }
+    if ($NextAc) { $q += "&ac=$([Uri]::EscapeDataString($NextAc))" }
+    $targetUrl = "$($script:baseUrl)/cockpit.html?$q"
+    $edgeCandidates = @(
+        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+        "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+        "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe"
+    )
+    $edge = $edgeCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if ($edge) {
+        Start-Process -FilePath $edge -ArgumentList "--app=$targetUrl"
+    } else {
+        Start-Process $targetUrl
+    }
+}
+
 function Open-InBrowser {
     $openScript = Join-Path $PSScriptRoot "open-web-app.ps1"
     if (Test-Path $openScript) {
@@ -725,9 +745,12 @@ $script:panelWin = $null
 $script:webView = $null
 $script:wv2InitStarted = $false
 $script:registeredHotkey = $null
+$script:registeredDrawerHotkey = $null
+$script:privacyShieldActive = $false
 $script:hudHwnd = [IntPtr]::Zero
 $script:trayIcon = $null
 $script:HOTKEY_ID = 0x4443
+$script:HOTKEY_DRAWER_ID = 0x4444
 
 $initGeom = Load-PanelGeom
 $script:panelW = if ($initGeom -and $initGeom.w -ge 320 -and $initGeom.w -le 860) { [double]$initGeom.w } else { 390.0 }
@@ -744,24 +767,36 @@ function Apply-HudOpacity {
 $window.Add_MouseEnter({ $script:hoveringHud = $true; Apply-HudOpacity })
 $window.Add_MouseLeave({ $script:hoveringHud = $false; Apply-HudOpacity })
 
-function Sync-GlobalHotkey([string]$Combo) {
+function Sync-GlobalHotkey([string]$Combo, [string]$DrawerCombo = "Alt+O") {
     if ($isTestMode -or $script:hudHwnd -eq [IntPtr]::Zero) { return }
     $norm = if ($Combo) { $Combo.Trim() } else { "" }
-    if ($norm -eq $script:registeredHotkey) { return }
-    [void][DeskCatWin32]::UnregisterHotKey($script:hudHwnd, $script:HOTKEY_ID)
-    $script:registeredHotkey = $norm
-    if (-not $norm) {
-        try { [void](Invoke-DeskCatApi "report_hotkey_status" @{ error = $null }) } catch {}
-        return
+    if ($norm -ne $script:registeredHotkey) {
+        [void][DeskCatWin32]::UnregisterHotKey($script:hudHwnd, $script:HOTKEY_ID)
+        $script:registeredHotkey = $norm
+        if (-not $norm) {
+            try { [void](Invoke-DeskCatApi "report_hotkey_status" @{ error = $null }) } catch {}
+        } else {
+            $parsed = Parse-Hotkey $norm
+            if (-not $parsed) {
+                try { [void](Invoke-DeskCatApi "report_hotkey_status" @{ error = "不支援的快捷鍵格式：$norm" }) } catch {}
+            } else {
+                $ok = [DeskCatWin32]::RegisterHotKey($script:hudHwnd, $script:HOTKEY_ID, $parsed.Mods, $parsed.Vk)
+                $errMsg = if ($ok) { $null } else { "快捷鍵 $norm 已被其他程式佔用，請換一組" }
+                try { [void](Invoke-DeskCatApi "report_hotkey_status" @{ error = $errMsg }) } catch {}
+            }
+        }
     }
-    $parsed = Parse-Hotkey $norm
-    if (-not $parsed) {
-        try { [void](Invoke-DeskCatApi "report_hotkey_status" @{ error = "不支援的快捷鍵格式：$norm" }) } catch {}
-        return
+    $dNorm = if ($null -ne $DrawerCombo) { $DrawerCombo.Trim() } else { "Alt+O" }
+    if ($dNorm -ne $script:registeredDrawerHotkey) {
+        [void][DeskCatWin32]::UnregisterHotKey($script:hudHwnd, $script:HOTKEY_DRAWER_ID)
+        $script:registeredDrawerHotkey = $dNorm
+        if ($dNorm -and ($dNorm -ine $norm)) {
+            $dParsed = Parse-Hotkey $dNorm
+            if ($dParsed) {
+                [void][DeskCatWin32]::RegisterHotKey($script:hudHwnd, $script:HOTKEY_DRAWER_ID, $dParsed.Mods, $dParsed.Vk)
+            }
+        }
     }
-    $ok = [DeskCatWin32]::RegisterHotKey($script:hudHwnd, $script:HOTKEY_ID, $parsed.Mods, $parsed.Vk)
-    $errMsg = if ($ok) { $null } else { "快捷鍵 $norm 已被其他程式佔用，請換一組" }
-    try { [void](Invoke-DeskCatApi "report_hotkey_status" @{ error = $errMsg }) } catch {}
 }
 
 function Apply-PanelVisuals {
@@ -994,6 +1029,17 @@ function Handle-HostWebMessage([string]$RawJson) {
         }
         "end_interaction" {
             Stop-PanelInteraction $true
+        }
+        "open_cockpit" {
+            $tab = if ($msg.tab) { [string]$msg.tab } else { "" }
+            $pidStr = if ($msg.projectId) { [string]$msg.projectId } else { "" }
+            $specStr = if ($msg.specId) { [string]$msg.specId } else { "" }
+            $acStr = if ($msg.nextAc) { [string]$msg.nextAc } else { "" }
+            Open-CockpitApp $tab $pidStr $specStr $acStr
+        }
+        "pet_privacy_shield" {
+            $script:privacyShieldActive = [bool]$msg.active
+            Refresh-Once
         }
     }
 }
@@ -1326,8 +1372,13 @@ if ($SelfTestPanel) {
 # ---- HUD Context Menu
 $ctx = New-Object System.Windows.Controls.ContextMenu
 
+$miCockpit = New-Object System.Windows.Controls.MenuItem
+$miCockpit.Header = "開啟 OmniKit 指揮中心"
+$miCockpit.Add_Click({ Open-CockpitApp })
+[void]$ctx.Items.Add($miCockpit)
+
 $miToggle = New-Object System.Windows.Controls.MenuItem
-$miToggle.Header = "開啟 / 收合面板"
+$miToggle.Header = "展開 / 收合戰情抽屜 (Alt+O)"
 $miToggle.Add_Click({ Toggle-AdjacentPanel })
 [void]$ctx.Items.Add($miToggle)
 
@@ -1391,7 +1442,10 @@ if (-not $isTestMode) {
     $ni.Text = "T3 DeskCat"
     $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
 
-    $tmOpen = $trayMenu.Items.Add("開啟 / 收合面板")
+    $tmCockpit = $trayMenu.Items.Add("開啟 OmniKit 指揮中心")
+    $tmCockpit.Add_Click({ $window.Dispatcher.BeginInvoke([System.Action]{ Open-CockpitApp }) | Out-Null })
+
+    $tmOpen = $trayMenu.Items.Add("展開 / 收合戰情抽屜 (Alt+O)")
     $tmOpen.Add_Click({ $window.Dispatcher.BeginInvoke([System.Action]{ Toggle-AdjacentPanel }) | Out-Null })
 
     $tmHud = $trayMenu.Items.Add("顯示 / 隱藏浮動卡片")
@@ -1631,11 +1685,34 @@ function Update-HudView($data) {
     }
 
     # Sync global hotkey and showPet visibility
-    Sync-GlobalHotkey ([string]$s.hotkey)
+    $drawerHk = if ($null -ne $s.drawerHotkey) { [string]$s.drawerHotkey } else { "Alt+O" }
+    Sync-GlobalHotkey ([string]$s.hotkey) $drawerHk
     if (-not $isTestMode -and $script:hudStarted) {
         $wantPet = ($s.showPet -ne $false)
         if ($wantPet -and -not $window.IsVisible) { $window.Show() }
         elseif (-not $wantPet -and $window.IsVisible) { $window.Hide() }
+    }
+
+    $remoteShield = ($null -ne $data.petPrivacyShield) -and ([bool]$data.petPrivacyShield)
+    if (($script:privacyShieldActive -or $remoteShield) -and ($s.petPrivacyMask -ne $false)) {
+        $rowsPanel.Orientation = "Vertical"
+        $card.Background = $pal.Bg
+        $card.BorderBrush = $pal.Border
+        $card.BorderThickness = New-Object System.Windows.Thickness(1)
+        $card.Padding = New-Object System.Windows.Thickness(12, 9, 12, 10)
+        $shieldTitle = New-Object System.Windows.Controls.TextBlock
+        $shieldTitle.Text = "貓爪隱私遮蔽中"
+        $shieldTitle.FontFamily = New-Object System.Windows.Media.FontFamily("Segoe UI Semibold")
+        $shieldTitle.FontSize = 11.5
+        $shieldTitle.Foreground = $pal.Text
+        [void]$rowsPanel.Children.Add($shieldTitle)
+        $shieldSub = New-Object System.Windows.Controls.TextBlock
+        $shieldSub.Text = "偵測到密碼輸入，已暫停觀測"
+        $shieldSub.FontSize = 9.5
+        $shieldSub.Foreground = $pal.Muted
+        $shieldSub.Margin = New-Object System.Windows.Thickness(0, 2, 0, 0)
+        [void]$rowsPanel.Children.Add($shieldSub)
+        return
     }
 
     $petSize = if ($s.petSize -ge 48 -and $s.petSize -le 128) { [double]$s.petSize } else { 64.0 }
@@ -1749,9 +1826,19 @@ $window.Add_SourceInitialized({
     if ($src) {
         $src.AddHook([System.Windows.Interop.HwndSourceHook]{
             param([IntPtr]$hwnd, [int]$msg, [IntPtr]$wParam, [IntPtr]$lParam, [ref]$handled)
-            if ($msg -eq [DeskCatWin32]::WM_HOTKEY -and $wParam.ToInt32() -eq $script:HOTKEY_ID) {
-                $handled.Value = $true
-                Toggle-AdjacentPanel
+            if ($msg -eq [DeskCatWin32]::WM_HOTKEY) {
+                $hkId = $wParam.ToInt32()
+                if ($hkId -eq $script:HOTKEY_ID) {
+                    $handled.Value = $true
+                    Toggle-AdjacentPanel
+                } elseif ($hkId -eq $script:HOTKEY_DRAWER_ID) {
+                    $handled.Value = $true
+                    $wasVis = [bool]($script:panelWin -and $script:panelWin.IsVisible)
+                    Toggle-AdjacentPanel
+                    if (-not $wasVis -and $script:webView -and $script:webView.CoreWebView2) {
+                        try { $script:webView.CoreWebView2.PostWebMessageAsString('{"type":"focus_warroom"}') } catch {}
+                    }
+                }
             }
             return [IntPtr]::Zero
         })
@@ -1833,6 +1920,7 @@ $window.Add_Closed({
     }
     if ($script:hudHwnd -ne [IntPtr]::Zero) {
         [void][DeskCatWin32]::UnregisterHotKey($script:hudHwnd, $script:HOTKEY_ID)
+        [void][DeskCatWin32]::UnregisterHotKey($script:hudHwnd, $script:HOTKEY_DRAWER_ID)
     }
     if ($script:panelWin) { try { $script:panelWin.Close() } catch {} }
     if ($script:trayIcon) {

@@ -56,6 +56,29 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
   if (cmd === "set_panel_pinned") {
     postHostMessage({ type: "set_panel_pinned", pinned: Boolean(args?.pinned) });
   }
+  if (cmd === "set_pet_privacy_shield") {
+    const active = Boolean(args?.active);
+    postHostMessage({ type: "pet_privacy_shield", active });
+    if (!isRemote) {
+      await fetch("/api/invoke/set_pet_privacy_shield", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-DeskCat-Invoke": "1" },
+        body: JSON.stringify({ active }),
+        cache: "no-store",
+      }).catch(() => {});
+    }
+    return null as T;
+  }
+  if (cmd === "open_cockpit" && hasWebViewHost) {
+    postHostMessage({
+      type: "open_cockpit",
+      tab: args?.tab ?? "",
+      projectId: args?.projectId ?? "",
+      specId: args?.specId ?? "",
+      nextAc: args?.nextAc ?? "",
+    });
+    return { ok: true } as T;
+  }
   const r = await fetch(`/api/invoke/${encodeURIComponent(cmd)}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-DeskCat-Invoke": "1" },

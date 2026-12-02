@@ -21,10 +21,24 @@ export function defaultSnapshotPath(home = homedir()) {
 }
 
 export function collectorCandidates(home = homedir()) {
-  return [
+  const out = [];
+  if (process.env.OMNIKIT_REPO_ROOT) {
+    out.push(join(process.env.OMNIKIT_REPO_ROOT, "engine", "cockpit", "collector.py"));
+  }
+  try {
+    const cfgPath = join(home, ".omnikit", "config.json");
+    if (existsSync(cfgPath)) {
+      const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+      if (cfg?.dev_link === true && typeof cfg.repo === "string" && cfg.repo.trim()) {
+        out.push(join(cfg.repo.trim(), "engine", "cockpit", "collector.py"));
+      }
+    }
+  } catch {}
+  out.push(
     join(home, ".omnikit", "current", "engine", "cockpit", "collector.py"),
-    "C:/Users/user/Desktop/OmniKit/engine/cockpit/collector.py",
-  ];
+    join(home, "Desktop", "OmniKit", "engine", "cockpit", "collector.py"),
+  );
+  return out;
 }
 
 /**
@@ -82,17 +96,77 @@ function schemaVersionOf(doc) {
   return typeof v === "number" && Number.isFinite(v) ? Math.floor(v) : 1;
 }
 
+function isContract21OrNewer(cv) {
+  if (typeof cv !== "string") return false;
+  const m = /^(\d+)\.(\d+)/.exec(cv.trim());
+  if (!m) return false;
+  return Number(m[1]) > 2 || (Number(m[1]) === 2 && Number(m[2]) >= 1);
+}
+
+function extractPendingSpecs(doc) {
+  const cv = typeof doc?.contract_version === "string" ? doc.contract_version : null;
+  if (!isContract21OrNewer(cv) || !doc?.b2 || typeof doc.b2 !== "object") return [];
+  const b2Projs = doc.b2.projects;
+  if (!b2Projs || typeof b2Projs !== "object") return [];
+  const nameByKey = new Map();
+  const localByKey = new Map();
+  if (Array.isArray(doc.projects)) {
+    for (const p of doc.projects) {
+      if (!p || typeof p !== "object") continue;
+      const pid = str(p.id);
+      if (!pid) continue;
+      const key = pid.toLowerCase();
+      nameByKey.set(key, str(p.name) || pid);
+      localByKey.set(key, { id: pid, local: Boolean(p.local_available) });
+    }
+  }
+  const out = [];
+  for (const [key, entry] of Object.entries(b2Projs)) {
+    const sp = entry?.specs;
+    if (!sp || sp.status !== "ok" || !Array.isArray(sp.specs)) continue;
+    const meta = localByKey.get(key.toLowerCase());
+    const projId = meta?.id || key;
+    const projName = nameByKey.get(key.toLowerCase()) || projId;
+    const localAvailable = meta ? meta.local : true;
+    for (const s of sp.specs) {
+      if (!s || s.status !== "ok") continue;
+      const total = typeof s.total === "number" && Number.isFinite(s.total) ? Math.max(0, Math.floor(s.total)) : 0;
+      const passed = typeof s.passed === "number" && Number.isFinite(s.passed) ? Math.max(0, Math.floor(s.passed)) : 0;
+      if (total <= 0 || passed >= total) continue;
+      const pct = typeof s.pct === "number" && Number.isFinite(s.pct) ? Math.floor(s.pct) : Math.floor((passed * 100) / total);
+      out.push({
+        project_id: projId,
+        project_name: projName,
+        spec_id: str(s.id),
+        path: str(s.path),
+        passed,
+        total,
+        pct,
+        next_ac: s.next_ac ? str(s.next_ac) : null,
+        local_available: localAvailable,
+      });
+    }
+  }
+  out.sort((a, b) => (a.pct - b.pct) || a.project_name.localeCompare(b.project_name) || a.spec_id.localeCompare(b.spec_id));
+  return out.slice(0, 12);
+}
+
 /** Pure: snapshot document -> WarRoomView (without `stale` / `error`). */
 export function buildView(doc) {
   const schema = schemaVersionOf(doc);
+  const contractVersion = typeof doc?.contract_version === "string" ? doc.contract_version : null;
+  const b2Ready = isContract21OrNewer(contractVersion) && Boolean(doc?.b2 && typeof doc.b2 === "object" && !Array.isArray(doc.b2));
   const view = {
     present: true,
     stale: false,
     unsupported_schema: schema > SUPPORTED_SCHEMA_VERSION,
     schema_version: schema,
+    contract_version: contractVersion,
+    b2_ready: b2Ready,
     generated_at: typeof doc?.generated_at === "string" ? doc.generated_at : null,
     attention: [],
     running: [],
+    pending_specs: extractPendingSpecs(doc),
     sick_count: 0,
     error: null,
   };
@@ -144,9 +218,12 @@ function absentView(error = null) {
     stale: false,
     unsupported_schema: false,
     schema_version: 1,
+    contract_version: null,
+    b2_ready: false,
     generated_at: null,
     attention: [],
     running: [],
+    pending_specs: [],
     sick_count: 0,
     error,
   };

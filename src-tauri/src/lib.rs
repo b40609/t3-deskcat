@@ -24,6 +24,7 @@ mod support;
 mod tray_icon;
 mod usage_stats;
 mod warroom;
+mod cockpit;
 
 use crate::discovery::{discover_accounts, DiscoveredAccount};
 use crate::models::{
@@ -270,6 +271,20 @@ async fn remote_invoke(
                 .unwrap_or_default();
             json(serde_json::to_value(v))
         }
+        "get_omnikit_cockpit" => {
+            let v = tokio::task::spawn_blocking(cockpit::load_cockpit_sync)
+                .await
+                .unwrap_or_default();
+            json(serde_json::to_value(v))
+        }
+        "get_omnikit_doctor" => Ok(cockpit::get_doctor(false).await),
+        "get_omnikit_workbench" => Ok(cockpit::get_workbench(false).await),
+        "get_omnikit_dispatch_stats" => Ok(cockpit::get_dispatch_stats(false).await),
+        "search_omnikit_mem" => {
+            let pid = args.get("projectId").and_then(|v| v.as_str()).map(str::to_string);
+            let q = args.get("query").and_then(|v| v.as_str()).map(str::to_string);
+            Ok(cockpit::search_mem(pid, q).await)
+        }
         "get_settings" => json(serde_json::to_value(state.0.lock().map(|g| g.settings.clone()).unwrap_or_default())),
         "refresh_now" => json(serde_json::to_value(run_refresh(&app, &state, RefreshReason::Manual).await)),
         "rescan_accounts" => json(serde_json::to_value(run_refresh(&app, &state, RefreshReason::DiscoverOnly).await)),
@@ -286,6 +301,8 @@ async fn remote_invoke(
             next.launch_at_startup = cur.launch_at_startup;
             next.show_pet = cur.show_pet;
             next.hotkey = cur.hotkey.clone();
+            next.drawer_hotkey = cur.drawer_hotkey.clone();
+            next.pet_privacy_mask = cur.pet_privacy_mask;
             next.panel_position = cur.panel_position.clone();
             next.panel_pinned = cur.panel_pinned;
             next.panel_x = cur.panel_x;
@@ -454,6 +471,8 @@ fn update_settings(
     let new_startup;
     let old_hotkey;
     let new_hotkey;
+    let old_drawer_hotkey;
+    let new_drawer_hotkey;
     let old_panel_position;
     let new_panel_position;
     let new_panel_theme;
@@ -470,6 +489,7 @@ fn update_settings(
         let mut guard = state.0.lock().map_err(|_| "State poisoned".to_string())?;
         old_startup = guard.settings.launch_at_startup;
         old_hotkey = guard.settings.hotkey.clone();
+        old_drawer_hotkey = guard.settings.drawer_hotkey.clone();
         old_panel_position = guard.settings.panel_position.clone();
         let mut clean = new_settings;
         settings::sanitize(&mut clean);
@@ -504,6 +524,7 @@ fn update_settings(
         new_hud_layout = clean.hud_layout.clone();
         new_startup = clean.launch_at_startup;
         new_hotkey = clean.hotkey.clone();
+        new_drawer_hotkey = clean.drawer_hotkey.clone();
         new_panel_position = clean.panel_position.clone();
         new_panel_theme = clean.panel_theme.clone();
         new_panel_opacity = clean.panel_opacity;
@@ -579,8 +600,8 @@ fn update_settings(
         };
     }
 
-    if new_hotkey != old_hotkey {
-        let err = apply_hotkey(&app, &new_hotkey);
+    if new_hotkey != old_hotkey || new_drawer_hotkey != old_drawer_hotkey {
+        let err = apply_hotkeys(&app, &new_hotkey, &new_drawer_hotkey);
         if let Ok(mut g) = state.0.lock() {
             g.hotkey_error = err;
         }
@@ -631,20 +652,29 @@ fn toggle_panel_window(app: &AppHandle) -> Option<bool> {
     }
 }
 
-/// (Re)register the global shortcut. Returns a user-facing error, if any.
-fn apply_hotkey(app: &AppHandle, combo: &str) -> Option<String> {
+/// (Re)register both the user's panel shortcut and the OmniKit `Alt+O` War Room drawer shortcut.
+fn apply_hotkeys(app: &AppHandle, combo: &str, drawer_combo: &str) -> Option<String> {
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
-    if combo.trim().is_empty() {
-        return None;
+    let mut primary_err = None;
+    let c1 = combo.trim();
+    if !c1.is_empty() {
+        match c1.parse::<Shortcut>() {
+            Ok(sc) => {
+                if gs.register(sc).is_err() {
+                    primary_err = Some(tr!("{combo} 無法註冊，可能已被其他程式佔用", combo = c1));
+                }
+            }
+            Err(_) => primary_err = Some(tr!("{combo} 不是有效的快捷鍵", combo = c1)),
+        }
     }
-    match combo.parse::<Shortcut>() {
-        Ok(sc) => gs
-            .register(sc)
-            .err()
-            .map(|_| tr!("{combo} 無法註冊，可能已被其他程式佔用", combo = combo)),
-        Err(_) => Some(tr!("{combo} 不是有效的快捷鍵", combo = combo)),
+    let c2 = drawer_combo.trim();
+    if !c2.is_empty() && !c2.eq_ignore_ascii_case(c1) {
+        if let Ok(sc2) = c2.parse::<Shortcut>() {
+            let _ = gs.register(sc2);
+        }
     }
+    primary_err
 }
 
 #[tauri::command]
@@ -923,6 +953,121 @@ async fn refresh_omnikit_warroom(app: AppHandle) -> warroom::WarRoomView {
     view.refresh = Some(result);
     let _ = app.emit("omnikit-warroom", &view);
     view
+}
+
+#[tauri::command]
+async fn get_omnikit_cockpit() -> serde_json::Value {
+    tauri::async_runtime::spawn_blocking(cockpit::load_cockpit_sync)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn refresh_omnikit_cockpit(app: AppHandle) -> serde_json::Value {
+    let result = warroom::run_collector().await;
+    let mut view = tauri::async_runtime::spawn_blocking(cockpit::load_cockpit_sync)
+        .await
+        .unwrap_or_default();
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("refresh".into(), serde_json::to_value(&result).unwrap_or(serde_json::Value::Null));
+    }
+    if let Ok(wr) = tauri::async_runtime::spawn_blocking(warroom::load_current).await {
+        let _ = app.emit("omnikit-warroom", &wr);
+    }
+    let _ = app.emit("omnikit-cockpit-updated", &view);
+    view
+}
+
+#[tauri::command]
+async fn get_omnikit_doctor(force: Option<bool>) -> serde_json::Value {
+    cockpit::get_doctor(force.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn fix_omnikit_doctor() -> serde_json::Value {
+    cockpit::fix_doctor().await
+}
+
+#[tauri::command]
+async fn get_omnikit_workbench(force: Option<bool>) -> serde_json::Value {
+    cockpit::get_workbench(force.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn get_omnikit_dispatch_stats(force: Option<bool>) -> serde_json::Value {
+    cockpit::get_dispatch_stats(force.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn search_omnikit_mem(project_id: Option<String>, query: Option<String>) -> serde_json::Value {
+    cockpit::search_mem(project_id, query).await
+}
+
+#[tauri::command]
+async fn launch_omnikit_worktree(
+    project_id: String,
+    spec_id: Option<String>,
+    next_ac: Option<String>,
+    branch: Option<String>,
+    prompt: Option<String>,
+    base_ref: Option<String>,
+) -> Result<cockpit::WorktreeLaunchResult, String> {
+    cockpit::launch_worktree(project_id, spec_id, next_ac, branch, prompt, base_ref).await
+}
+
+#[tauri::command]
+async fn retire_legacy_cockpit_server() -> serde_json::Value {
+    cockpit::retire_legacy_server().await
+}
+
+fn show_cockpit_window(
+    app: &AppHandle,
+    tab: Option<&str>,
+    project_id: Option<&str>,
+    spec_id: Option<&str>,
+    next_ac: Option<&str>,
+) -> Result<(), String> {
+    let win = app
+        .get_webview_window("cockpit")
+        .ok_or_else(|| "cockpit window missing".to_string())?;
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+    if tab.is_some() || project_id.is_some() || spec_id.is_some() {
+        let _ = app.emit(
+            "cockpit-navigate",
+            serde_json::json!({
+                "tab": tab,
+                "projectId": project_id,
+                "specId": spec_id,
+                "nextAc": next_ac,
+            }),
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_cockpit(
+    app: AppHandle,
+    tab: Option<String>,
+    project_id: Option<String>,
+    spec_id: Option<String>,
+    next_ac: Option<String>,
+) -> Result<serde_json::Value, String> {
+    show_cockpit_window(
+        &app,
+        tab.as_deref(),
+        project_id.as_deref(),
+        spec_id.as_deref(),
+        next_ac.as_deref(),
+    )?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command]
+fn set_pet_privacy_shield(app: AppHandle, active: bool) {
+    let _ = app.emit("pet-privacy-shield", active);
 }
 
 #[tauri::command]
@@ -2305,12 +2450,13 @@ fn sync_tray(app: &AppHandle, state: &SharedState, snap: &DashboardSnapshot) {
 }
 
 fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
-    let toggle_item = MenuItem::with_id(app, "toggle", tr!("展開 / 收合面板"), true, None::<&str>)?;
+    let cockpit_item = MenuItem::with_id(app, "cockpit", tr!("開啟 OmniKit 指揮中心"), true, None::<&str>)?;
+    let toggle_item = MenuItem::with_id(app, "toggle", tr!("展開 / 收合戰情抽屜"), true, None::<&str>)?;
     let analytics_item = MenuItem::with_id(app, "analytics", tr!("用量分析"), true, None::<&str>)?;
     let refresh_item = MenuItem::with_id(app, "refresh", tr!("立即更新額度"), true, None::<&str>)?;
     let reset_pos_item = MenuItem::with_id(app, "reset_pos", tr!("重設浮動卡片位置"), true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", tr!("結束 T3 DeskCat"), true, None::<&str>)?;
-    Menu::with_items(app, &[&toggle_item, &analytics_item, &refresh_item, &reset_pos_item, &quit_item])
+    Menu::with_items(app, &[&cockpit_item, &toggle_item, &analytics_item, &refresh_item, &reset_pos_item, &quit_item])
 }
 
 fn hud_card_scale(pet_size: u32) -> f64 {
@@ -2774,9 +2920,17 @@ pub fn run() {
         ))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
+                .with_handler(|app, shortcut, event| {
                     if event.state == ShortcutState::Pressed {
-                        let _ = toggle_panel_window(app);
+                        let is_drawer = app
+                            .try_state::<SharedState>()
+                            .and_then(|s| s.0.lock().ok().map(|g| g.settings.drawer_hotkey.clone()))
+                            .and_then(|hk| hk.trim().parse::<Shortcut>().ok())
+                            .is_some_and(|sc| &sc == shortcut);
+                        let opened = toggle_panel_window(app).unwrap_or(false);
+                        if is_drawer && opened {
+                            let _ = app.emit("focus-warroom", true);
+                        }
                     }
                 })
                 .build(),
@@ -2814,6 +2968,17 @@ pub fn run() {
             get_omnikit_warroom,
             refresh_omnikit_warroom,
             open_omnikit_url,
+            get_omnikit_cockpit,
+            refresh_omnikit_cockpit,
+            get_omnikit_doctor,
+            fix_omnikit_doctor,
+            get_omnikit_workbench,
+            get_omnikit_dispatch_stats,
+            search_omnikit_mem,
+            launch_omnikit_worktree,
+            retire_legacy_cockpit_server,
+            open_cockpit,
+            set_pet_privacy_shield,
             launch_agy_profile_login,
             agy_connect_start,
             agy_connect_update,
@@ -2869,7 +3034,18 @@ pub fn run() {
                     });
                 });
             }
-            let hk_err = apply_hotkey(&handle, &loaded_settings.hotkey);
+            if let Some(cockpit_win) = app.get_webview_window("cockpit") {
+                let cockpit_handle = handle.clone();
+                cockpit_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        if let Some(w) = cockpit_handle.get_webview_window("cockpit") {
+                            let _ = w.hide();
+                        }
+                    }
+                });
+            }
+            let hk_err = apply_hotkeys(&handle, &loaded_settings.hotkey, &loaded_settings.drawer_hotkey);
             if let Ok(mut g) = shared.0.lock() {
                 g.hotkey_error = hk_err;
             }
@@ -2984,6 +3160,11 @@ pub fn run() {
                 .on_menu_event({
                     let state_c = shared.clone();
                     move |app, event| match event.id.as_ref() {
+                        "cockpit" => {
+                            if let Err(e) = show_cockpit_window(app, None, None, None, None) {
+                                logging::log(&format!("open cockpit window from tray failed: {e}"));
+                            }
+                        }
                         "toggle" => {
                             let _ = toggle_panel_window(app);
                         }

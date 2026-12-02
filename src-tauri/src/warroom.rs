@@ -46,15 +46,31 @@ pub struct RefreshResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PendingSpecItem {
+    pub project_id: String,
+    pub project_name: String,
+    pub spec_id: String,
+    pub path: String,
+    pub passed: i64,
+    pub total: i64,
+    pub pct: i64,
+    pub next_ac: Option<String>,
+    pub local_available: bool,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
 pub struct WarRoomView {
     pub present: bool,
     pub stale: bool,
     pub unsupported_schema: bool,
     pub schema_version: i64,
+    pub contract_version: Option<String>,
+    pub b2_ready: bool,
     pub generated_at: Option<String>,
     pub attention: Vec<WarRoomItem>,
     pub running: Vec<WarRoomItem>,
+    pub pending_specs: Vec<PendingSpecItem>,
     pub sick_count: usize,
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -173,8 +189,78 @@ fn items_from_v1(doc: &Value) -> (Vec<WarRoomItem>, Vec<WarRoomItem>) {
     (attention, running)
 }
 
+fn extract_pending_specs(doc: &Value, b2_ready: bool) -> Vec<PendingSpecItem> {
+    if !b2_ready {
+        return Vec::new();
+    }
+    let Some(b2_projs) = doc.get("b2").and_then(|b| b.get("projects")).and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut meta: std::collections::HashMap<String, (String, String, bool)> = std::collections::HashMap::new();
+    for p in doc.get("projects").and_then(Value::as_array).into_iter().flatten() {
+        let pid = s(p, "id");
+        if pid.is_empty() {
+            continue;
+        }
+        let mut pname = s(p, "name");
+        if pname.is_empty() {
+            pname = pid.clone();
+        }
+        let local = p.get("local_available").and_then(Value::as_bool).unwrap_or(false);
+        meta.insert(pid.to_ascii_lowercase(), (pid, pname, local));
+    }
+    let mut out = Vec::new();
+    for (key, entry) in b2_projs {
+        let Some(sp) = entry.get("specs") else { continue };
+        if s(sp, "status") != "ok" {
+            continue;
+        }
+        let (proj_id, proj_name, local_available) = meta
+            .get(&key.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_else(|| (key.clone(), key.clone(), true));
+        for item in sp.get("specs").and_then(Value::as_array).into_iter().flatten() {
+            if s(item, "status") != "ok" {
+                continue;
+            }
+            let total = item.get("total").and_then(Value::as_i64).unwrap_or(0).max(0);
+            let passed = item.get("passed").and_then(Value::as_i64).unwrap_or(0).max(0);
+            if total <= 0 || passed >= total {
+                continue;
+            }
+            let pct = item
+                .get("pct")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| (passed * 100) / total);
+            out.push(PendingSpecItem {
+                project_id: proj_id.clone(),
+                project_name: proj_name.clone(),
+                spec_id: s(item, "id"),
+                path: s(item, "path"),
+                passed,
+                total,
+                pct,
+                next_ac: item.get("next_ac").and_then(Value::as_str).map(str::to_string),
+                local_available,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        a.pct
+            .cmp(&b.pct)
+            .then_with(|| a.project_name.cmp(&b.project_name))
+            .then_with(|| a.spec_id.cmp(&b.spec_id))
+    });
+    out.truncate(12);
+    out
+}
+
 pub fn view_from_doc(doc: &Value) -> WarRoomView {
     let schema_version = doc.get("schema_version").and_then(Value::as_i64).unwrap_or(1);
+    let contract_version = doc.get("contract_version").and_then(Value::as_str).map(str::to_string);
+    let b2_ready = crate::cockpit::is_contract_at_least_21(contract_version.as_deref())
+        && doc.get("b2").is_some_and(Value::is_object);
+    let pending_specs = extract_pending_specs(doc, b2_ready);
     let (attention, running) = if doc.get("attention_queue").is_some_and(Value::is_array) {
         let attention = doc["attention_queue"]
             .as_array()
@@ -201,9 +287,12 @@ pub fn view_from_doc(doc: &Value) -> WarRoomView {
         stale: false,
         unsupported_schema: schema_version > SUPPORTED_SCHEMA,
         schema_version,
+        contract_version,
+        b2_ready,
         generated_at: doc.get("generated_at").and_then(Value::as_str).map(str::to_string),
         attention,
         running,
+        pending_specs,
         sick_count: doc.get("sick_threads").and_then(Value::as_array).map_or(0, Vec::len),
         error: None,
         refresh: None,
@@ -315,13 +404,9 @@ pub fn notification_text(item: &WarRoomItem) -> (String, String) {
 }
 
 pub fn find_collector() -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
-    let installed = home.join(".omnikit").join("current").join("engine").join("cockpit").join("collector.py");
-    if installed.is_file() {
-        return Some(installed);
-    }
-    let dev = PathBuf::from("C:/Users/user/Desktop/OmniKit/engine/cockpit/collector.py");
-    dev.is_file().then_some(dev)
+    crate::cockpit::find_omnikit_root()
+        .map(|root| root.join("engine").join("cockpit").join("collector.py"))
+        .filter(|p| p.is_file())
 }
 
 /// Runs `uv run <collector.py> --write-snapshot` in the background (15 s timeout, no console

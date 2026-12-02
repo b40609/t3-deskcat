@@ -65,6 +65,24 @@
         "focus": false,
         "focusable": false,
         "visible": false
+      },
+      {
+        "label": "cockpit",
+        "title": "OmniKit 指揮中心",
+        "url": "cockpit.html",
+        "width": 1180,
+        "height": 780,
+        "minWidth": 360,
+        "minHeight": 520,
+        "resizable": true,
+        "maximizable": true,
+        "minimizable": true,
+        "decorations": true,
+        "transparent": false,
+        "shadow": true,
+        "alwaysOnTop": false,
+        "skipTaskbar": false,
+        "visible": false
       }
     ],
     "security": {

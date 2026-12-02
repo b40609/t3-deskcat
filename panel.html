@@ -31,6 +31,7 @@
       <symbol id="i-theme-rings" viewBox="0 0 24 24"><circle cx="8.5" cy="12" r="5" /><circle cx="16.5" cy="12" r="4" /></symbol>
       <symbol id="i-swap" viewBox="0 0 24 24"><path d="M7 16V4M7 4L3.5 7.5M7 4L10.5 7.5" /><path d="M17 8v12M17 20l-3.5-3.5M17 20l3.5-3.5" /></symbol>
       <symbol id="i-more" viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.4" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" /><circle cx="18" cy="12" r="1.4" fill="currentColor" stroke="none" /></symbol>
+      <symbol id="i-radar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="3.5" /><path d="M12 12l5.8-5.8" /></symbol>
       <!-- Provider marks: one tile shape, one glyph each. -->
       <symbol id="m-claude" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16M6.3 6.3l11.4 11.4M17.7 6.3L6.3 17.7" /></symbol>
       <symbol id="m-antigravity" viewBox="0 0 24 24"><path d="M12 2.5c.6 5 4.5 8.9 9.5 9.5-5 .6-8.9 4.5-9.5 9.5-.6-5-4.5-8.9-9.5-9.5 5-.6 8.9-4.5 9.5-9.5z" /></symbol>
@@ -48,6 +49,7 @@
             </div>
             <span class="nav-drag-spacer" data-tauri-drag-region></span>
             <div class="nav-actions">
+              <button id="btn-cockpit" class="circle-btn" title="開啟 OmniKit 指揮中心" data-i18n-attr="title"><svg><use href="#i-radar" /></svg></button>
               <button id="btn-layout" class="circle-btn" title="切換主題或畫面樣式" data-i18n-attr="title"><svg><use href="#i-layout-dense" /></svg></button>
               <button id="btn-refresh" class="circle-btn" title="立即更新" data-i18n-attr="title"><svg><use href="#i-refresh" /></svg></button>
               <button id="btn-pin" class="circle-btn desktop-only" title="釘選面板" data-i18n-attr="title"><svg><use href="#i-pin" /></svg></button>
@@ -183,6 +185,10 @@
                       <button id="btn-hotkey" class="hotkey"></button>
                       <button id="btn-hotkey-clear" class="hotkey-clear" title="停用快捷鍵" data-i18n-attr="title"><svg><use href="#i-x" /></svg></button>
                     </div>
+                  </div>
+                  <div class="row desktop-only">
+                    <span><span data-i18n>戰情抽屜快捷鍵</span><small class="row-hint" data-i18n>喚出並聚焦平行戰情台</small></span>
+                    <span class="value" id="val-drawer-hotkey">Alt+O</span>
                   </div>
                   <div class="row desktop-only">
                     <span data-i18n>開啟位置</span>
@@ -433,6 +439,10 @@
                   <label class="row">
                     <span><span data-i18n>顯示桌面浮動卡片</span><small class="row-hint" data-i18n>關閉後僅留系統匣</small></span>
                     <input id="inp-show-pet" class="switch" type="checkbox" checked />
+                  </label>
+                  <label class="row">
+                    <span><span data-i18n>密碼輸入自動遮蔽貓爪</span><small class="row-hint" data-i18n>聚焦密碼框時暫停觀測</small></span>
+                    <input id="inp-pet-privacy-mask" class="switch" type="checkbox" checked />
                   </label>
                 </div>
               </section>

@@ -311,6 +311,12 @@ pub struct AppSettings {
     /// Global shortcut that toggles the panel ("" = off).
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
+    /// Dedicated OmniKit War Room drawer shortcut (`Alt+O` by default; "" = off).
+    #[serde(default = "default_drawer_hotkey")]
+    pub drawer_hotkey: String,
+    /// Auto-shield DeskCat avatar/widget when typing into password or sensitive inputs.
+    #[serde(default = "default_true")]
+    pub pet_privacy_mask: bool,
     /// One (tightest) limit per account.
     #[serde(default)]
     pub compact_accounts: bool,
@@ -384,6 +390,9 @@ fn default_panel_opacity() -> u32 {
 }
 fn default_hotkey() -> String {
     "Ctrl+Alt+Q".to_string()
+}
+fn default_drawer_hotkey() -> String {
+    "Alt+O".to_string()
 }
 fn default_claude_interval() -> u64 {
     90
@@ -498,6 +507,8 @@ impl Default for AppSettings {
             panel_width: None,
             panel_height: None,
             hotkey: default_hotkey(),
+            drawer_hotkey: default_drawer_hotkey(),
+            pet_privacy_mask: true,
             compact_accounts: false,
             claude_min_interval_secs: default_claude_interval(),
             show_forecast: true,

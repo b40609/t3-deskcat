@@ -1,0 +1,499 @@
+// Deterministic dual-viewport (Chromium Desktop + WebKit iPhone 15) verification for OmniKit Desktop Cockpit (`cockpit.html`).
+// Verifies:
+// 1. All 5 core tabs render with 0 console/page/network errors.
+// 2. §5 W4 downgraded snapshot (`contract_version: "2.0"`) renders the mandatory uncomputed banner and never fabricates 0 counts.
+// 3. Pending spec callout opens the slide-over Worktree Launch Drawer, and backdrop click does NOT dismiss the form.
+// 4. DeskCat module toggle & Password Privacy Paw Shield (`set_pet_privacy_shield`) fire on focusin/focusout.
+// 5. WebKit iPhone 15 mobile guardrails: overflowX === 0, input fontSize >= 16px, touch targets >= 44px, vertical scroll works.
+
+import { chromium, devices, webkit } from "playwright";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { extname, join, resolve } from "node:path";
+
+const repo = resolve(import.meta.dirname, "..");
+const dist = join(repo, "dist");
+const args = process.argv.slice(2);
+let outDir = join(tmpdir(), "omnikit-cockpit-shots");
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--out") outDir = resolve(args[++i]);
+}
+mkdirSync(outDir, { recursive: true });
+
+if (!existsSync(join(dist, "cockpit.html"))) {
+  console.error("dist/cockpit.html missing: run `npm run build` first.");
+  process.exit(1);
+}
+
+const TYPES = {
+  ".html": "text/html",
+  ".js": "text/javascript",
+  ".css": "text/css",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".json": "application/json",
+};
+const ORIGIN = "http://cockpit.fixture";
+
+let contractMode = "v2.1";
+const shieldEvents = [];
+let lastLaunchedPayload = null;
+
+const COCKPIT_V21 = {
+  exists: true,
+  corrupted: false,
+  stale: false,
+  schema_version: 2,
+  contract_version: "2.1",
+  b2_ready: true,
+  writer: { name: "collector", code_rev: "1df0e48", contract_version: "2.1" },
+  generated_at: "2026-12-02T12:30:00Z",
+  attention_queue: [
+    {
+      kind: "needs_me",
+      project_id: "OmniKit",
+      project_name: "OmniKit",
+      thread_id: "th-1",
+      title: "Wave 3 Tauri 指揮中心與 DeskCat 模組整併驗收",
+      is_mainline: true,
+      status_tag: "【等你決定】",
+      reason: "待檢視雙視口驗收報告",
+      provider_instance_id: "cl_a",
+      model: "claude-opus-5-5",
+      updated_at: "2026-12-02T12:28:00Z",
+      open_url: "t3://thread/th-1",
+    },
+  ],
+  running_threads: [
+    {
+      kind: "running",
+      project_id: "t3-deskcat",
+      project_name: "t3-deskcat",
+      thread_id: "th-2",
+      title: "Rust unit tests & bundle verification",
+      is_mainline: false,
+      reason: "執行中",
+      provider_instance_id: "codex_a",
+      model: "gpt-5.4",
+      updated_at: "2026-12-02T12:29:00Z",
+      open_url: "t3://thread/th-2",
+    },
+  ],
+  sick_threads: [],
+  projects: [
+    {
+      id: "OmniKit",
+      name: "OmniKit",
+      path: "C:/workspace/OmniKit",
+      lane: "active",
+      lane_label: "推進中",
+      local_available: true,
+      primary_t3_url: "t3://thread/main-omnikit",
+      git: { branch: "main", dirty: false },
+    },
+    {
+      id: "t3-deskcat",
+      name: "t3-deskcat",
+      path: "C:/workspace/t3-deskcat",
+      lane: "active",
+      lane_label: "推進中",
+      local_available: true,
+      primary_t3_url: "t3://thread/main-deskcat",
+      git: { branch: "feat/wave3-b-omnikit-cockpit", dirty: false },
+    },
+    {
+      id: "OmniKeep",
+      name: "OmniKeep",
+      path: "C:/workspace/OmniKeep",
+      lane: "parked",
+      lane_label: "待命",
+      local_available: true,
+      primary_t3_url: null,
+      git: { branch: "main", dirty: false },
+    },
+  ],
+  b2: {
+    generated_at: "2026-12-02T12:30:00Z",
+    projects: {
+      omnikit: {
+        specs: {
+          status: "ok",
+          total_specs: 3,
+          items_total: 21,
+          items_passed: 18,
+          overall_pct: 86,
+          specs: [
+            { id: "S-2026-12-02-wave2-b2", status: "ok", total: 7, passed: 7, pct: 100, next_ac: null },
+            { id: "S-2026-12-02-wave3-b3-cockpit", status: "ok", total: 7, passed: 4, pct: 57, next_ac: "AC-5 真機雙視口驗收" },
+          ],
+        },
+        now: { status: "ok", bytes: 4680, limit: 6144, over: false, managed_block: "ok", archive_count: 2 },
+        mem: { status: "ok", decisions_active: 5, lint_errors: 0, hot_bytes: 712, index_present: true, index_stale: false },
+        rules_bridge: { status: "ok", state: "synced", agents_bytes: 5980, claude_bytes: 12 },
+        considered: { status: "ok", open: 2, items: [{ id: "C-01", title: "tobi/qmd 預設安裝改判追蹤" }] },
+      },
+      "t3-deskcat": {
+        specs: { status: "ok", total_specs: 0, items_total: 0, items_passed: 0, overall_pct: 100, specs: [] },
+        now: { status: "ok", bytes: 5120, limit: 6144, over: false, managed_block: "ok", archive_count: 1 },
+        mem: { status: "ok", decisions_active: 3, lint_errors: 0, hot_bytes: 480, index_present: true, index_stale: false },
+        rules_bridge: { status: "ok", state: "synced", agents_bytes: 3910, claude_bytes: 11 },
+        considered: { status: "ok", open: 0, items: [] },
+      },
+      omnikeep: {
+        specs: { status: "unavailable", reason: "尚未建立 specs 目錄" },
+        now: { status: "ok", bytes: 3190, limit: 6144, over: false, managed_block: "ok", archive_count: 1 },
+        mem: { status: "ok", decisions_active: 2, lint_errors: 0, hot_bytes: 340, index_present: true, index_stale: false },
+        rules_bridge: { status: "ok", state: "synced", agents_bytes: 2800, claude_bytes: 12 },
+        considered: { status: "ok", open: 1, items: [{ id: "C-09", title: "Telegram 批次匯入壓測" }] },
+      },
+    },
+    omnikeep_inbox: {
+      status: "ok",
+      live_total: 56,
+      kept_total: 8,
+      must_total: 3,
+      ledger_total: 1195,
+      items: [
+        {
+          item_id: "ok-101",
+          source: "github",
+          title: "trycua/cua — Headless isolated GUI sandbox",
+          url: "https://github.com/trycua/cua",
+          kept: true,
+          lenses: ["must"],
+          decision: "approve_l2",
+          target_project: "OmniKit",
+        },
+        {
+          item_id: "ok-102",
+          source: "web",
+          title: "Perch — Quiet edge status indicator for coding agents",
+          url: "https://perchapp.dev",
+          kept: true,
+          lenses: [],
+          decision: "watch",
+          target_project: "t3-deskcat",
+        },
+      ],
+    },
+    accounts_summary: {
+      status: "ok",
+      accounts: [
+        { instance: "cl_a", provider: "claude", used_pct: 22, resets_at: "2026-12-06T04:00:00Z" },
+        { instance: "codex_main", provider: "codex", used_pct: 14, resets_at: "2026-12-07T00:00:00Z" },
+        { instance: "ag_main", provider: "agy", used_pct: 63, resets_at: "2026-12-03T01:00:00Z" },
+      ],
+    },
+  },
+  patches: [
+    { id: "P-2026-11-28-impeccable", target: "AGENTS.md", review_after: "2026-12-11", reason: "工具介面預設試用 impeccable 實驗期" },
+  ],
+  legacy_server: { port: 3780, listening: true },
+};
+
+const COCKPIT_DOWNGRADED_V20 = {
+  ...COCKPIT_V21,
+  contract_version: "2.0",
+  b2_ready: false,
+  b2: null,
+};
+
+const DOCTOR_FIXTURE = {
+  ok: true,
+  error: null,
+  counts: { ok: 28, warn: 1, fail: 0, unknown: 0 },
+  rows: [
+    { area: "規則", agent: "Claude / Codex / Antigravity", item: "全域規則版本 2026-12-02-1", status: "ok", detail: "三家皆已同步且低於硬上限" },
+    { area: "專案規則", agent: "t3-deskcat", item: "AGENTS.md ↔ CLAUDE.md 單一真源橋接", status: "ok", detail: "11 bytes @AGENTS.md 對齊" },
+    { area: "開局預算審計", agent: "Claude Code", item: "真實開局總 Token 估算", status: "ok", detail: "6,420 tok（含 9 個自動 Skills，0 Eager 重型 MCP）" },
+    { area: "自我迭代", agent: "OmniKit", item: "試用工具卡到期巡檢", status: "warn", detail: "deja-vu 與 impeccable 將於 2026-12-11 結算" },
+  ],
+  startup_budget: [
+    { area: "開局預算審計", agent: "Claude Code", item: "真實開局總 Token 估算", status: "ok", detail: "6,420 tok（含 9 個自動 Skills，0 Eager 重型 MCP）" },
+    { area: "開局預算審計", agent: "Codex", item: "真實開局總 Token 估算", status: "ok", detail: "5,890 tok（零信任附掛正常）" },
+  ],
+  self_evolution: [
+    { area: "自我迭代", agent: "OmniKit", item: "試用工具卡到期巡檢", status: "warn", detail: "deja-vu 與 impeccable 將於 2026-12-11 結算" },
+  ],
+  rules_rows: [
+    { area: "規則", agent: "Claude / Codex / Antigravity", item: "全域規則版本 2026-12-02-1", status: "ok", detail: "三家皆已同步且低於硬上限" },
+    { area: "專案規則", agent: "t3-deskcat", item: "AGENTS.md ↔ CLAUDE.md 單一真源橋接", status: "ok", detail: "11 bytes @AGENTS.md 對齊" },
+  ],
+};
+
+const WORKBENCH_FIXTURE = {
+  ok: true,
+  active_profile: "example",
+  done_check: "log",
+  budget: {
+    "Claude Code": { tokens: 6420, percent_of_200k: 3.2, warn_at: 12000, danger_at: 20000 },
+    Codex: { tokens: 5890, percent_of_200k: 2.9, warn_at: 12000, danger_at: 20000 },
+    Antigravity: { tokens: 5410, percent_of_200k: 2.7, warn_at: 12000, danger_at: 20000 },
+  },
+  items: [
+    { id: "omnikit-mem", slot: "memory", tier: "builtin-manual", status: "enabled", summary: "跨對話雙時序 FTS5 記憶核心（0 常駐描述開銷）" },
+    { id: "impeccable", slot: "ui-craft", tier: "trial", status: "enabled", summary: "Operate 模式工具介面打磨與機械檢測" },
+  ],
+};
+
+const DISPATCH_FIXTURE = {
+  ok: true,
+  stats: {
+    total: 186,
+    judged: 172,
+    clean_judged: 164,
+    verify_summary: { reviewer_total: 150, evaluated_n: 138, caught_n: 64, catch_rate: 0.4638 },
+    clean_table: [
+      { level: "high", model: "claude-opus-5-5", thinking: "xhigh", n: 48, ok: 45, model_ok_rate: 0.9375, median_duration_sec: 142 },
+      { level: "medium", model: "gpt-5.4", thinking: "high", n: 36, ok: 33, model_ok_rate: 0.9167, median_duration_sec: 95 },
+    ],
+  },
+  due_cards: [{ id: "impeccable", review_after: "2026-12-11", summary: "工具介面試用期結算" }],
+  pending_cards: [],
+};
+
+const SNAPSHOT_SETTINGS = {
+  accounts: [],
+  picks: [],
+  overallScore: 80,
+  mood: "working",
+  tooltipText: "ok",
+  lastRefreshedAt: Math.floor(Date.now() / 1000),
+  settings: {
+    appearance: "dark",
+    language: "zh-TW",
+    showPet: true,
+    petPrivacyMask: true,
+    hotkey: "Ctrl+Alt+Q",
+    drawerHotkey: "Alt+O",
+  },
+};
+
+async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=desktop") {
+  const browser = await browserType.launch();
+  const ctx = await browser.newContext({ ...contextOpts, colorScheme: "dark" });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(`pageerror: ${String(e)}`));
+  page.on("console", (m) => {
+    if (m.type() === "error") errors.push(`console: ${m.text()}`);
+  });
+  page.on("response", (res) => {
+    if (res.status() >= 400) errors.push(`http ${res.status()}: ${res.url()}`);
+  });
+
+  await page.route(`${ORIGIN}/**`, async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.startsWith("/api/invoke/")) {
+      const cmd = url.pathname.slice("/api/invoke/".length);
+      const payload = route.request().postDataJSON?.() ?? {};
+      let body = {};
+      if (cmd === "get_snapshot") body = SNAPSHOT_SETTINGS;
+      else if (cmd === "get_omnikit_cockpit" || cmd === "refresh_omnikit_cockpit") {
+        body = contractMode === "v2.0" ? COCKPIT_DOWNGRADED_V20 : COCKPIT_V21;
+      } else if (cmd === "get_omnikit_doctor") body = DOCTOR_FIXTURE;
+      else if (cmd === "get_omnikit_workbench") body = WORKBENCH_FIXTURE;
+      else if (cmd === "get_omnikit_dispatch_stats") body = DISPATCH_FIXTURE;
+      else if (cmd === "search_omnikit_mem") {
+        body = payload.query
+          ? {
+              ok: true,
+              items: [
+                {
+                  doc_id: "D-20261202-02",
+                  project_id: "OmniKit",
+                  kind: "decision",
+                  title: "snapshot 維持 schema v2 加 contract 2.1 獨立 b2 命名空間",
+                  why: "防舊碼洗欄位與偽造 0 筆",
+                  revisit_when: "Wave 4 全面淘汰舊消費端時評估升 v3",
+                  valid_from: "2026-12-02",
+                },
+              ],
+            }
+          : { ok: true, hot: "⟦omnikit-mem hv1 OmniKit⟧\n- D-20261202-02: snapshot v2.1 b2 命名空間", items: [] };
+      } else if (cmd === "launch_omnikit_worktree") {
+        lastLaunchedPayload = payload;
+        body = { ok: true, branch: payload.branch || "feat/wave3", threadId: "th-launched", openUrl: "t3://thread/th-launched" };
+      } else if (cmd === "set_pet_privacy_shield") {
+        shieldEvents.push(Boolean(payload.active));
+        body = { ok: true, active: Boolean(payload.active) };
+      } else if (cmd === "retire_legacy_cockpit_server") {
+        COCKPIT_V21.legacy_server.listening = false;
+        body = { ok: true, stopped: true, listening: false, message: "已停止舊 :3780 常駐伺服器" };
+      } else if (cmd === "update_settings" || cmd === "open_omnikit_url") {
+        body = { ok: true };
+      }
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    }
+    const rel = url.pathname === "/" ? "cockpit.html" : decodeURIComponent(url.pathname).replace(/^\/+/, "");
+    const file = join(dist, rel);
+    if (!file.startsWith(dist) || !existsSync(file)) return route.fulfill({ status: 404, body: "not found" });
+    return route.fulfill({ status: 200, contentType: TYPES[extname(file)] ?? "application/octet-stream", body: readFileSync(file) });
+  });
+
+  await page.goto(`${ORIGIN}${path}`);
+  await page.waitForSelector(".project-block, .empty-hint", { timeout: 10000 });
+  await page.waitForTimeout(250);
+  return { browser, page, errors };
+}
+
+const report = { outDir, shots: [], checks: {} };
+let failed = false;
+
+// 1. Desktop Chromium (1280x860): 5 tabs + launch drawer + W4 guard + privacy paw shield
+{
+  contractMode = "v2.1";
+  const { browser, page, errors } = await openCockpit(
+    chromium,
+    { viewport: { width: 1280, height: 860 }, deviceScaleFactor: 2 },
+    "/cockpit.html?host=desktop",
+  );
+
+  const shotOverview = join(outDir, "cockpit-desktop-1-overview.png");
+  await page.screenshot({ path: shotOverview, fullPage: true });
+  report.shots.push(shotOverview);
+
+  const overviewMetrics = await page.evaluate(() => ({
+    overflowX: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+    projectCount: document.querySelectorAll(".project-block").length,
+    specCallouts: document.querySelectorAll(".spec-callout").length,
+    unavailReasonShown: document.body.textContent?.includes("尚未建立 specs 目錄") ?? false,
+  }));
+  report.checks.desktopOverview = overviewMetrics;
+  if (overviewMetrics.overflowX > 0 || overviewMetrics.projectCount !== 3 || overviewMetrics.specCallouts !== 1 || !overviewMetrics.unavailReasonShown) {
+    failed = true;
+  }
+
+  // Click [立即派工] on pending spec callout -> verify slide-over drawer + backdrop non-dismissal
+  await page.click(".spec-callout [data-launch-project]");
+  await page.waitForSelector("#launch-drawer:not([hidden])");
+  const shotDrawer = join(outDir, "cockpit-desktop-launch-drawer.png");
+  await page.screenshot({ path: shotDrawer });
+  report.shots.push(shotDrawer);
+
+  // Click backdrop at (40, 200) -> drawer MUST stay open (omnikit-mobile-web UX rule #1)
+  await page.mouse.click(40, 200);
+  await page.waitForTimeout(100);
+  const stillOpenAfterBackdrop = await page.evaluate(() => !document.getElementById("launch-drawer")?.hidden);
+  await page.click("#btn-drawer-submit");
+  await page.waitForTimeout(200);
+  const closedAfterSubmit = await page.evaluate(() => Boolean(document.getElementById("launch-drawer")?.hidden));
+  report.checks.launchDrawer = {
+    stillOpenAfterBackdrop,
+    closedAfterSubmit,
+    launchedProject: lastLaunchedPayload?.projectId ?? null,
+    launchedSpec: lastLaunchedPayload?.specId ?? null,
+  };
+  if (!stillOpenAfterBackdrop || !closedAfterSubmit || lastLaunchedPayload?.specId !== "S-2026-12-02-wave3-b3-cockpit") {
+    failed = true;
+  }
+
+  // Tab 2: Rules & Memory Hub
+  await page.click('.ctab[data-tab="memory"]');
+  await page.waitForSelector("#memory-governance table");
+  await page.fill("#mem-query-input", "snapshot");
+  await page.click("#btn-mem-search");
+  await page.waitForTimeout(200);
+  const shotMem = join(outDir, "cockpit-desktop-2-memory.png");
+  await page.screenshot({ path: shotMem, fullPage: true });
+  report.shots.push(shotMem);
+
+  // Tab 3: Workbench & Startup Budget
+  await page.click('.ctab[data-tab="workbench"]');
+  await page.waitForSelector("#workbench-content .meter");
+  const shotWb = join(outDir, "cockpit-desktop-3-workbench.png");
+  await page.screenshot({ path: shotWb, fullPage: true });
+  report.shots.push(shotWb);
+
+  // Tab 4: Dispatch Stats & Self-Evolution
+  await page.click('.ctab[data-tab="dispatch"]');
+  await page.waitForSelector("#dispatch-content table");
+  const shotDisp = join(outDir, "cockpit-desktop-4-dispatch.png");
+  await page.screenshot({ path: shotDisp, fullPage: true });
+  report.shots.push(shotDisp);
+
+  // Tab 5: Doctor & DeskCat Module + Password Privacy Paw Shield + Retire :3780
+  await page.click('.ctab[data-tab="doctor"]');
+  await page.waitForSelector("#test-password-shield");
+  shieldEvents.length = 0;
+  await page.focus("#test-password-shield");
+  await page.waitForTimeout(100);
+  await page.click("#btn-retire-3780");
+  await page.waitForTimeout(200);
+  const shotDoc = join(outDir, "cockpit-desktop-5-doctor.png");
+  await page.screenshot({ path: shotDoc, fullPage: true });
+  report.shots.push(shotDoc);
+  report.checks.privacyShieldEvents = [...shieldEvents];
+  if (!shieldEvents.includes(true) || !shieldEvents.includes(false)) failed = true;
+
+  // Verify §5 W4 downgraded contract_version ("2.0") banner
+  contractMode = "v2.0";
+  await page.click('.ctab[data-tab="overview"]');
+  await page.click("#btn-refresh-cockpit");
+  await page.waitForTimeout(200);
+  const w4Check = await page.evaluate(() => ({
+    bannerVisible: !document.getElementById("global-alert")?.hidden,
+    bannerText: document.getElementById("global-alert")?.textContent?.trim() ?? "",
+    projectShowsUncomputed: document.getElementById("overview-content")?.textContent?.includes("未計算（請升級或重啟採集器）") ?? false,
+  }));
+  report.checks.w4DowngradeGuard = w4Check;
+  if (!w4Check.bannerVisible || !w4Check.projectShowsUncomputed) failed = true;
+  contractMode = "v2.1";
+
+  report.checks.desktopErrors = errors;
+  if (errors.length > 0) failed = true;
+  await browser.close();
+}
+
+// 2. Mobile Safari / WebKit (iPhone 15 — Tailscale remote read-only view)
+{
+  contractMode = "v2.1";
+  const { browser, page, errors } = await openCockpit(webkit, { ...devices["iPhone 15"] }, "/cockpit.html");
+  const shotPhone = join(outDir, "cockpit-phone-iphone15.png");
+  await page.screenshot({ path: shotPhone, fullPage: true });
+  report.shots.push(shotPhone);
+
+  // Switch to Memory tab on phone so search input & select are visible and measured
+  await page.click('.ctab[data-tab="memory"]');
+  await page.waitForTimeout(250);
+  const mobileMetrics = await page.evaluate(() => {
+    const de = document.documentElement;
+    const overflowX = Math.max(0, de.scrollWidth - de.clientWidth);
+    const remoteBadgeVisible = !document.getElementById("remote-badge")?.hidden;
+    const launchBtnsCount = document.querySelectorAll("[data-launch-project]").length;
+    const inputs = Array.from(document.querySelectorAll("input:not([type=hidden]):not([type=checkbox]), select, textarea"))
+      .filter((el) => el.offsetParent !== null)
+      .map((el) => ({
+        id: el.id,
+        fontPx: Number.parseFloat(getComputedStyle(el).fontSize),
+        heightPx: Math.round(el.getBoundingClientRect().height),
+      }));
+    const minInputFontPx = inputs.length ? Math.min(...inputs.map((i) => i.fontPx)) : null;
+    const minInputHeightPx = inputs.length ? Math.min(...inputs.map((i) => i.heightPx)) : null;
+    const before = window.scrollY;
+    window.scrollTo(0, 220);
+    const scrolled = window.scrollY > before || de.scrollHeight <= de.clientHeight + 4;
+    window.scrollTo(0, 0);
+    return { overflowX, remoteBadgeVisible, launchBtnsCount, minInputFontPx, minInputHeightPx, scrolled };
+  });
+  const shotPhoneMem = join(outDir, "cockpit-phone-memory.png");
+  await page.screenshot({ path: shotPhoneMem });
+  report.shots.push(shotPhoneMem);
+
+  report.checks.phoneWebKit = { ...mobileMetrics, errors };
+  if (
+    errors.length > 0 ||
+    mobileMetrics.overflowX > 0 ||
+    !mobileMetrics.remoteBadgeVisible ||
+    mobileMetrics.launchBtnsCount !== 0 ||
+    (mobileMetrics.minInputFontPx != null && mobileMetrics.minInputFontPx < 16) ||
+    (mobileMetrics.minInputHeightPx != null && mobileMetrics.minInputHeightPx < 44) ||
+    !mobileMetrics.scrolled
+  ) {
+    failed = true;
+  }
+  await browser.close();
+}
+
+console.log(JSON.stringify(report, null, 2));
+process.exit(failed ? 1 : 0);
