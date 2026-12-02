@@ -305,12 +305,15 @@ async function agyObservationChecks(page) {
       pendingMarked: pending ? pending.querySelectorAll(".obs-pending, .hist").length : 0,
       historyMarked: history ? history.querySelectorAll(".obs-history, .hist").length : 0,
       outResetExhaustedChip: outReset ? outReset.querySelectorAll(".exhausted-chip").length : 0,
+      classicWeeklyExhausted: text(row("a-wk-out")?.querySelector(".exhausted-chip")),
     };
   });
   const pendingOk = /待更新|—/.test(out.pendingText ?? "") && out.pendingMarked > 0 && /歷史/.test(out.pendingText ?? "");
   const historyOk = /歷史/.test(out.historyText ?? "") && out.historyMarked > 0;
   const noGuessedFull = ![out.pendingText, out.outResetText].some((t) => /(?:^|\D)100\s*%?(?:\D|$)/.test(t ?? ""));
-  return { ...out, pendingOk, historyOk, noGuessedFull, noFalseExhausted: out.outResetExhaustedChip === 0 };
+  const classicQuotaOk = settings.panelTheme !== "default" || settings.panelLayout === "dense" ||
+    out.classicWeeklyExhausted === "每週用完";
+  return { ...out, pendingOk, historyOk, noGuessedFull, noFalseExhausted: out.outResetExhaustedChip === 0, classicQuotaOk };
 }
 
 const report = { warroomMode, settingsSource: existsSync(settingsPath) ? settingsPath : "(none, defaults)", look: {
@@ -351,7 +354,7 @@ let failed = false;
     || report.checks.desktopRelayToggleOff.checked !== false || report.checks.desktopRelayToggleOn.checked !== true
     || !sp.held || sp.staleEnabled !== true || sp.toggledTo !== false || sp.afterStalePoll !== false) failed = true;
   const dObs = report.checks.desktopAgyObservation;
-  if (!dObs.pendingOk || !dObs.historyOk || !dObs.noGuessedFull || !dObs.noFalseExhausted) failed = true;
+  if (!dObs.pendingOk || !dObs.historyOk || !dObs.noGuessedFull || !dObs.noFalseExhausted || !dObs.classicQuotaOk) failed = true;
   const badLocalAlert = rows.some((r) => r.localUsage && (r.cls.includes("is-alert") || r.cls.includes("tone-bad")));
   report.checks.localUsageNoFalseAlert = !badLocalAlert;
   if (
@@ -450,7 +453,7 @@ let failed = false;
   report.checks.phoneAgyObservation = await agyObservationChecks(page);
   {
     const pObs = report.checks.phoneAgyObservation;
-    if (!pObs.pendingOk || !pObs.historyOk || !pObs.noGuessedFull || !pObs.noFalseExhausted) failed = true;
+    if (!pObs.pendingOk || !pObs.historyOk || !pObs.noGuessedFull || !pObs.noFalseExhausted || !pObs.classicQuotaOk) failed = true;
   }
   report.checks.phoneWarroom = await warroomChecks(page);
   report.checks.phoneAgyLoginBtns = await page.evaluate(() => document.querySelectorAll(".lu-login-btn").length);

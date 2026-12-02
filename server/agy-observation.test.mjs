@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { antigravityCachedView, historicalAntigravityQuota, observationPath, readAntigravityObservation, statusLineObservation } from "./agy-observation.mjs";
+import { antigravityCachedView, historicalAntigravityQuota, observationPath, readAntigravityObservation, saveOfficialAntigravityObservation, statusLineObservation } from "./agy-observation.mjs";
 import { clearAgyProfileLogin, profileHomeForAccount } from "./antigravity-cli.mjs";
 
 function runHook(root, id, email, quota) {
@@ -102,6 +102,32 @@ test("clearing a profile removes its observation and allows a different Google a
   assert.notEqual(await readFile(binding, "utf8"), originalBinding);
   assert.equal(read(id).effectiveRemaining, 20);
   assert.equal(read(id).status, "ok");
+});
+
+test("a manually queried quota supersedes older readings and is removed when unlinking the account", async () => {
+  const home = await mkdtemp(join(tmpdir(), "deskcat-official-quota-"));
+  const env = { APPDATA: home, XDG_CONFIG_HOME: home };
+  const config = join(home, "t3-deskcat");
+  const id = "ag:test_profile";
+  const old = observationPath(config, id);
+  const now = Math.floor(Date.now() / 1000);
+  await mkdir(dirname(old), { recursive: true });
+  await writeFile(old, JSON.stringify({ usageLimits: {
+    checkedAt: new Date((now - 600) * 1000).toISOString(),
+    windows: [{ id: "gemini-5h", usedPercent: 0 }, { id: "gemini-weekly", usedPercent: 46 }],
+  } }));
+  saveOfficialAntigravityObservation(config, {
+    id, updatedAt: now, status: "ok",
+    primaryWindows: [{ id: "gemini-5h", remainingPercent: 0, resetAt: now + 1200 }, { id: "gemini-weekly", remainingPercent: 72 }],
+    extraWindows: [{ id: "3p-weekly", remainingPercent: 0 }],
+  });
+  const result = readAntigravityObservation(config, id, "Sample", now);
+  assert.equal(result.quotaSource, "agy_usage");
+  assert.equal(result.updatedAt, now);
+  assert.deepEqual(result.primaryWindows.map((window) => window.remainingPercent), [0, 72]);
+  assert.equal(result.extraWindows[0].remainingPercent, 0);
+  clearAgyProfileLogin(id, env, home);
+  await assert.rejects(readFile(observationPath(config, id, true)), { code: "ENOENT" });
 });
 
 test("successive partial payloads update numeric windows and retain only missing windows", async () => {

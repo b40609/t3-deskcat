@@ -21,6 +21,7 @@ export interface AccountQuota {
   updatedAt: number;
   /** Antigravity only (web server): where the observation came from (`agy_statusline`, `t3_cache`, ...). */
   quotaSource?: string;
+  t3Disabled?: boolean;
 }
 
 export type RankStrategy =
