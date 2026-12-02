@@ -1,9 +1,18 @@
-import { call, isDesktop, isRemote, isTauri, subscribe } from "./bridge";
+import { call, getActionToken, isDesktop, isRemote, isTauri, RemoteError, setActionToken, subscribe } from "./bridge";
 import { setLang } from "./i18n";
 import type { AppSettings, DashboardSnapshot } from "./types";
 import { safeOpenUrl } from "./warroom";
 
 type TabKey = "overview" | "memory" | "workbench" | "dispatch" | "doctor";
+
+interface QuotaWindowPair {
+  five_hour_remaining_pct?: number | null;
+  five_hour_resets_at?: string | null;
+  weekly_remaining_pct?: number | null;
+  weekly_resets_at?: string | null;
+  stale?: boolean;
+  quota_state?: string;
+}
 
 interface SpecEntry {
   id?: string;
@@ -122,6 +131,10 @@ interface CockpitSnapshot {
       accounts?: Array<{
         instance?: string;
         provider?: string;
+        buckets?: Record<string, QuotaWindowPair>;
+        observed_at?: string | null;
+        source?: string | null;
+        rejection?: { at?: string; resets_at?: string | null; resets_at_source?: string | null; bucket?: string | null; active?: boolean; source?: string; model?: string } | null;
         used_pct?: number | null;
         resets_at?: string | null;
       }>;
@@ -236,6 +249,213 @@ let workbenchData: WorkbenchPayload | null = null;
 let dispatchData: DispatchStatsPayload | null = null;
 let appSettings: AppSettings | null = null;
 let toastTimer: number | undefined;
+
+// ------------------------------------------------------------------ 待決處置（認領／待跟進），手機配對單一動作
+type DispositionRecord = {
+  key: string;
+  state: "claim" | "follow_up";
+  state_label?: string;
+  rev?: number;
+  updated_at?: string;
+  by?: string;
+};
+type DispositionReceipt = {
+  ok: boolean;
+  receipt_id: string;
+  request_id: string;
+  key: string;
+  state: string | null;
+  state_label: string;
+  rev: number;
+  changed: boolean;
+  at: string;
+  by: string;
+  effect: string;
+  replayed: boolean;
+};
+type PairingView = { url: string; qrSvg: string; expires_at: string };
+let dispositions = new Map<string, DispositionRecord>();
+let dispositionCanWrite = false;
+let dispositionEffect = "";
+let dispositionError = "";
+let pairingView: PairingView | null = null;
+type PairingStatus = { paired: boolean; expires_at: string | null };
+// 桌機重開後 pairingView 會消失；靠伺服器的配對狀態仍能顯示「已配對」與撤銷鈕。
+let pairingStatus: PairingStatus | null = null;
+const lastReceipts = new Map<string, DispositionReceipt>();
+const dispositionInflight = new Set<string>();
+const DISPOSABLE_KINDS = new Set(["needs_me", "harvestable", "sick"]);
+
+function capturePairingFromHash(): boolean {
+  const m = /(?:^|[#&])pair=([A-Za-z0-9_-]{32,128})/.exec(window.location.hash);
+  if (!m) return false;
+  setActionToken(m[1]);
+  history.replaceState(null, "", window.location.pathname + window.location.search);
+  return true;
+}
+capturePairingFromHash();
+// 指揮台已開著時在同一分頁開配對連結只會觸發 hashchange、不會重新載入，也要吃進 token 並刷新處置權限。
+window.addEventListener("hashchange", () => {
+  if (!capturePairingFromHash()) return;
+  void loadDispositions().then(() => {
+    if (activeTab === "overview") renderOverviewPane();
+  });
+});
+
+const dispositionKey = (item: Record<string, unknown>) =>
+  `${String(item.kind ?? "")}|${String(item.project_id ?? "")}|${String(item.thread_id ?? "")}`;
+
+function newRequestId(): string {
+  const b = new Uint8Array(12);
+  crypto.getRandomValues(b); // works on plain-http Tailscale origins (randomUUID does not)
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+async function loadDispositions() {
+  try {
+    const r = await call<{ effect: string; can_write: boolean; records: DispositionRecord[] }>("get_omnikit_dispositions");
+    dispositions = new Map((r.records ?? []).map((x) => [x.key, x]));
+    dispositionCanWrite = Boolean(r.can_write);
+    dispositionEffect = r.effect || "";
+    dispositionError = "";
+  } catch (err) {
+    dispositionCanWrite = false;
+    dispositionError = (err as Error).message || "讀取處置紀錄失敗";
+  }
+  if (!isRemote && !isTauri) {
+    try {
+      pairingStatus = await call<PairingStatus>("get_mobile_action_pairing");
+    } catch {
+      pairingStatus = null;
+    }
+  }
+  const badge = document.getElementById("remote-badge");
+  if (badge && isRemote) badge.textContent = dispositionCanWrite ? "Tailscale · 已配對，可處置待決" : "Tailscale 唯讀檢視";
+}
+
+function renderDispositionPill(key: string): string {
+  const rec = dispositions.get(key);
+  if (!rec) return "";
+  const who = rec.by === "phone" ? "手機" : "桌機";
+  return `<span class="pill ${rec.state === "claim" ? "pill-good" : "pill-warn"}" data-disp-state="${esc(key)}">${esc(
+    rec.state_label || (rec.state === "claim" ? "已認領" : "待跟進"),
+  )}・${who} ${esc(fmtShortTime(rec.updated_at))}</span>`;
+}
+
+function renderDispositionControls(item: Record<string, unknown>, key: string): string {
+  if (!DISPOSABLE_KINDS.has(String(item.kind ?? "")) || !item.project_id) return "";
+  if (!dispositionCanWrite) {
+    return isRemote ? `<span class="meta-text">${getActionToken() ? "配對已失效" : "處置需先配對"}</span>` : "";
+  }
+  const rec = dispositions.get(key);
+  const busy = dispositionInflight.has(key);
+  const attrs = `data-disp-kind="${esc(item.kind)}" data-disp-project="${esc(item.project_id)}" data-disp-thread="${esc(
+    item.thread_id ?? "",
+  )}" data-disp-key="${esc(key)}"${busy ? " disabled" : ""}`;
+  const btn = (action: string, label: string, cls: string) =>
+    `<button type="button" class="btn ${cls} btn-sm" data-disp-action="${action}" ${attrs}>${label}</button>`;
+  const receipt = lastReceipts.get(key);
+  return [
+    rec?.state !== "claim" ? btn("claim", "認領", "btn-primary") : "",
+    rec?.state !== "follow_up" ? btn("follow_up", "標為待跟進", "btn-subtle") : "",
+    rec ? btn("clear", "撤銷處置", "btn-subtle") : "",
+    receipt
+      ? `<span class="meta-text" data-disp-receipt="${esc(key)}">回執 ${esc(receipt.receipt_id)}${
+          receipt.replayed ? "（重送，未重複生效）" : receipt.changed ? "" : "（狀態未變）"
+        }</span>`
+      : "",
+  ].join("");
+}
+
+function renderDispositionNotice(): string {
+  const pairBox = pairingView
+    ? `<div class="spec-callout" data-pair-box>
+        <div class="spec-callout-info" style="align-items:flex-start">
+          <span style="width:168px;max-width:100%;flex:none">${pairingView.qrSvg}</span>
+          <span class="meta-text" style="overflow-wrap:anywhere">用手機相機掃描，或在手機開：<code>${esc(pairingView.url)}</code><br />
+          有效到 ${esc(fmtShortTime(pairingView.expires_at))}。這組配對只放行「認領／標為待跟進／撤銷處置」，不能派工或刷新；重新產生會讓舊配對失效。</span>
+        </div>
+        <button type="button" class="btn btn-subtle btn-sm" data-pair-revoke>撤銷手機配對</button>
+      </div>`
+    : "";
+  const pairBtn =
+    !isRemote && !isTauri
+      ? `<button type="button" class="btn btn-subtle btn-sm" data-pair-create>${pairingView || pairingStatus?.paired ? "重新產生配對" : "手機處置配對"}</button>`
+      : "";
+  const pairedStatus =
+    !isRemote && !isTauri && !pairingView && pairingStatus?.paired
+      ? `<span class="meta-text" data-pair-status>手機已配對，有效到 ${esc(fmtShortTime(pairingStatus.expires_at || ""))}</span><button type="button" class="btn btn-subtle btn-sm" data-pair-revoke>撤銷手機配對</button>`
+      : "";
+  const remoteHint =
+    isRemote && !dispositionCanWrite ? "在桌機指揮台按「手機處置配對」並用手機掃描，即可在手機認領或標為待跟進。" : "";
+  const text = dispositionError ? `處置紀錄暫時讀不到：${dispositionError}` : dispositionEffect;
+  return `<div class="row-actions" data-disp-notice><span class="meta-text">處置效果：${esc(text)}</span>${pairedStatus}${pairBtn}</div>${
+    remoteHint ? `<div class="meta-text">${esc(remoteHint)}</div>` : ""
+  }${pairBox}`;
+}
+
+async function submitDisposition(btn: HTMLElement) {
+  const key = btn.dataset.dispKey || "";
+  if (!key || dispositionInflight.has(key)) return; // double-tap guard; the server dedupes too
+  const args = {
+    kind: btn.dataset.dispKind || "",
+    projectId: btn.dataset.dispProject || "",
+    threadId: btn.dataset.dispThread || "",
+    action: btn.dataset.dispAction || "",
+    requestId: newRequestId(),
+  };
+  dispositionInflight.add(key);
+  renderOverviewPane();
+  try {
+    let receipt: DispositionReceipt;
+    try {
+      receipt = await call<DispositionReceipt>("set_omnikit_disposition", args);
+    } catch (err) {
+      // Retry once with the SAME requestId only when the outcome is unknown (network error / 5xx).
+      if (err instanceof RemoteError && err.status < 500) throw err;
+      receipt = await call<DispositionReceipt>("set_omnikit_disposition", args);
+    }
+    lastReceipts.set(key, receipt);
+    showToast(`${receipt.state_label}｜回執 ${receipt.receipt_id}${receipt.changed ? "" : "（狀態未變）"}`);
+  } catch (err) {
+    showToast(`處置失敗：${(err as Error).message}`);
+  } finally {
+    dispositionInflight.delete(key);
+    await loadDispositions(); // what the row shows is the server readback, not an optimistic guess
+    renderOverviewPane();
+  }
+}
+
+function bindDispositionEvents() {
+  document.addEventListener("click", (ev) => {
+    const el = ev.target as HTMLElement;
+    const act = el.closest<HTMLButtonElement>("[data-disp-action]");
+    if (act) {
+      if (!act.disabled) void submitDisposition(act);
+      return;
+    }
+    if (el.closest("[data-pair-create]")) {
+      call<PairingView>("create_mobile_action_pairing")
+        .then((p) => {
+          pairingView = p;
+          pairingStatus = { paired: true, expires_at: p.expires_at };
+          renderOverviewPane();
+        })
+        .catch((err) => showToast(`產生配對失敗：${(err as Error).message}`));
+      return;
+    }
+    if (el.closest("[data-pair-revoke]")) {
+      call<PairingStatus>("revoke_mobile_action_pairing")
+        .then((st) => {
+          pairingView = null;
+          pairingStatus = st;
+          showToast("已撤銷手機配對，手機處置權限立即失效");
+          renderOverviewPane();
+        })
+        .catch((err) => showToast(`撤銷失敗：${(err as Error).message}`));
+    }
+  });
+}
 
 function showToast(text: string) {
   const el = $("toast");
@@ -470,14 +690,20 @@ function renderB2ProjectCells(pid: string, localAvailable: boolean): string {
   } else {
     const active = finiteNum(mm.decisions_active, 0);
     const lintErr = finiteNum(mm.lint_errors, 0);
-    const staleIdx = Boolean(mm.index_stale);
+    let indexNote = "索引狀態未知";
+    if (mm.index_present === false) {
+      indexNote = mm.index_stale === false && mm.decisions_active === 0 && mm.decisions_proposed === 0 && mm.hot_bytes === 0
+        ? "目前沒有定案需要索引" : "索引尚未建立";
+    } else if (mm.index_present && typeof mm.index_stale === "boolean") {
+      indexNote = mm.index_stale ? "FTS5 索引待同步" : "索引與熱頭同步正常";
+    }
     memCell = `<div class="b2-cell">
       <div class="b2-cell-head"><span>記憶核心（Mem）</span><button type="button" class="btn btn-subtle btn-sm" data-jump-mem="${esc(
         pid,
       )}">檢索</button></div>
       <div class="b2-cell-val">${active} 筆有效定案 · 熱頭 ${fmtBytes(mm.hot_bytes)}</div>
       <div class="b2-cell-note">${
-        lintErr > 0 ? `Lint 異常 ${lintErr} 項` : staleIdx ? "FTS5 索引待同步" : "索引與熱頭同步正常"
+        lintErr > 0 ? `Lint 異常 ${lintErr} 項` : indexNote
       }</div>
     </div>`;
   }
@@ -583,13 +809,15 @@ function renderOverviewPane() {
               : { text: "執行中", cls: "pill-accent" };
       const safeUrl = safeOpenUrl(typeof item.open_url === "string" ? item.open_url : null);
       const modelInfo = [item.provider_instance_id, item.model].filter(Boolean).join(" · ");
-      return `<li class="data-row">
+      const dispKey = dispositionKey(item);
+      return `<li class="data-row" data-disp-row="${esc(dispKey)}">
         <div class="row-main">
           <div class="row-title-line">
             <span class="pill ${kindMeta.cls}">${kindMeta.text}</span>
             <span class="row-title">${esc(item.project_name || item.project_id || "未命名專案")}</span>
             ${item.is_mainline ? `<span class="pill">主線</span>` : ""}
             ${item.title ? `<span>${esc(item.title)}</span>` : ""}
+            ${renderDispositionPill(dispKey)}
           </div>
           <div class="row-sub">${esc([item.reason, modelInfo, fmtShortTime(item.updated_at)].filter(Boolean).join(" · "))}</div>
         </div>
@@ -599,6 +827,7 @@ function renderOverviewPane() {
               ? `<button type="button" class="btn btn-subtle btn-sm" data-open-url="${esc(safeUrl)}">開啟對話</button>`
               : ""
           }
+          ${renderDispositionControls(item, dispKey)}
         </div>
       </li>`;
     })
@@ -606,7 +835,7 @@ function renderOverviewPane() {
 
   const warRoomHtml = `<section class="surface">
     <div class="surface-head">
-      <h2>跨專案平行戰情佇列</h2>
+      <h2 id="warroom-heading" tabindex="-1">跨專案平行戰情佇列</h2>
       <span class="meta-text">單一計算源 snapshot.json · 零重算</span>
     </div>
     <div class="stat-strip">
@@ -615,6 +844,7 @@ function renderOverviewPane() {
       <span class="stat-pair"><span>停滯異常</span><strong>${sick.length}</strong></span>
       <span class="stat-pair"><span>納管專案</span><strong>${cleanArr(cockpitSnap.projects).length}</strong></span>
     </div>
+    ${renderDispositionNotice()}
     ${
       queueRows
         ? `<ul class="data-list">${queueRows}</ul>`
@@ -727,6 +957,37 @@ function renderOverviewPane() {
       const list = cleanArr<NonNullable<typeof ac.accounts>[number]>(ac.accounts);
       const rows = list
         .map((a) => {
+          if (a.provider === "agy") {
+            const rejection = a.rejection;
+            const rejectionNote = rejection ? [
+              rejection.active ? "供應商拒絕" : "上次供應商拒絕", fmtShortTime(rejection.at),
+              rejection.model, rejection.bucket || "模型範圍待確認", "耗盡視窗待確認",
+              rejection.source === "t3_failure" ? "T3 用量拒絕紀錄" : "",
+              rejection.resets_at ? (rejection.resets_at_source === "message" ? "供應商重置提示 " : "本機冷卻期限 ") + fmtShortTime(rejection.resets_at) : "",
+            ].filter(Boolean).join(" · ") : "";
+            const buckets = Object.entries(a.buckets ?? {}).map(([key, bucket]) => {
+              if (!bucket || typeof bucket !== "object") return "";
+              const label = key === "gemini" ? "Gemini" : key === "3p" ? "第三方模型" : key;
+              const windows = [
+                [bucket.five_hour_remaining_pct, bucket.five_hour_resets_at],
+                [bucket.weekly_remaining_pct, bucket.weekly_resets_at],
+              ] as const;
+              const exhausted = windows.some(([pct, reset]) => pct === 0 && reset && Date.parse(reset) > Date.now());
+              const denied = rejection?.active && (!rejection.bucket || rejection.bucket === key);
+              const state = denied ? "供應商拒絕" : exhausted || bucket.quota_state === "known_exhausted" ? "已達上限" : bucket.stale ? "歷史觀測"
+                : bucket.quota_state === "known_available" ? "最近觀測可用" : "待確認";
+              const windowText = (pct?: number | null, reset?: string | null) => {
+                if (reset && Date.parse(reset) <= Date.now()) return "已過重置時間，待更新";
+                const value = typeof pct === "number" && Number.isFinite(pct) ? pct + "%" : "未知";
+                return reset ? value + "（重置 " + fmtShortTime(reset) + "）" : value;
+              };
+              return `<div class="row-sub">${esc(label)} · ${esc(state)} · 5 小時 ${esc(windowText(bucket.five_hour_remaining_pct, bucket.five_hour_resets_at))} · 週 ${esc(windowText(bucket.weekly_remaining_pct, bucket.weekly_resets_at))}</div>`;
+            });
+            return `<li class="data-row"><div class="row-main"><div class="row-title-line"><span class="pill mono">agy</span><span class="row-title mono">${esc(a.instance || "default")}</span></div>
+              ${rejectionNote ? `<div class="row-sub">${esc(rejectionNote)}</div>` : ""}
+              <div class="row-sub">最後觀測 ${a.observed_at ? esc(fmtShortTime(a.observed_at)) : "未知"} · 來源 ${esc(a.source || "未知")}</div>
+              ${buckets.join("") || '<div class="row-sub">缺少分桶觀測，額度待確認</div>'}</div></li>`;
+          }
           const hasPct = typeof a.used_pct === "number" && Number.isFinite(a.used_pct);
           const used = hasPct ? Math.max(0, Math.min(100, Math.round(a.used_pct!))) : null;
           const rem = used != null ? 100 - used : null;
@@ -1287,6 +1548,7 @@ function renderDoctorPane() {
             <span>${esc(r.item)}</span>
           </div>
           <div class="row-sub">${esc(r.detail)}</div>
+          ${r.item === "snapshot.json" && r.status === "warn" ? '<button type="button" class="btn btn-subtle btn-sm" data-show-warroom>查看戰情佇列</button>' : ""}
         </div>
       </li>`,
     )
@@ -1409,6 +1671,7 @@ async function loadCockpit(refresh = false) {
   try {
     const data = await call<CockpitSnapshot>(refresh ? "refresh_omnikit_cockpit" : "get_omnikit_cockpit");
     cockpitSnap = data;
+    await loadDispositions();
     renderTopChrome();
     renderOverviewPane();
     populateMemProjectSelect();
@@ -1428,6 +1691,7 @@ async function loadCockpit(refresh = false) {
 }
 
 function bindEvents() {
+  bindDispositionEvents();
   document.querySelector(".cockpit-tabs")?.addEventListener("click", (ev) => {
     const tabBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".ctab[data-tab]");
     if (!tabBtn) return;
@@ -1495,6 +1759,12 @@ function bindEvents() {
   // Delegated actions inside panes
   document.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
+
+    if (target.closest("[data-show-warroom]")) {
+      switchTab("overview");
+      document.getElementById("warroom-heading")?.focus();
+      return;
+    }
 
     const urlBtn = target.closest<HTMLElement>("[data-open-url]");
     if (urlBtn) {
@@ -1693,6 +1963,9 @@ async function init() {
     cockpitSnap = snap;
     renderTopChrome();
     if (activeTab === "overview") renderOverviewPane();
+    void loadDispositions().then(() => {
+      if (activeTab === "overview") renderOverviewPane();
+    });
   }, { cmd: "get_omnikit_cockpit", everyMs: 30_000 });
 }
 

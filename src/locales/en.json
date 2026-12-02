@@ -695,5 +695,18 @@
   "這次連結已逾時，請重試": "This connection timed out. Try again.",
   "這次連結已取消": "This connection was canceled.",
   "已開啟官方額度": "Opened the official quota view",
-  "顯示上次記錄的額度": "Showing the last observed quota"
+  "顯示上次記錄的額度": "Showing the last observed quota",
+  "待更新": "Pending update",
+  "歷史": "History",
+  "已過重置": "Reset passed",
+  "已過重置，待更新": "Reset passed, pending update",
+  "{win}待更新": "{win} pending update",
+  "{win}歷史": "{win} history",
+  "已過重置時間，待更新 · 上次記錄 {v}": "Reset time passed, pending update · last recorded {v}",
+  "歷史觀測，非即時額度 · {v}": "Historical observation, not live quota · {v}",
+  "來源：{src}": "Source: {src}",
+  "觀測於 {time}": "Observed {time}",
+  "agy 狀態列": "agy status line",
+  "T3 快取": "T3 cache",
+  "DeskCat 紀錄": "DeskCat record"
 }

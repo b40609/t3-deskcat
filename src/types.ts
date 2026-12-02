@@ -19,6 +19,8 @@ export interface AccountQuota {
   status: "ok" | "error" | "expired" | "idle" | string;
   error: string | null;
   updatedAt: number;
+  /** Antigravity only (web server): where the observation came from (`agy_statusline`, `t3_cache`, ...). */
+  quotaSource?: string;
 }
 
 export type RankStrategy =

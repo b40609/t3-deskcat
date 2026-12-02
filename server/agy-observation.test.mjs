@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { historicalAntigravityQuota, observationPath, readAntigravityObservation, statusLineObservation } from "./agy-observation.mjs";
+import { antigravityCachedView, historicalAntigravityQuota, observationPath, readAntigravityObservation, statusLineObservation } from "./agy-observation.mjs";
 import { clearAgyProfileLogin, profileHomeForAccount } from "./antigravity-cli.mjs";
 
 function runHook(root, id, email, quota) {
@@ -134,4 +134,26 @@ test("successive partial payloads update numeric windows and retain only missing
     assert.equal(readAntigravityObservation(root, id, "Sample", Date.now() / 1000).status, "stale");
     previous = current;
   }
+});
+
+test("regression: cached Antigravity view across a reset stays history, never a guessed 100%", () => {
+  const observedAt = Date.parse("2026-12-01T00:00:00Z") / 1000;
+  const reset5h = observedAt + 3600;
+  const cached = {
+    id: "ag:x", provider: "antigravity", name: "X", plan: null, effectiveRemaining: 20,
+    primaryWindows: [{ id: "gemini-5h", label: "5h", remainingPercent: 20, resetAt: reset5h }, { id: "gemini-weekly", label: "Wk", remainingPercent: 70, resetAt: observedAt + 5 * 86400 }],
+    extraWindows: [], status: "ok", error: null, updatedAt: observedAt, quotaSource: "agy_statusline",
+  };
+  assert.equal(antigravityCachedView(cached, observedAt + 60), cached, "fresh view untouched");
+  const after = antigravityCachedView(cached, reset5h + 60);
+  assert.equal(after.status, "stale");
+  assert.equal(after.error, "顯示上次記錄的額度");
+  assert.equal(after.updatedAt, observedAt);
+  assert.equal(after.quotaSource, "agy_statusline");
+  assert.deepEqual(after.primaryWindows.map((w) => [w.remainingPercent, w.resetAt]), [[20, reset5h], [70, observedAt + 5 * 86400]]);
+  assert.equal(after.effectiveRemaining, 20);
+  const aged = antigravityCachedView({ ...cached, primaryWindows: [cached.primaryWindows[1]] }, observedAt + 2 * 86400);
+  assert.equal(aged.status, "stale", "older than a day = history");
+  const idle = antigravityCachedView({ ...cached, status: "idle", error: "x" }, reset5h + 60);
+  assert.equal(idle.status, "idle", "non-ok statuses are kept");
 });

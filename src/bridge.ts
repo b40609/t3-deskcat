@@ -41,6 +41,24 @@ export function postHostMessage(msg: Record<string, unknown>): boolean {
   }
 }
 
+const ACTION_TOKEN_KEY = "deskcat.mobileActionToken";
+
+/** Desktop-issued pairing token that unlocks only the cockpit disposition write from a phone. */
+export function getActionToken(): string {
+  try {
+    return window.localStorage.getItem(ACTION_TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setActionToken(token: string | null): void {
+  try {
+    if (token) window.localStorage.setItem(ACTION_TOKEN_KEY, token);
+    else window.localStorage.removeItem(ACTION_TOKEN_KEY);
+  } catch {}
+}
+
 export class RemoteError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
@@ -79,9 +97,14 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     });
     return { ok: true } as T;
   }
+  const headers: Record<string, string> = { "Content-Type": "application/json", "X-DeskCat-Invoke": "1" };
+  if (cmd.includes("disposition")) {
+    const token = getActionToken();
+    if (token) headers["X-DeskCat-Action-Token"] = token;
+  }
   const r = await fetch(`/api/invoke/${encodeURIComponent(cmd)}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-DeskCat-Invoke": "1" },
+    headers,
     body: JSON.stringify(args ?? {}),
     cache: "no-store",
   });

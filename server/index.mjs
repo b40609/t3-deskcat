@@ -28,7 +28,7 @@ import {
   readLocalCodexQuota,
 } from "./providers.mjs";
 import { setPriceOverrides, UsageLedger } from "./usage.mjs";
-import { readAntigravityObservation, historicalAntigravityQuota, observationConfigDir } from "./agy-observation.mjs";
+import { antigravityCachedView, readAntigravityObservation, historicalAntigravityQuota, observationConfigDir } from "./agy-observation.mjs";
 import { createAgyConnect } from "./agy-connect.mjs";
 import { createAutoRelayMonitor } from "./auto-relay.mjs";
 import {
@@ -44,6 +44,8 @@ import {
   searchOmniKitMem,
 } from "./cockpit.mjs";
 import { getWarRoom, refreshWarRoom, safeOpenUrl } from "./warroom.mjs";
+import { cockpitReader } from "./cockpit.mjs";
+import { DispositionStore } from "./dispositions.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const DIST_DIR = join(REPO_ROOT, "dist");
@@ -64,6 +66,10 @@ const CACHE_PATH = join(CONFIG_DIR, "quota_cache.json");
 const HISTORY_PATH = join(CONFIG_DIR, "history.json");
 const NOTIFY_STATE_PATH = join(CONFIG_DIR, "notify_state.json");
 const CONTRACT_PATH = join(CONFIG_DIR, "quota_v1.json");
+const dispositions = new DispositionStore({
+  path: join(CONFIG_DIR, "omnikit_dispositions.json"),
+  pairingPath: join(CONFIG_DIR, "mobile_action_pairing.json"),
+});
 const LEDGER_PATH = join(CONFIG_DIR, "usage-ledger.json");
 const LOG_PATH = join(CONFIG_DIR, "deskcat-web.log");
 const PID_PATH = join(CONFIG_DIR, "web-server.pid");
@@ -349,6 +355,9 @@ class QuotaCache {
     if (current.plan) acc.plan = current.plan;
     acc.status = status;
     acc.error = note ?? null;
+
+    // Antigravity numbers are observations: a passed reset is "pending update", never 100%.
+    if (acc.provider === "antigravity") return antigravityCachedView(acc, now);
 
     let changed = false;
     for (const w of [...(acc.primaryWindows ?? []), ...(acc.extraWindows ?? [])]) {
@@ -1527,7 +1536,7 @@ async function _doRefresh(reason) {
         results.set(acc.id, { ...placeholder, status: "idle", error: "T3 已停用這個實例，不查詢額度" });
         continue;
       }
-      const t3 = acc.kind === "antigravity" ? (await fetchAntigravityQuota(acc, { preserveObservation: true })).quota : null;
+      const t3 = acc.kind === "antigravity" ? (await fetchAntigravityQuota(acc)).quota : null;
       const observed = readAntigravityObservation(CONFIG_DIR, acc.id, acc.name, now);
       const t3WithWindows = t3 && (t3.primaryWindows.length || t3.extraWindows.length) ? { ...t3, quotaSource: "t3_cache" } : null;
       const chosen = observed && (!t3WithWindows || observed.updatedAt >= t3WithWindows.updatedAt)
@@ -1741,6 +1750,31 @@ async function handleInvoke(cmd, args, ctx = {}) {
   }
   if (cmd === "get_omnikit_dispatch_stats") {
     return await getOmniKitDispatchStats({ force: isLoopback && Boolean(args?.force) });
+  }
+  if (cmd === "get_omnikit_dispositions") {
+    return dispositions.list({ isLoopback, headers: ctx.headers });
+  }
+  if (cmd === "set_omnikit_disposition") {
+    // Remote writes need the desktop-issued pairing token; it only unlocks this one command.
+    const snap = await cockpitReader.read();
+    return dispositions.apply(args ?? {}, { isLoopback, headers: ctx.headers, attentionQueue: snap?.attention_queue });
+  }
+  if (cmd === "get_mobile_action_pairing") {
+    requireLoopback();
+    return dispositions.pairingStatus();
+  }
+  if (cmd === "create_mobile_action_pairing") {
+    requireLoopback();
+    const ip = boundTsIp || getTailscaleIp();
+    if (!ip) throw Object.assign(new Error("找不到 Tailscale 位址，無法產生手機配對連結"), { code: 503 });
+    const pairing = dispositions.createPairing();
+    const url = `http://${ip}:${currentPort}/cockpit.html#pair=${pairing.token}`;
+    const qrSvg = await QRCode.toString(url, { type: "svg", margin: 2, width: 168, color: { dark: "#000000", light: "#ffffff" } });
+    return { ...pairing, url, qrSvg };
+  }
+  if (cmd === "revoke_mobile_action_pairing") {
+    requireLoopback();
+    return dispositions.revokePairing();
   }
   if (cmd === "search_omnikit_mem") {
     return await searchOmniKitMem({ projectId: args?.projectId, query: args?.query });
@@ -2110,10 +2144,10 @@ async function handleRequest(req, res) {
       args = {};
     }
     try {
-      const out = await handleInvoke(cmd, args, { isLoopback: isLoopbackIp(peer) });
+      const out = await handleInvoke(cmd, args, { isLoopback: isLoopbackIp(peer), headers: req.headers });
       return send(res, 200, "application/json; charset=utf-8", JSON.stringify(out));
     } catch (err) {
-      const code = [400, 403, 503].includes(err.code) ? err.code : 500;
+      const code = [400, 403, 409, 503].includes(err.code) ? err.code : 500;
       return send(res, code, "text/plain; charset=utf-8", err.message || "internal error");
     }
   }

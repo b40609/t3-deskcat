@@ -4503,6 +4503,43 @@ html.remote .scroll {
   stroke: var(--label-3);
 }
 
+/* ---------------------------------------------------------------- Antigravity observations
+   History (outdated observation) and pending update (window passed its reset) are muted and
+   labelled, so a recorded number is never read as the live quota. */
+.bar .hist {
+  background: var(--label-3);
+  opacity: 0.55;
+}
+
+.win-val.hist,
+.d-wval.hist,
+.g-big-pct.hist,
+.g-sub-val.hist,
+.ios-rnum.hist {
+  color: var(--label-3);
+  font-weight: 500;
+}
+
+.ios-ring .rv.hist {
+  stroke: var(--label-3);
+  opacity: 0.55;
+}
+
+.win-obs,
+.d-wobs {
+  font-size: 11px;
+  color: var(--label-3);
+  border: 1px solid var(--stroke);
+  border-radius: 4px;
+  padding: 0 4px;
+  line-height: 1.4;
+}
+
+.d-wobs {
+  margin-right: 4px;
+  font-weight: 500;
+}
+
 .exhausted-chip {
   flex: 0 0 auto;
   display: inline-flex;

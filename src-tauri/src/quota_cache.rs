@@ -14,7 +14,7 @@
 //! * locally expired credentials keep their last-known numbers marked `"expired"`
 //!   without burning network attempts or blocking instant recovery once refreshed.
 
-use crate::models::AccountQuota;
+use crate::models::{AccountQuota, ProviderKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -24,6 +24,8 @@ const RATELIMIT_BASE_SECS: i64 = 120;
 const RATELIMIT_MAX_SECS: i64 = 1800;
 const ERROR_BASE_SECS: i64 = 60;
 const ERROR_MAX_SECS: i64 = 300;
+/// Antigravity observations older than this are history (same limit as `providers::antigravity`).
+const ANTIGRAVITY_MAX_OBSERVATION_AGE_SECS: i64 = 24 * 3600;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Backoff {
@@ -367,6 +369,22 @@ impl QuotaCache {
         acc.error = note;
         // updated_at stays at the time the cached data was actually fetched.
 
+        // Antigravity numbers are observations: a passed reset means "pending update", not 100%.
+        // Keep values, reset times and observation time; an outdated "ok" view becomes "stale".
+        if acc.provider == ProviderKind::Antigravity {
+            let outdated = now - acc.updated_at > ANTIGRAVITY_MAX_OBSERVATION_AGE_SECS
+                || acc
+                    .primary_windows
+                    .iter()
+                    .chain(&acc.extra_windows)
+                    .any(|w| w.reset_at.is_some_and(|r| r <= now));
+            if outdated && acc.status == "ok" {
+                acc.status = "stale".into();
+                acc.error = Some(crate::tr!("顯示上次記錄的額度"));
+            }
+            return Some(acc);
+        }
+
         // Any window whose reset time has passed is full again.
         let mut changed = false;
         for w in acc.primary_windows.iter_mut().chain(acc.extra_windows.iter_mut()) {
@@ -483,19 +501,47 @@ mod tests {
     }
 
     #[test]
-    fn passed_reset_window_shows_full_for_all_providers() {
+    fn passed_reset_window_shows_full_for_probed_providers() {
+        let mut c = QuotaCache::default();
+        c.reconcile(acc("ok", 10, Some(2000)), 1000);
+        assert!(c.has_passed_reset("claude:a", 2500));
+        let s = c.reconcile(acc("error", 0, None), 2500);
+        assert_eq!(s.effective_remaining, 100);
+    }
+
+    #[test]
+    fn antigravity_cached_view_keeps_history_across_reset_never_full() {
         let mut c = QuotaCache::default();
         let mut ag = acc("ok", 10, Some(2000));
         ag.id = "ag:a".into();
         ag.provider = ProviderKind::Antigravity;
         c.reconcile(ag.clone(), 1000);
-        assert!(c.has_passed_reset("ag:a", 2500));
 
-        let mut err = ag;
+        // Before the reset a throttled skip still shows the fresh observation.
+        let before = c.skipped("ag:a", ag.clone(), 1500);
+        assert_eq!(before.status, "ok");
+
+        // After the reset: recorded value, reset time and observation time stay; status = stale.
+        let after = c.skipped("ag:a", ag.clone(), 2500);
+        assert_eq!(after.status, "stale");
+        assert_eq!(after.error.as_deref(), Some("顯示上次記錄的額度"));
+        assert_eq!(after.effective_remaining, 10);
+        assert_eq!(after.primary_windows[0].remaining_percent, 10);
+        assert_eq!(after.primary_windows[0].reset_at, Some(2000));
+        assert_eq!(after.updated_at, 1000);
+
+        let mut err = ag.clone();
         err.status = "error".into();
         err.effective_remaining = 0;
         let s = c.reconcile(err, 2500);
-        assert_eq!(s.effective_remaining, 100);
+        assert_eq!(s.effective_remaining, 10);
+        assert_eq!(s.status, "stale");
+
+        // Older than a day without any reset time is history too.
+        let mut weekly = ag;
+        weekly.primary_windows[0].reset_at = None;
+        c.reconcile(weekly.clone(), 1000);
+        assert_eq!(c.skipped("ag:a", weekly, 1000 + 2 * 86_400).status, "stale");
     }
 
     #[test]

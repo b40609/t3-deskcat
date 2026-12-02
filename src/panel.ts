@@ -558,8 +558,58 @@ function elapsedPercent(label: string, resetAt: number | null): number | null {
   return Math.round((1 - left / len) * 100);
 }
 
+/**
+ * Antigravity windows are observations, not live quota: a window past its reset is "pending update"
+ * (its old number is not shown as current), and every window of an outdated (stale) account is history.
+ * Other providers keep their own rules (undefined).
+ */
+type WindowObs = "pending" | "history";
+type ShownWindow = { label: string; remainingPercent: number; resetAt: number | null; obs?: WindowObs };
+
+function antigravityWindowObs(acc: AccountQuota, w: { resetAt: number | null }): WindowObs | undefined {
+  if (acc.provider !== "antigravity") return undefined;
+  if (w.resetAt != null && w.resetAt <= Date.now() / 1000) return "pending";
+  return acc.status === "ok" ? undefined : "history";
+}
+
+/** Tooltip for an observed window; "" when the window is live. */
+function obsTitle(w: ShownWindow, showUsed: boolean, value: number): string {
+  if (!w.obs) return "";
+  const last = showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value });
+  return w.obs === "pending"
+    ? t("已過重置時間，待更新 · 上次記錄 {v}", { v: last })
+    : t("歷史觀測，非即時額度 · {v}", { v: last });
+}
+
+function quotaSourceLabel(src: string | undefined): string {
+  if (src === "agy_statusline") return t("agy 狀態列");
+  if (src === "t3_cache") return t("T3 快取");
+  if (src === "deskcat_history") return t("DeskCat 紀錄");
+  return "";
+}
+
+/** False when every 0% Antigravity window already passed its reset (pending update, not "used up"). */
+function depletionStillObserved(acc: AccountQuota): boolean {
+  if (acc.provider !== "antigravity") return true;
+  return acc.primaryWindows.some((w) => w.remainingPercent <= 0 && antigravityWindowObs(acc, w) !== "pending");
+}
+
+/** Header tag + tooltip for a stale account (Antigravity: history with source and observation time). */
+function staleTag(acc: AccountQuota): { tag: string; tip: string } {
+  const error = acc.error ?? "";
+  if (acc.provider === "antigravity") {
+    const src = quotaSourceLabel(acc.quotaSource);
+    const when = acc.updatedAt > 0 ? new Date(acc.updatedAt * 1000).toLocaleString(locale()) : "";
+    const tip = [error, src ? t("來源：{src}", { src }) : "", when ? t("觀測於 {time}", { time: when }) : ""]
+      .filter(Boolean)
+      .join(" · ");
+    return { tag: t("歷史"), tip };
+  }
+  return { tag: /429|冷卻|受限/i.test(error) ? t("冷卻中") : t("快取"), tip: error };
+}
+
 function renderWindow(
-  w: { label: string; remainingPercent: number; resetAt: number | null },
+  w: ShownWindow,
   provider: ProviderKind,
   accId?: string,
   locked = false,
@@ -567,9 +617,12 @@ function renderWindow(
   const showUsed = ((currentSettings ?? fallbackSettings).usageDisplay ?? "used") === "used";
   const remaining = Math.max(0, Math.min(100, w.remainingPercent));
   const value = showUsed ? 100 - remaining : remaining;
-  const tone = remaining <= 0 || locked ? "out" : getTone(remaining, accId);
-  const reset = formatResetAt(w.resetAt);
-  const elapsed = elapsedPercent(w.label, w.resetAt);
+  const tone = w.obs ? "hist" : remaining <= 0 || locked ? "out" : getTone(remaining, accId);
+  const reset = w.obs === "pending" ? t("已過重置") : formatResetAt(w.resetAt);
+  const elapsed = w.obs ? null : elapsedPercent(w.label, w.resetAt);
+  const shownVal = w.obs === "pending" ? t("待更新") : `${value}%`;
+  const barWidth = w.obs === "pending" ? 0 : value;
+  const obsTip = obsTitle(w, showUsed, value);
   // The tick sits where the fill would be if usage kept pace with time,
   // shown only when usage runs ahead of elapsed time and away from 0/100 extremes.
   const ahead = !locked && elapsed != null && remaining > 0 && remaining < 100 && 100 - remaining > elapsed;
@@ -578,14 +631,16 @@ function renderWindow(
     !ahead || pacePos < 4 || pacePos > 96
       ? ""
       : `<i class="pace" style="left:${pacePos}%" title="${t("已過時間 {p}%（進度超前）", { p: elapsed })}"></i>`;
-  const lockedTip = locked ? ` title="${escapeHtml(t("每週額度用完，暫不可用"))}"` : "";
+  const winTip = obsTip || (locked ? t("每週額度用完，暫不可用") : "");
+  const lockedTip = winTip ? ` title="${escapeHtml(winTip)}"` : "";
+  const obsTag = w.obs === "history" ? `<span class="win-obs">${escapeHtml(t("歷史"))}</span>` : "";
   return `
-    <div class="win"${lockedTip}>
+    <div class="win${w.obs ? ` obs-${w.obs}` : ""}"${lockedTip}>
       <div class="win-line">
         <span class="win-name">${escapeHtml(windowName(w.label, provider))}</span>
-        <span class="win-meta">${reset ? `<span class="win-reset">${reset}</span>` : ""}<span class="win-val ${tone === "good" ? "" : tone}">${value}%</span></span>
+        <span class="win-meta">${obsTag}${reset ? `<span class="win-reset">${reset}</span>` : ""}<span class="win-val ${tone === "good" ? "" : tone}">${escapeHtml(shownVal)}</span></span>
       </div>
-      <div class="bar"><span class="${tone === "good" ? "" : tone}" style="width:${value}%"></span>${pace}</div>
+      <div class="bar"><span class="${tone === "good" ? "" : tone}" style="width:${barWidth}%"></span>${pace}</div>
     </div>`;
 }
 
@@ -803,8 +858,12 @@ function renderLocalUsageBody(
 
 // ------------------------------------------------------------------ rendering
 
-function pickWindows(acc: AccountQuota, showExtra: boolean) {
-  let wins = [...acc.primaryWindows, ...(showExtra ? acc.extraWindows : [])];
+function pickWindows(acc: AccountQuota, showExtra: boolean): ShownWindow[] {
+  const shown = (w: ShownWindow): ShownWindow => {
+    const obs = antigravityWindowObs(acc, w);
+    return obs ? { ...w, obs } : w;
+  };
+  let wins: ShownWindow[] = [...acc.primaryWindows, ...(showExtra ? acc.extraWindows : [])];
   if (cfg().compactAccounts) {
     // One tightest limit per account (from 5h/weekly main windows; ties keep the shorter window).
     const { short, long } = mainWindows(acc);
@@ -820,7 +879,7 @@ function pickWindows(acc: AccountQuota, showExtra: boolean) {
       wins = [tightest];
     }
   }
-  return wins;
+  return wins.map(shown);
 }
 
 function accountNameTitle(acc: AccountQuota): string {
@@ -865,8 +924,8 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?
     if (isExpiredLastKnown) {
       note = `<span class="acc-note warn" title="${escapeHtml(acc.error ?? "")}">${t("憑證過期")} · ${ageLabel(acc.updatedAt)}</span>`;
     } else if (isStale && acc.error) {
-      const tag = /429|冷卻|受限/i.test(acc.error) ? t("冷卻中") : t("快取");
-      note = `<span class="acc-note warn" title="${escapeHtml(acc.error)}">${tag} · ${ageLabel(acc.updatedAt)}</span>`;
+      const { tag, tip } = staleTag(acc);
+      note = `<span class="acc-note warn" title="${escapeHtml(tip)}">${tag} · ${ageLabel(acc.updatedAt)}</span>`;
     } else if (isStale && Date.now() / 1000 - acc.updatedAt >= 600) {
       note = `<span class="acc-note" title="${escapeHtml(acc.error ?? "")}">${ageLabel(acc.updatedAt)}</span>`;
     }
@@ -888,7 +947,7 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?
 }
 
 function renderDenseWindow(
-  w: { label: string; remainingPercent: number; resetAt: number | null },
+  w: ShownWindow,
   provider: ProviderKind,
   accId: string,
   locked = false,
@@ -897,9 +956,10 @@ function renderDenseWindow(
   const remaining = Math.max(0, Math.min(100, w.remainingPercent));
   const value = showUsed ? 100 - remaining : remaining;
   // Used up (or locked out by a depleted longer window): grey instead of bright green/amber.
-  const tone = remaining <= 0 || locked ? "out" : getTone(remaining, accId);
-  const reset = formatResetShort(w.resetAt);
-  const elapsed = elapsedPercent(w.label, w.resetAt);
+  // Observed Antigravity windows (history / pending update) are muted, never shown as live.
+  const tone = w.obs ? "hist" : remaining <= 0 || locked ? "out" : getTone(remaining, accId);
+  const reset = w.obs === "pending" ? t("已過重置") : formatResetShort(w.resetAt);
+  const elapsed = w.obs ? null : elapsedPercent(w.label, w.resetAt);
   const ahead = !locked && elapsed != null && remaining > 0 && remaining < 100 && 100 - remaining > elapsed;
   const pacePos = elapsed == null ? -1 : showUsed ? elapsed : 100 - elapsed;
   const pace =
@@ -907,15 +967,19 @@ function renderDenseWindow(
       ? ""
       : `<i class="pace" style="left:${pacePos}%" title="${t("已過時間 {p}%（進度超前）", { p: elapsed })}"></i>`;
   const valTitle =
-    (showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value })) +
-    (locked ? ` · ${t("每週用完")}` : "");
+    obsTitle(w, showUsed, value) ||
+    (showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value })) + (locked ? ` · ${t("每週用完")}` : "");
+  const valHtml =
+    w.obs === "pending"
+      ? escapeHtml(t("待更新"))
+      : `${w.obs === "history" ? `<span class="d-wobs">${escapeHtml(t("歷史"))}</span>` : ""}${value}<span class="d-wunit">%</span>`;
   return `
-    <div class="d-cell">
+    <div class="d-cell${w.obs ? ` obs-${w.obs}` : ""}">
       <div class="d-wline">
         <span class="d-wleft"><span class="d-wname">${escapeHtml(windowName(w.label, provider, true))}</span>${reset ? `<span class="d-wreset">· ${escapeHtml(reset)}</span>` : ""}</span>
-        <span class="d-wval ${tone === "good" ? "" : tone}" title="${escapeHtml(valTitle)}">${value}<span class="d-wunit">%</span></span>
+        <span class="d-wval ${tone === "good" ? "" : tone}" title="${escapeHtml(valTitle)}">${valHtml}</span>
       </div>
-      <div class="bar d-bar"><span class="${tone === "good" ? "" : tone}" style="width:${value}%"></span>${pace}</div>
+      <div class="bar d-bar"><span class="${tone === "good" ? "" : tone}" style="width:${w.obs === "pending" ? 0 : value}%"></span>${pace}</div>
     </div>`;
 }
 
@@ -1003,7 +1067,8 @@ function depletedLongerWindow(
 ): AccountQuota["primaryWindows"][number] | null {
   const pool = wins.length ? wins : acc.primaryWindows;
   const hit = pool
-    .filter((w) => w.remainingPercent <= 0 && windowPriorityRank(w.label) <= 1)
+    // A depleted Antigravity window that already passed its reset no longer locks anything.
+    .filter((w) => w.remainingPercent <= 0 && windowPriorityRank(w.label) <= 1 && antigravityWindowObs(acc, w) !== "pending")
     .sort((a, b) => windowPriorityRank(a.label) - windowPriorityRank(b.label))[0];
   return hit ?? null;
 }
@@ -1041,7 +1106,7 @@ function renderDenseAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupN
   const isExpiredLastKnown = isExpired && acc.primaryWindows.length > 0;
   const isErr = acc.status !== "ok" && !isStale && !isCooldown && !isExpiredLastKnown && !isIdle;
   // Out of quota (same rule as the "out of quota" sort tier): keep full brightness and show an explicit pill.
-  const isExhausted = !isErr && !isCooldown && acc.primaryWindows.length > 0 && acc.effectiveRemaining <= 0;
+  const isExhausted = !isErr && !isCooldown && acc.primaryWindows.length > 0 && acc.effectiveRemaining <= 0 && depletionStillObserved(acc);
   const provChip =
     providerFilter === "all"
       ? `<span class="prov-chip ${acc.provider}">${providerBadgeLabel(acc.provider)}</span>`
@@ -1051,8 +1116,8 @@ function renderDenseAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupN
   if (isExpiredLastKnown) {
     badge = `<span class="d-badge warn urgent" title="${escapeHtml(acc.error ?? "")}"><i class="d-bdot"></i><span>${t("憑證過期")}</span></span>`;
   } else if (isStale && acc.error) {
-    const tag = /429|冷卻|受限/i.test(acc.error) ? t("冷卻中") : t("快取");
-    badge = `<span class="d-badge warn urgent" title="${escapeHtml(acc.error)}"><i class="d-bdot"></i><span>${tag} · ${ageLabel(acc.updatedAt)}</span></span>`;
+    const { tag, tip } = staleTag(acc);
+    badge = `<span class="d-badge warn urgent" title="${escapeHtml(tip)}"><i class="d-bdot"></i><span>${tag} · ${ageLabel(acc.updatedAt)}</span></span>`;
   } else if (isExhausted) {
     badge = exhaustedChip(acc, pickWindows(acc, showExtra));
   } else if (!isErr && !isCooldown && !(isIdle && !hasIdleData)) {
@@ -1102,7 +1167,7 @@ function ringShortLabel(label: string): string {
 }
 
 function renderIosRing(
-  w: { label: string; remainingPercent: number; resetAt: number | null },
+  w: ShownWindow,
   provider: ProviderKind,
   accId: string,
   large = false,
@@ -1111,14 +1176,16 @@ function renderIosRing(
   const showUsed = (cfg().usageDisplay ?? "used") === "used";
   const remaining = Math.max(0, Math.min(100, w.remainingPercent));
   const value = showUsed ? 100 - remaining : remaining;
-  const tone = remaining <= 0 || locked ? "out" : getTone(remaining, accId);
+  const tone = w.obs ? "hist" : remaining <= 0 || locked ? "out" : getTone(remaining, accId);
   const r = large ? 17.5 : 15.5;
   const vb = large ? 42 : 38;
   const cx = vb / 2;
   const circ = +(2 * Math.PI * r).toFixed(2);
-  const offset = +(circ * (1 - value / 100)).toFixed(2);
-  const reset = formatResetShort(w.resetAt);
-  const valTitle = `${windowName(w.label, provider, true)} · ${showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value })}${reset ? ` · ${reset}` : ""}${locked ? ` · ${t("每週用完")}` : ""}`;
+  const offset = +(circ * (1 - (w.obs === "pending" ? 0 : value) / 100)).toFixed(2);
+  const reset = w.obs === "pending" ? "" : formatResetShort(w.resetAt);
+  const valTitle = w.obs
+    ? `${windowName(w.label, provider, true)} · ${obsTitle(w, showUsed, value)}`
+    : `${windowName(w.label, provider, true)} · ${showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value })}${reset ? ` · ${reset}` : ""}${locked ? ` · ${t("每週用完")}` : ""}`;
   return `
     <div class="ios-ring${large ? " lg" : ""}" title="${escapeHtml(valTitle)}">
       <svg viewBox="0 0 ${vb} ${vb}">
@@ -1126,7 +1193,7 @@ function renderIosRing(
         <circle class="rv ${tone}" cx="${cx}" cy="${cx}" r="${r}" stroke-dasharray="${circ}" stroke-dashoffset="${offset}" />
       </svg>
       <span class="ios-rtxt">
-        <span class="ios-rnum ${tone === "good" ? "" : tone}">${value}</span>
+        <span class="ios-rnum ${tone === "good" ? "" : tone}">${w.obs === "pending" ? "—" : value}</span>
         <span class="ios-rlbl">${escapeHtml(ringShortLabel(w.label))}</span>
       </span>
     </div>`;
@@ -1169,17 +1236,21 @@ function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNam
   } else if (isCooldown) {
     subHtml = `<span class="ios-sub warn">${escapeHtml(acc.error ?? t("查詢受限，稍後重試"))}</span>`;
   } else {
-    const resetShort = wins[0]?.resetAt
+    const resetShort = wins[0]?.obs === "pending"
+      ? t("已過重置，待更新")
+      : wins[0]?.resetAt
       ? formatResetShort(wins[0].resetAt)
-      : wins[1]?.resetAt
+      : wins[1]?.obs === "pending"
+        ? `${windowName(wins[1].label, acc.provider, true)} · ${t("待更新")}`
+        : wins[1]?.resetAt
         ? `${windowName(wins[1].label, acc.provider, true)} · ${formatResetShort(wins[1].resetAt)}`
         : "";
     const statusParts: string[] = [];
     if (isExpiredLastKnown) {
       statusParts.push(`<span class="ios-fc warn urgent"><i class="d-bdot"></i><span>${t("憑證過期")}</span></span>`);
     } else if (isStale && acc.error) {
-      const tag = /429|冷卻|受限/i.test(acc.error) ? t("冷卻中") : t("快取");
-      statusParts.push(`<span class="ios-fc warn urgent" title="${escapeHtml(acc.error)}"><i class="d-bdot"></i><span>${tag} · ${ageLabel(acc.updatedAt)}</span></span>`);
+      const { tag, tip } = staleTag(acc);
+      statusParts.push(`<span class="ios-fc warn urgent" title="${escapeHtml(tip)}"><i class="d-bdot"></i><span>${tag} · ${ageLabel(acc.updatedAt)}</span></span>`);
     }
     if (fc) {
       statusParts.push(
@@ -1255,12 +1326,12 @@ function renderGlassAccountCard(
   const wins = isErr || isCooldown || (isExpired && !isExpiredLastKnown) || (isIdle && !hasIdleData) ? [] : pickWindows(acc, showExtra);
   const primaryTone = getTone(acc.effectiveRemaining, acc.id);
   const longerDepleted = depletedLongerWindow(acc, wins);
-  const orderedWins = longerDepleted
+  const orderedWins: ShownWindow[] = longerDepleted
     ? [longerDepleted, ...wins.filter((w) => w !== longerDepleted)]
     : wins;
   // Out of quota: promote depleted longer window (e.g. Wk=0%) to the main metric so a green 5h bar never misleads;
   // when the main metric already states "每週用完" / "5小時用完", skip the duplicate header pill.
-  const isExhausted = wins.length > 0 && acc.effectiveRemaining <= 0;
+  const isExhausted = wins.length > 0 && acc.effectiveRemaining <= 0 && depletionStillObserved(acc);
   const isLocalOnly = isIdle && !hasIdleData;
   const mainAlreadyDepleted = orderedWins.length > 0 && orderedWins[0].remainingPercent <= 0;
   const outChip = isExhausted && !mainAlreadyDepleted ? exhaustedChip(acc, wins) : "";
@@ -1271,8 +1342,8 @@ function renderGlassAccountCard(
   if (isExpiredLastKnown) {
     statusHtml = `<div class="g-fc warn urgent" title="${escapeHtml(acc.error ?? "")}"><i class="d-bdot"></i><span>${t("憑證過期")}</span></div>`;
   } else if (isStale && acc.error) {
-    const tag = /429|冷卻|受限/i.test(acc.error) ? t("冷卻中") : t("快取");
-    statusHtml = `<div class="g-fc warn urgent" title="${escapeHtml(acc.error)}"><i class="d-bdot"></i><span>${tag} · ${ageLabel(acc.updatedAt)}</span></div>`;
+    const { tag, tip } = staleTag(acc);
+    statusHtml = `<div class="g-fc warn urgent" title="${escapeHtml(tip)}"><i class="d-bdot"></i><span>${tag} · ${ageLabel(acc.updatedAt)}</span></div>`;
   } else if (fc) {
     statusHtml = `<div class="g-fc ${fc.level}${fc.urgent ? " urgent" : ""}" title="${escapeHtml(fc.tip)}"><i class="d-bdot"></i><span>${escapeHtml(fc.shortText)}</span></div>`;
   }
@@ -1292,19 +1363,23 @@ function renderGlassAccountCard(
     const mainW = orderedWins[0];
     const mainRem = Math.max(0, Math.min(100, mainW.remainingPercent));
     const mainVal = showUsed ? 100 - mainRem : mainRem;
-    const mainTone = mainRem <= 0 ? "out" : getTone(mainRem, acc.id);
-    const mainReset = formatResetShort(mainW.resetAt);
-    const mainElapsed = elapsedPercent(mainW.label, mainW.resetAt);
+    const mainTone = mainW.obs ? "hist" : mainRem <= 0 ? "out" : getTone(mainRem, acc.id);
+    const mainReset = mainW.obs === "pending" ? t("已過重置") : formatResetShort(mainW.resetAt);
+    const mainElapsed = mainW.obs ? null : elapsedPercent(mainW.label, mainW.resetAt);
     const mainAhead = mainElapsed != null && mainRem > 0 && mainRem < 100 && 100 - mainRem > mainElapsed;
     const mainPacePos = mainElapsed == null ? -1 : showUsed ? mainElapsed : 100 - mainElapsed;
     const mainPace =
       !mainAhead || mainPacePos < 4 || mainPacePos > 96
         ? ""
         : `<i class="pace" style="left:${mainPacePos}%" title="${t("已過時間 {p}%（進度超前）", { p: mainElapsed })}"></i>`;
-    const mainTitle = showUsed ? t("用 {p}%", { p: mainVal }) : t("剩 {p}%", { p: mainVal });
+    const mainTitle = obsTitle(mainW, showUsed, mainVal) || (showUsed ? t("用 {p}%", { p: mainVal }) : t("剩 {p}%", { p: mainVal }));
     const mainWinLabel = windowName(mainW.label, acc.provider, true);
     const mainWinText =
-      mainRem <= 0
+      mainW.obs === "pending"
+        ? t("{win}待更新", { win: mainWinLabel })
+        : mainW.obs === "history"
+          ? t("{win}歷史", { win: mainWinLabel })
+          : mainRem <= 0
         ? t("{win}用完", { win: mainWinLabel })
         : showUsed
           ? t("{win}已用", { win: mainWinLabel })
@@ -1316,31 +1391,31 @@ function renderGlassAccountCard(
         const rem = Math.max(0, Math.min(100, w.remainingPercent));
         const val = showUsed ? 100 - rem : rem;
         const locked = isLockedByLonger(w, longerDepleted);
-        const tone = rem <= 0 || locked ? "out" : getTone(rem, acc.id);
-        const rst = formatResetShort(w.resetAt);
+        const tone = w.obs ? "hist" : rem <= 0 || locked ? "out" : getTone(rem, acc.id);
+        const rst = w.obs === "pending" ? t("已過重置") : formatResetShort(w.resetAt);
         const wTitle =
-          (showUsed ? t("用 {p}%", { p: val }) : t("剩 {p}%", { p: val })) +
-          (locked ? ` · ${t("每週用完")}` : "");
+          obsTitle(w, showUsed, val) ||
+          (showUsed ? t("用 {p}%", { p: val }) : t("剩 {p}%", { p: val })) + (locked ? ` · ${t("每週用完")}` : "");
         return `
           <div class="g-sub-win">
             <div class="g-sub-line">
               <span class="g-sub-lbl">${escapeHtml(windowName(w.label, acc.provider, true))}${rst ? ` · ${escapeHtml(rst)}` : ""}</span>
-              <span class="g-sub-val ${tone === "good" ? "" : tone}" title="${escapeHtml(wTitle)}">${val}%</span>
+              <span class="g-sub-val ${tone === "good" ? "" : tone}" title="${escapeHtml(wTitle)}">${w.obs === "pending" ? escapeHtml(t("待更新")) : `${w.obs === "history" ? `${escapeHtml(t("歷史"))} ` : ""}${val}%`}</span>
             </div>
-            <div class="bar g-sub-bar"><span class="${tone === "good" ? "" : tone}" style="width:${val}%"></span></div>
+            <div class="bar g-sub-bar"><span class="${tone === "good" ? "" : tone}" style="width:${w.obs === "pending" ? 0 : val}%"></span></div>
           </div>`;
       })
       .join("");
 
     bodyHtml = `
       <div class="g-main-metric">
-        <span class="g-big-pct ${mainTone}" title="${escapeHtml(mainTitle)}">${mainVal}<small>%</small></span>
+        <span class="g-big-pct ${mainTone}" title="${escapeHtml(mainTitle)}">${mainW.obs === "pending" ? "—" : `${mainVal}<small>%</small>`}</span>
         <span class="g-main-meta">
           <span class="g-main-win">${escapeHtml(mainWinText)}</span>
           ${mainReset ? `<span class="g-main-reset${mainTone === "bad" ? " bad" : ""}">${escapeHtml(mainReset)}</span>` : ""}
         </span>
       </div>
-      <div class="bar g-main-bar"><span class="${mainTone === "good" ? "" : mainTone}" style="width:${mainVal}%"></span>${mainPace}</div>
+      <div class="bar g-main-bar"><span class="${mainTone === "good" ? "" : mainTone}" style="width:${mainW.obs === "pending" ? 0 : mainVal}%"></span>${mainPace}</div>
       ${subRows ? `<div class="g-sub-wins">${subRows}</div>` : ""}`;
   }
 

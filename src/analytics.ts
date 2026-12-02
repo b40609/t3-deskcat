@@ -374,12 +374,17 @@ function fillAccounts() {
   sel.value = account;
 }
 
+let latestRequest = 0;
 async function load() {
+  const request = ++latestRequest;
   try {
-    report = await call<UsageReport>("usage_report", { period });
+    const next = await call<UsageReport>("usage_report", { period });
+    if (request !== latestRequest) return;
+    report = next;
     fillAccounts();
     render();
   } catch (e) {
+    if (request !== latestRequest) return;
     $("status").textContent = t("讀不到用量：{err}", { err: String((e as Error)?.message ?? e) });
   }
 }
@@ -402,7 +407,16 @@ function bindSegmented(id: string, onPick: (v: string) => void) {
 }
 
 async function init() {
+  let initialized = false;
   setLang(null);
+  bindSegmented("seg-metric", (v) => {
+    metric = v as Metric;
+    if (report) render();
+  });
+  bindSegmented("seg-period", (v) => {
+    period = v as Period;
+    if (initialized) void load();
+  });
   try {
     settings = await call<AppSettings>("get_settings");
     setLang(settings.language);
@@ -418,8 +432,6 @@ async function init() {
   applyI18n();
   document.title = t("用量分析");
   $("lnk-back").hidden = !isRemote;
-  bindSegmented("seg-metric", (v) => { metric = v as Metric; render(); });
-  bindSegmented("seg-period", (v) => { period = v as Period; load(); });
   $<HTMLSelectElement>("sel-account").addEventListener("change", (e) => {
     account = (e.target as HTMLSelectElement).value;
     render();
@@ -444,6 +456,7 @@ async function init() {
     clearTimeout(rt);
     rt = window.setTimeout(() => report && renderChart(rows()), 60);
   }).observe(chart);
+  initialized = true;
   await load();
   // Keep fresh; faster while older logs are still being read.
   const tick = () => {

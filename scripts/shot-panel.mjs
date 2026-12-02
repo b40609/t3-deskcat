@@ -83,6 +83,13 @@ const accounts = [
   acc("ag:local-light", "antigravity", "ag-light", "idle", [], { error: "無官方額度（本機統計）" }),
   acc("ag:local-empty", "antigravity", "ag-empty", "idle", [], { error: "無官方額度（本機統計）" }),
   acc("a-err", "antigravity", "ag-error", "error", [], { error: "fixture: read failed" }),
+  // Antigravity observations: a window past its reset is "pending update", an outdated account is history.
+  acc("ag:obs-pending", "antigravity", "ag-obs-pending", "stale", [win("5h", 20, -h), win("Wk", 70, 4 * 24 * h)],
+    { error: "顯示上次記錄的額度", updatedAt: now - 3 * h, quotaSource: "agy_statusline", effectiveRemaining: 20 }),
+  acc("ag:obs-history", "antigravity", "ag-obs-history", "stale", [win("Wk", 55, 2 * 24 * h)],
+    { error: "顯示上次記錄的額度", updatedAt: now - 30 * h, quotaSource: "t3_cache" }),
+  acc("ag:obs-out-reset", "antigravity", "ag-obs-out-reset", "stale", [win("5h", 0, -600), win("Wk", 40, 5 * 24 * h)],
+    { error: "顯示上次記錄的額度", updatedAt: now - 2 * h, quotaSource: "agy_statusline" }),
 ];
 const usageSummary = {
   "ag:local-heavy": {
@@ -283,6 +290,29 @@ async function rowChecks(page) {
   });
 }
 
+// Antigravity observations must never render as a live or guessed-full quota.
+async function agyObservationChecks(page) {
+  const out = await page.evaluate(() => {
+    const row = (id) => document.querySelector(`[data-acc-id="${id}"]`);
+    const text = (el) => (el ? el.textContent.replace(/\s+/g, " ").trim() : null);
+    const pending = row("ag:obs-pending");
+    const history = row("ag:obs-history");
+    const outReset = row("ag:obs-out-reset");
+    return {
+      pendingText: text(pending),
+      historyText: text(history),
+      outResetText: text(outReset),
+      pendingMarked: pending ? pending.querySelectorAll(".obs-pending, .hist").length : 0,
+      historyMarked: history ? history.querySelectorAll(".obs-history, .hist").length : 0,
+      outResetExhaustedChip: outReset ? outReset.querySelectorAll(".exhausted-chip").length : 0,
+    };
+  });
+  const pendingOk = /待更新|—/.test(out.pendingText ?? "") && out.pendingMarked > 0 && /歷史/.test(out.pendingText ?? "");
+  const historyOk = /歷史/.test(out.historyText ?? "") && out.historyMarked > 0;
+  const noGuessedFull = ![out.pendingText, out.outResetText].some((t) => /(?:^|\D)100\s*%?(?:\D|$)/.test(t ?? ""));
+  return { ...out, pendingOk, historyOk, noGuessedFull, noFalseExhausted: out.outResetExhaustedChip === 0 };
+}
+
 const report = { warroomMode, settingsSource: existsSync(settingsPath) ? settingsPath : "(none, defaults)", look: {
   panelTheme: settings.panelTheme, panelLayout: settings.panelLayout, appearance: settings.appearance,
   usageDisplay: settings.usageDisplay, panelOpacity: settings.panelOpacity }, overrides, shots: [], checks: {} };
@@ -298,6 +328,7 @@ let failed = false;
   report.checks.desktopRows = rows;
   report.checks.desktopOrder = rows.map((r) => r.id);
   report.checks.desktopPageErrors = errors;
+  report.checks.desktopAgyObservation = await agyObservationChecks(page);
   report.checks.desktopWarroom = await warroomChecks(page);
   report.checks.desktopAgyLoginBtns = await page.evaluate(() => document.querySelectorAll(".lu-login-btn").length);
   report.checks.desktopRelay = await relayChecks(page);
@@ -319,6 +350,8 @@ let failed = false;
   if (!dr.visible || dr.switchChecked !== true || dr.cardOverflowX > 0 || dr.rowHeight < 44 || dr.executorRows !== 2 || dr.eventRows !== 3
     || report.checks.desktopRelayToggleOff.checked !== false || report.checks.desktopRelayToggleOn.checked !== true
     || !sp.held || sp.staleEnabled !== true || sp.toggledTo !== false || sp.afterStalePoll !== false) failed = true;
+  const dObs = report.checks.desktopAgyObservation;
+  if (!dObs.pendingOk || !dObs.historyOk || !dObs.noGuessedFull || !dObs.noFalseExhausted) failed = true;
   const badLocalAlert = rows.some((r) => r.localUsage && (r.cls.includes("is-alert") || r.cls.includes("tone-bad")));
   report.checks.localUsageNoFalseAlert = !badLocalAlert;
   if (
@@ -414,6 +447,11 @@ let failed = false;
     }
     return { overflowX, minInputFontPx: inputs.length ? Math.min(...inputs) : null, visibleInputs: inputs.length, scrollOk };
   });
+  report.checks.phoneAgyObservation = await agyObservationChecks(page);
+  {
+    const pObs = report.checks.phoneAgyObservation;
+    if (!pObs.pendingOk || !pObs.historyOk || !pObs.noGuessedFull || !pObs.noFalseExhausted) failed = true;
+  }
   report.checks.phoneWarroom = await warroomChecks(page);
   report.checks.phoneAgyLoginBtns = await page.evaluate(() => document.querySelectorAll(".lu-login-btn").length);
   report.checks.phoneRelay = await relayChecks(page);

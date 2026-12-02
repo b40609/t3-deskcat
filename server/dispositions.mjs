@@ -1,0 +1,230 @@
+// OmniKit 指揮台待決項目處置紀錄（認領／標為待跟進）與手機配對的單一動作授權。
+//
+// 語意邊界（顯示給使用者看的 DISPOSITION_EFFECT 也照這段）：
+// 1. 只寫 DeskCat 自己的處置紀錄檔，桌機與手機讀同一份；不改 T3 對話、不改 NOW.md、不派工、不動額度。
+// 2. 寫入授權：loopback（桌機本人）直接可寫；Tailscale 遠端必須帶桌機核發的配對 token，
+//    token 只放行 `set_omnikit_disposition` 這一個動作，其他 loopback 限定指令一律照舊 403。
+// 3. 冪等：同一個 request_id 重送只回原回執（replayed: true），不再生效；對同一項目重複送同一狀態回 changed: false。
+// 4. 只能處置「當下快照 attention_queue 裡真的存在」的項目，不能寫任意鍵。
+
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+export const ACTION_TOKEN_HEADER = "x-deskcat-action-token";
+export const ACTION_SCOPE = "set_omnikit_disposition";
+export const DISPOSITION_STATES = Object.freeze({ claim: "已認領", follow_up: "待跟進" });
+export const DISPOSITION_EFFECT =
+  "只記在 DeskCat 指揮台的處置紀錄（桌機與手機同步顯示）；不改 T3 對話狀態、不改 NOW.md、不派工。";
+export const PAIRING_TTL_MS = 30 * 24 * 3600 * 1000;
+
+const REQUEST_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
+const KIND_SET = new Set(["needs_me", "harvestable", "sick"]);
+const MAX_RECEIPTS = 500;
+const MAX_FIELD = 300;
+
+const httpError = (message, code) => Object.assign(new Error(message), { code });
+const sha256 = (s) => createHash("sha256").update(String(s), "utf8").digest("hex");
+
+function readJson(path, fallback) {
+  try {
+    const doc = JSON.parse(readFileSync(path, "utf8"));
+    if (doc && typeof doc === "object" && !Array.isArray(doc)) return doc;
+  } catch (err) {
+    if (err.code === "ENOENT") return fallback;
+  }
+  throw httpError("處置資料檔讀取失敗，已保留原檔", 500);
+}
+
+function writeJsonAtomic(path, obj) {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(obj, null, 2), "utf8");
+  renameSync(tmp, path);
+}
+
+export function dispositionKey(kind, projectId, threadId) {
+  return `${kind}|${projectId}|${threadId}`;
+}
+
+function cleanField(v) {
+  return typeof v === "string" ? v.trim().slice(0, MAX_FIELD) : "";
+}
+
+function headerValue(headers, name) {
+  const h = headers || {};
+  const raw = h[name] ?? h[name.toLowerCase()];
+  return Array.isArray(raw) ? String(raw[0] ?? "") : String(raw ?? "");
+}
+
+export class DispositionStore {
+  constructor({ path, pairingPath, now = () => Date.now() }) {
+    this.path = path;
+    this.pairingPath = pairingPath;
+    this.now = now;
+  }
+
+  load() {
+    const doc = readJson(this.path, null);
+    if (doc && (doc.version !== 1 || !Number.isInteger(doc.seq) || !Array.isArray(doc.receipts)
+      || !doc.records || typeof doc.records !== "object" || Array.isArray(doc.records))) {
+      throw httpError("處置紀錄格式異常，已保留原檔", 500);
+    }
+    return {
+      version: 1,
+      seq: Number.isInteger(doc?.seq) ? doc.seq : 0,
+      records: doc?.records && typeof doc.records === "object" ? doc.records : {},
+      receipts: Array.isArray(doc?.receipts) ? doc.receipts : [],
+    };
+  }
+
+  // ---------------------------------------------------------------- pairing (desktop-issued, single action)
+
+  pairingStatus() {
+    const p = readJson(this.pairingPath, null);
+    const active = Boolean(p?.token_sha256) && Number(p?.expires_at_ms) > this.now();
+    return {
+      paired: active,
+      scope: active ? p.scope : null,
+      created_at: active ? p.created_at : null,
+      expires_at: active ? p.expires_at : null,
+    };
+  }
+
+  createPairing() {
+    const token = randomBytes(32).toString("base64url");
+    const nowMs = this.now();
+    const doc = {
+      token_sha256: sha256(token),
+      scope: [ACTION_SCOPE],
+      created_at: new Date(nowMs).toISOString(),
+      expires_at: new Date(nowMs + PAIRING_TTL_MS).toISOString(),
+      expires_at_ms: nowMs + PAIRING_TTL_MS,
+    };
+    writeJsonAtomic(this.pairingPath, doc);
+    return { token, scope: doc.scope, created_at: doc.created_at, expires_at: doc.expires_at };
+  }
+
+  revokePairing() {
+    writeJsonAtomic(this.pairingPath, { revoked_at: new Date(this.now()).toISOString() });
+    return this.pairingStatus();
+  }
+
+  /** True when the presented token matches the active, unexpired pairing for `scope`. */
+  tokenAllows(token, scope = ACTION_SCOPE) {
+    const t = String(token ?? "").trim();
+    if (!TOKEN_RE.test(t)) return false;
+    const p = readJson(this.pairingPath, null);
+    if (!p?.token_sha256 || !(Number(p.expires_at_ms) > this.now())) return false;
+    if (!Array.isArray(p.scope) || !p.scope.includes(scope)) return false;
+    const a = Buffer.from(sha256(t), "hex");
+    const b = Buffer.from(String(p.token_sha256), "hex");
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  /** Returns the actor label or throws 403. Loopback = desktop; remote needs the paired token. */
+  authorizeWrite({ isLoopback, headers }) {
+    if (isLoopback) return "desktop";
+    const token = headerValue(headers, ACTION_TOKEN_HEADER);
+    if (!token) throw httpError("未配對：手機處置要先在桌機指揮台產生配對連結", 403);
+    if (!this.tokenAllows(token)) throw httpError("配對無效或已過期：請在桌機重新產生配對連結", 403);
+    return "phone";
+  }
+
+  canWrite({ isLoopback, headers }) {
+    if (isLoopback) return true;
+    return this.tokenAllows(headerValue(headers, ACTION_TOKEN_HEADER));
+  }
+
+  // ---------------------------------------------------------------- read / write
+
+  list({ isLoopback = false, headers = {} } = {}) {
+    const doc = this.load();
+    return {
+      effect: DISPOSITION_EFFECT,
+      can_write: this.canWrite({ isLoopback, headers }),
+      seq: doc.seq,
+      records: Object.values(doc.records),
+    };
+  }
+
+  apply(args, { isLoopback = false, headers = {}, attentionQueue = [] } = {}) {
+    const by = this.authorizeWrite({ isLoopback, headers });
+    const requestId = cleanField(args?.requestId);
+    if (!REQUEST_ID_RE.test(requestId)) throw httpError("缺少或格式錯誤的 requestId", 400);
+
+    const doc = this.load();
+    const prior = doc.receipts.find((r) => r.request_id === requestId);
+
+    const action = cleanField(args?.action);
+    if (action !== "clear" && !Object.prototype.hasOwnProperty.call(DISPOSITION_STATES, action)) {
+      throw httpError("action 只接受 claim、follow_up、clear", 400);
+    }
+    const kind = cleanField(args?.kind);
+    const projectId = cleanField(args?.projectId);
+    const threadId = cleanField(args?.threadId);
+    if (!KIND_SET.has(kind) || !projectId) throw httpError("缺少待決項目識別（kind、projectId）", 400);
+    const key = dispositionKey(kind, projectId, threadId);
+    if (prior) {
+      if (prior.key !== key || prior.action !== action || prior.by !== by) {
+        throw httpError("這個 requestId 已用於其他處置", 409);
+      }
+      return { ...prior, replayed: true };
+    }
+    const live = (Array.isArray(attentionQueue) ? attentionQueue : []).find(
+      (it) => it && it.kind === kind && String(it.project_id ?? "") === projectId && String(it.thread_id ?? "") === threadId,
+    );
+    const existing = doc.records[key] ?? null;
+    if (!live && !(action === "clear" && existing)) {
+      throw httpError("這個項目已不在目前的待決清單，請重新整理後再試", 400);
+    }
+
+    const nowMs = this.now();
+    const at = new Date(nowMs).toISOString();
+    let changed;
+    let record;
+    if (action === "clear") {
+      changed = Boolean(existing);
+      record = null;
+      if (existing) delete doc.records[key];
+    } else {
+      changed = existing?.state !== action;
+      record = changed
+        ? {
+            key,
+            kind,
+            project_id: projectId,
+            thread_id: threadId,
+            title: cleanField(live?.title) || existing?.title || "",
+            state: action,
+            state_label: DISPOSITION_STATES[action],
+            rev: (existing?.rev ?? 0) + 1,
+            updated_at: at,
+            by,
+          }
+        : existing;
+      if (changed) doc.records[key] = record;
+    }
+    doc.seq += 1;
+    const receipt = {
+      ok: true,
+      receipt_id: `R${String(doc.seq).padStart(5, "0")}-${requestId.slice(0, 8)}`,
+      request_id: requestId,
+      key,
+      action,
+      state: record?.state ?? null,
+      state_label: record ? DISPOSITION_STATES[record.state] : "已撤銷",
+      rev: record?.rev ?? (existing?.rev ?? 0),
+      changed,
+      at,
+      by,
+      effect: DISPOSITION_EFFECT,
+      replayed: false,
+    };
+    doc.receipts.push(receipt);
+    if (doc.receipts.length > MAX_RECEIPTS) doc.receipts.splice(0, doc.receipts.length - MAX_RECEIPTS);
+    writeJsonAtomic(this.path, doc);
+    return receipt;
+  }
+}
