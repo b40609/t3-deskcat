@@ -27,6 +27,7 @@ import {
   readLocalCodexQuota,
 } from "./providers.mjs";
 import { setPriceOverrides, UsageLedger } from "./usage.mjs";
+import { createAutoRelayMonitor } from "./auto-relay.mjs";
 import { getWarRoom, refreshWarRoom, safeOpenUrl } from "./warroom.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -2064,6 +2065,16 @@ async function handleInvoke(cmd, args, ctx = {}) {
     }
     return state.snapshot ?? (await runRefresh("startup"));
   }
+  if (cmd === "get_auto_relay_status") {
+    return autoRelay.getStatus();
+  }
+  if (cmd === "set_auto_relay_enabled") {
+    return autoRelay.setEnabled(Boolean(args?.enabled));
+  }
+  if (cmd === "scan_auto_relay_now") {
+    if (!isLoopback) throw Object.assign(new Error("loopback only"), { code: 403 });
+    return await autoRelay.scanOnce();
+  }
   throw Object.assign(new Error("not allowed from web"), { code: 403 });
 }
 
@@ -2112,6 +2123,9 @@ async function handleRequest(req, res) {
   if (pathname === "/api/omnikit-snapshot") {
     // Read-only War Room view of ~/.omnikit/cockpit/snapshot.json (same shape as the Tauri command).
     return send(res, 200, "application/json; charset=utf-8", JSON.stringify(await getWarRoom()));
+  }
+  if (pathname === "/api/auto-relay") {
+    return send(res, 200, "application/json; charset=utf-8", JSON.stringify(autoRelay.getStatus()));
   }
   if (pathname === "/api/snapshot") {
     if (!state.snapshot) return send(res, 503, "application/json", '{"loading":true}');
@@ -2222,6 +2236,8 @@ async function rebindListeners(nextPort) {
   }
 }
 
+const autoRelay = createAutoRelayMonitor({ configDir: CONFIG_DIR, log: logLine });
+
 async function main() {
   mkdirSync(CONFIG_DIR, { recursive: true });
   writeFileSync(PID_PATH, String(process.pid), "utf8");
@@ -2236,6 +2252,7 @@ async function main() {
   syncTailscaleListener();
   await runRefresh("startup");
   logLine(`initial refresh complete: ${state.snapshot?.accounts?.length ?? 0} account(s)`);
+  autoRelay.start();
 
   setInterval(() => {
     const cfgPort = validPort(state.settings.mobilePort, currentPort);
