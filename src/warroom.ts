@@ -145,8 +145,8 @@ export function renderWarRoom(root: HTMLElement, view: WarRoomView | null) {
     .filter(Boolean)
     .join(" · ");
   const notes: string[] = [];
-  if (view.unsupported_schema) notes.push(t("請更新 DeskCat 以支援新版快照"));
-  if (view.stale) notes.push(t("快照暫時讀不到，顯示上一份"));
+  if (view.unsupported_schema) notes.push(t("快照版本過新，請更新"));
+  if (view.stale) notes.push(t("顯示舊快照"));
   if (view.refresh && !view.refresh.ok) notes.push(`${t("刷新失敗")}：${view.refresh.message}`);
   const running = view.running.length
     ? `<details class="wr-running"><summary>${esc(t("在跑（{n}）").replace("{n}", String(view.running.length)))}</summary><ul>${view.running

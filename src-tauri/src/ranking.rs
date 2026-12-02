@@ -262,9 +262,9 @@ fn build_pick(
     let mut reset_at = binding_window(acc).and_then(|w| w.reset_at).filter(|r| *r > now);
     let mut use_before_reset = false;
     let note = match acc.status.as_str() {
-        "expired" => Some(crate::tr!("最後已知額度（憑證已過期，重新使用一次即自動更新）")),
+        "expired" => Some(crate::tr!("憑證過期 · 上次額度")),
         // Unused accounts only change when a window resets, which the cache applies.
-        "idle" => Some(crate::tr!("最後已知額度（閒置中，用一次即更新）")),
+        "idle" => Some(crate::tr!("閒置 · 上次額度")),
         _ => None,
     };
 
@@ -319,16 +319,16 @@ fn build_pick(
             }
             "risk_first" => {
                 if acc.status == "cooldown" {
-                    (crate::tr!("受限"), crate::tr!("目前限流冷卻中，建議改用其他帳號"))
+                    (crate::tr!("受限"), crate::tr!("限流冷卻中"))
                 } else if acc.status == "expired" {
-                    (crate::tr!("過期"), crate::tr!("憑證已過期，重新使用一次即自動更新"))
+                    (crate::tr!("過期"), crate::tr!("憑證過期（用一次即更新）"))
                 } else if acc.effective_remaining == 0 {
-                    (crate::tr!("用盡"), crate::tr!("額度已用盡，請改用其他帳號"))
+                    (crate::tr!("用盡"), crate::tr!("已用完"))
                 } else if let Some(fc) = forecasts.get(&acc.id) {
                     let when = format_countdown((fc.exhaust_at - now).max(60));
-                    (crate::tr!("偏低"), crate::tr!("依目前消耗速度，預計 {when} 用完", when = when))
+                    (crate::tr!("偏低"), crate::tr!("預計 {when} 用完", when = when))
                 } else {
-                    (crate::tr!("偏低"), crate::tr!("僅剩 {p}%，建議改用其他帳號", p = acc.effective_remaining))
+                    (crate::tr!("偏低"), crate::tr!("剩 {p}%", p = acc.effective_remaining))
                 }
             }
             "soonest_reset" => {
@@ -361,7 +361,7 @@ fn build_pick(
                     };
                     (
                         tag,
-                        crate::tr!("{n} 分鐘後重設，建議優先使用", n = mins.max(1)),
+                        crate::tr!("{n} 分後重設", n = mins.max(1)),
                     )
                 } else {
                     (crate::tr!("充裕"), build_default_reason(acc))

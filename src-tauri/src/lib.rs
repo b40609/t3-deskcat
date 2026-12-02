@@ -3259,7 +3259,7 @@ mod tests {
         let picks = compute_picks(&[soon.clone(), full.clone()], now);
         assert_eq!(picks[0].account_name, "Kai");
         assert!(picks[0].use_before_reset);
-        assert_eq!(picks[0].reason, "20 分鐘後重設，建議優先使用");
+        assert_eq!(picks[0].reason, "20 分後重設");
         assert_eq!(picks[0].reset_at, Some(now + 20 * 60));
 
         // Under 10% left is not worth recommending first.

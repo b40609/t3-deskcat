@@ -79,9 +79,9 @@ const accounts = [
   acc("a-idle", "antigravity", "ag-idle", "idle", [win("5h", 100, null), win("Wk", 77, 2 * 24 * h)]),
   acc("a-wk-out", "antigravity", "ag-wk-out", "ok", [win("5h", 98, 4 * h), win("Wk", 0, 3 * 24 * h)]),
   acc("a-out", "antigravity", "ag-out", "ok", [win("5h", 0, null), win("Wk", 0, 3 * 24 * h + 1800)]),
-  acc("ag:local-heavy", "antigravity", "ag-heavy", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
-  acc("ag:local-light", "antigravity", "ag-light", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
-  acc("ag:local-empty", "antigravity", "ag-empty", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
+  acc("ag:local-heavy", "antigravity", "ag-heavy", "idle", [], { error: "無官方額度（本機統計）" }),
+  acc("ag:local-light", "antigravity", "ag-light", "idle", [], { error: "無官方額度（本機統計）" }),
+  acc("ag:local-empty", "antigravity", "ag-empty", "idle", [], { error: "無官方額度（本機統計）" }),
   acc("a-err", "antigravity", "ag-error", "error", [], { error: "fixture: read failed" }),
 ];
 const usageSummary = {
@@ -108,9 +108,13 @@ const usageSummary = {
     lastActiveAt: now - 3 * h,
   },
 };
+const forecasts = {
+  "c-ok": { label: "Wk", exhaustAt: now + 2 * 24 * h, resetAt: now + 4 * 24 * h, ratePerHour: 1.3 },
+  "c-low": { label: "5h", exhaustAt: now + 40 * 60, resetAt: now + 2 * h, ratePerHour: 18.0 },
+};
 const snapshot = {
   accounts, picks: [], overallScore: 64, mood: "working", tooltipText: "fixture",
-  lastRefreshedAt: now, settings, offline: false, forecasts: {}, usageToday: {}, usageSummary,
+  lastRefreshedAt: now, settings, offline: false, forecasts, usageToday: {}, usageSummary,
   agyProfileSignedIn: { "ag:local-heavy": false, "ag:local-light": false, "ag:local-empty": false },
   burnRates: {},
 };
@@ -138,6 +142,27 @@ const WARROOM_FIXTURE = {
   ],
   sick_count: 1, error: null,
 };
+// Auto-relay card: two executors (one cooling down), one relay of each outcome. No real ids or URLs.
+const RELAY_FIXTURE = {
+  enabled: true, configured: true, inFlight: 1, needsManual: 1, projectCount: 4, lastThreadsSeen: 120,
+  lastScanAt: new Date(Date.now() - 20_000).toISOString(), lastError: null,
+  executors: [
+    { id: "codex-a", label: "Codex A", lastOkAt: new Date(Date.now() - 600_000).toISOString(), lastFailAt: null, fails: 0, coolingDown: false },
+    { id: "agy-b", label: "Antigravity B", lastOkAt: null, lastFailAt: new Date(Date.now() - 120_000).toISOString(), fails: 1, coolingDown: true },
+  ],
+  recentEvents: [
+    { at: new Date(Date.now() - 60_000).toISOString(), title: "長標題的一般開發任務：把面板改成可以切換自動與手動接力並且顯示執行器狀態", from: "antigravity_alpha", to: "antigravity_beta", status: "dispatched" },
+    { at: new Date(Date.now() - 3_600_000).toISOString(), title: "Refactor quota parser", from: "antigravity_gamma", to: "antigravity_delta", resolvedInstance: "antigravity_delta", status: "relayed" },
+    { at: new Date(Date.now() - 7_200_000).toISOString(), title: "研究任務", from: "antigravity_beta", to: "antigravity_alpha", status: "needs_manual", reason: "executors_exhausted" },
+  ],
+};
+let relayEnabled = true;
+let relayRev = 1;
+const relayBody = () => ({ ...RELAY_FIXTURE, enabled: relayEnabled, rev: relayRev });
+// Stale-poll check: the next status poll is held, answered with what it would have said when it left.
+let relayHoldArmed = false;
+let relayHeld = null;
+
 const warroomBody = () => (warroomMode === "fixture" ? WARROOM_FIXTURE : { present: false, stale: false, unsupported_schema: false,
   schema_version: 1, generated_at: null, attention: [], running: [], sick_count: 0, error: null });
 
@@ -157,13 +182,23 @@ async function open(browserType, contextOpts, path = "/panel.html") {
       const body = cmd === "get_snapshot" || cmd === "rescan_accounts" ? snapshot : cmd === "get_settings" ? settings
         : cmd === "agy_connect_start" ? connect
         : cmd === "agy_connect_update" ? (step === "complete" ? { ...connect, phase: "connected", url: null, method: null } : connect)
-        : cmd === "get_omnikit_warroom" || cmd === "refresh_omnikit_warroom" ? warroomBody() : {};
+        : cmd === "get_omnikit_warroom" || cmd === "refresh_omnikit_warroom" ? warroomBody()
+        : cmd === "get_auto_relay_status" ? relayBody()
+        : cmd === "set_auto_relay_enabled" ? ((relayEnabled = JSON.parse(route.request().postData() || "{}").enabled === true), (relayRev += 1), relayBody())
+        : {};
+      if (cmd === "get_auto_relay_status" && relayHoldArmed) {
+        relayHoldArmed = false;
+        relayHeld = { route, body };
+        return;
+      }
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
     }
     const file = join(dist, url.pathname === "/" ? "panel.html" : decodeURIComponent(url.pathname));
     if (!file.startsWith(dist) || !existsSync(file)) return route.fulfill({ status: 404, body: "" });
     return route.fulfill({ status: 200, contentType: TYPES[extname(file)] ?? "application/octet-stream", body: readFileSync(file) });
   });
+  // Show the relay card expanded, the way it looks after one tap.
+  await page.addInitScript(() => { try { localStorage.setItem("deskcat.relay.collapsed", "0"); } catch {} });
   await page.goto(`${ORIGIN}${path}`);
   await page.waitForSelector("[data-acc-id]", { timeout: 10000 });
   await page.waitForTimeout(400);
@@ -185,6 +220,51 @@ async function warroomChecks(page) {
       pageOverflowX: Math.max(0, de.scrollWidth - de.clientWidth),
     };
   });
+}
+
+async function relayChecks(page) {
+  await page.waitForSelector("#sec-relay .rl-switch", { timeout: 5000 }).catch(() => {});
+  return page.evaluate(() => {
+    const root = document.getElementById("sec-relay");
+    const visible = !!root && !root.hidden && root.offsetParent !== null;
+    const sw = visible ? root.querySelector(".rl-switch") : null;
+    const over = (el) => Math.max(0, el.scrollWidth - el.clientWidth);
+    const row = visible ? root.querySelector(".rl-row") : null;
+    const lists = visible ? root.querySelectorAll(".rl-body .rl-list") : [];
+    return {
+      visible,
+      switchChecked: sw ? sw.checked : null,
+      rowHeight: row ? Math.round(row.getBoundingClientRect().height) : 0,
+      executorRows: lists[0] ? lists[0].querySelectorAll(".rl-item").length : 0,
+      eventRows: visible ? root.querySelectorAll(".rl-status").length : 0,
+      alerts: visible ? Array.from(root.querySelectorAll(".notice")).map((n) => n.textContent.trim()) : [],
+      cardOverflowX: visible ? over(root) : 0,
+    };
+  });
+}
+
+async function toggleRelay(page) {
+  await page.click("#sec-relay .rl-row");
+  await page.waitForTimeout(250);
+  return page.evaluate(() => {
+    const root = document.getElementById("sec-relay");
+    return { checked: root.querySelector(".rl-switch").checked, hint: root.querySelector(".rl-text .row-hint").textContent.trim() };
+  });
+}
+
+// A poll that left before a switch and lands after it must not paint the old state back.
+async function staleRelayPoll(page) {
+  relayHoldArmed = true;
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  for (let i = 0; i < 40 && !relayHeld; i += 1) await page.waitForTimeout(50);
+  const held = relayHeld;
+  relayHeld = null;
+  relayHoldArmed = false;
+  const toggled = await toggleRelay(page);
+  if (held) await held.route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(held.body) });
+  await page.waitForTimeout(300);
+  const after = await page.evaluate(() => document.querySelector("#sec-relay .rl-switch").checked);
+  return { held: Boolean(held), staleEnabled: held ? held.body.enabled : null, toggledTo: toggled.checked, afterStalePoll: after };
 }
 
 async function rowChecks(page) {
@@ -217,6 +297,25 @@ let failed = false;
   report.checks.desktopPageErrors = errors;
   report.checks.desktopWarroom = await warroomChecks(page);
   report.checks.desktopAgyLoginBtns = await page.evaluate(() => document.querySelectorAll(".lu-login-btn").length);
+  report.checks.desktopRelay = await relayChecks(page);
+  await page.evaluate(() => document.getElementById("sec-relay")?.scrollIntoView({ block: "start" }));
+  await page.waitForTimeout(150);
+  const relayShot = join(outDir, "desktop-relay.png");
+  await page.screenshot({ path: relayShot });
+  report.shots.push(relayShot);
+  report.checks.desktopRelayToggleOff = await toggleRelay(page);
+  const relayOffShot = join(outDir, "desktop-relay-off.png");
+  await page.screenshot({ path: relayOffShot });
+  report.shots.push(relayOffShot);
+  report.checks.desktopRelayToggleOn = await toggleRelay(page);
+  report.checks.desktopRelayStalePoll = await staleRelayPoll(page);
+  // Back to on for the phone checks.
+  await toggleRelay(page);
+  const dr = report.checks.desktopRelay;
+  const sp = report.checks.desktopRelayStalePoll;
+  if (!dr.visible || dr.switchChecked !== true || dr.cardOverflowX > 0 || dr.rowHeight < 44 || dr.executorRows !== 2 || dr.eventRows !== 3
+    || report.checks.desktopRelayToggleOff.checked !== false || report.checks.desktopRelayToggleOn.checked !== true
+    || !sp.held || sp.staleEnabled !== true || sp.toggledTo !== false || sp.afterStalePoll !== false) failed = true;
   const badLocalAlert = rows.some((r) => r.localUsage && (r.cls.includes("is-alert") || r.cls.includes("tone-bad")));
   report.checks.localUsageNoFalseAlert = !badLocalAlert;
   if (
@@ -314,6 +413,13 @@ let failed = false;
   });
   report.checks.phoneWarroom = await warroomChecks(page);
   report.checks.phoneAgyLoginBtns = await page.evaluate(() => document.querySelectorAll(".lu-login-btn").length);
+  report.checks.phoneRelay = await relayChecks(page);
+  await page.evaluate(() => document.getElementById("sec-relay")?.scrollIntoView({ block: "start" }));
+  await page.waitForTimeout(150);
+  const phoneRelayShot = join(outDir, "phone-relay.png");
+  await page.screenshot({ path: phoneRelayShot });
+  report.shots.push(phoneRelayShot);
+  if (!report.checks.phoneRelay.visible || report.checks.phoneRelay.cardOverflowX > 0 || report.checks.phoneRelay.rowHeight < 44) failed = true;
   if (report.checks.phoneWarroom.cardOverflowX > 0 || report.checks.phoneAgyLoginBtns !== 0) failed = true;
   report.checks.phone = { ...m, pageErrors: errors, rows: (await rowChecks(page)).map((r) => ({ id: r.id, cls: r.cls, opacity: r.opacity })) };
   if (errors.length || m.overflowX > 0 || (m.minInputFontPx != null && m.minInputFontPx < 16) || m.scrollOk === false) failed = true;

@@ -1332,7 +1332,7 @@ $miToggle.Add_Click({ Toggle-AdjacentPanel })
 [void]$ctx.Items.Add($miToggle)
 
 $script:miPin = New-Object System.Windows.Controls.MenuItem
-$script:miPin.Header = "釘選面板（點外面不收合）"
+$script:miPin.Header = "釘選面板"
 $script:miPin.IsCheckable = $true
 $script:miPin.Add_Click({
     $script:panelPinned = $script:miPin.IsChecked
@@ -1347,7 +1347,7 @@ $script:miPin.Add_Click({
 [void]$ctx.Items.Add($script:miPin)
 
 $miBrowser = New-Object System.Windows.Controls.MenuItem
-$miBrowser.Header = "在瀏覽器開啟完整網頁"
+$miBrowser.Header = "瀏覽器開啟"
 $miBrowser.Add_Click({ Open-InBrowser })
 [void]$ctx.Items.Add($miBrowser)
 
@@ -1704,7 +1704,7 @@ function Update-HudView($data) {
     if ($script:trayIcon) {
         $script:trayIcon.Text = "T3 DeskCat · 剩餘 $($data.overallScore)%"
     }
-    $card.ToolTip = "T3 DeskCat（左鍵彈出面板 · 拖曳移動 · 右鍵選單）"
+    $card.ToolTip = "T3 DeskCat（左鍵面板 · 拖曳 · 右鍵選單）"
     if (-not $isTestMode -and $script:hudStarted) {
         $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Loaded, [System.Action]{
             Ensure-HudOnScreen

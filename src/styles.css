@@ -4958,3 +4958,141 @@ html.remote .scroll {
 .agy-connect-embed .agy-connect::backdrop { background: var(--elevated); }
 .agy-connect-embed .agy-connect { max-width: 100%; max-height: 100%; border: 0; box-shadow: none; }
 .agy-connect-embed .agy-connect h2, .agy-connect-embed #agy-connect-close { display: none; }
+
+/* ---------------------------------------------------------------- Antigravity auto-relay */
+
+.relay[hidden],
+.rl-body[hidden] {
+  display: none !important;
+}
+
+.relay {
+  min-width: 0;
+}
+
+.relay .notice {
+  margin: 0 0 8px;
+}
+
+.rl-row {
+  cursor: pointer;
+}
+
+.rl-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.rl-title {
+  font-weight: 600;
+}
+
+.rl-text .row-hint {
+  overflow-wrap: anywhere;
+}
+
+.rl-toggle {
+  min-height: 36px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.rl-toggle:hover {
+  background: var(--fill);
+}
+
+.rl-chev {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  fill: none;
+  stroke: var(--label-3);
+  stroke-width: 2.2;
+  transform: rotate(90deg);
+  transition: transform 0.18s var(--ease, ease);
+}
+
+.rl-toggle[aria-expanded="true"] .rl-chev {
+  transform: rotate(-90deg);
+}
+
+.rl-body {
+  position: relative;
+  padding: 2px 12px 10px;
+}
+
+.rl-body::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  border-top: 1px solid var(--sep);
+}
+
+.rl-sub {
+  margin: 8px 0 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--label-3);
+  letter-spacing: 0.02em;
+}
+
+.rl-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rl-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  padding: 4px 0;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.rl-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--label);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rl-meta {
+  color: var(--label-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.rl-meta.bad,
+.rl-status.bad {
+  color: var(--bad-ink);
+}
+
+.rl-meta.ok,
+.rl-status.ok {
+  color: var(--good-ink, var(--label-2));
+}
+
+.rl-status {
+  flex: none;
+  font-weight: 600;
+  color: var(--label-2);
+}
+
+.rl-status.busy {
+  color: var(--warn-ink);
+}
+
+.rl-status.muted {
+  color: var(--label-3);
+  font-weight: 400;
+}

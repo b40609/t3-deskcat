@@ -113,7 +113,7 @@ pub(crate) fn quota_from_cache_text(
 }
 
 fn no_cache_message(detail: Option<&str>) -> String {
-    let base = crate::tr!("T3 目前不提供 Antigravity 額度（等官方 ACP 開放）");
+    let base = crate::tr!("無官方額度（本機統計）");
     match detail.map(str::trim).filter(|s| !s.is_empty()) {
         Some(d) => format!("{base}：{d}"),
         None => base,
@@ -525,7 +525,7 @@ mod tests {
             assert_eq!(q.status, "idle", "case {i}");
             assert!(q.primary_windows.is_empty() && q.extra_windows.is_empty(), "case {i}");
             let msg = q.error.unwrap();
-            assert!(msg.contains("ACP"), "case {i}: {msg}");
+            assert!(msg.contains("無官方額度"), "case {i}: {msg}");
         }
         // Fresh "unavailable" note is passed through; once older than a day it is history.
         let fresh = quota_from_cache_text("ag:a".into(), "A".into(), cases[3].as_deref(), ts("2026-11-20T04:00:00Z"));

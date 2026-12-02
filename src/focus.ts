@@ -258,27 +258,27 @@ function makeHudItem(
   if (strategy === "risk_first") {
     const fc = forecasts?.[acc.id];
     if (acc.status === "cooldown") {
-      return { focus, tagKey: "受限", tagKind: "risk", reason: t("目前限流冷卻中，建議改用其他帳號") };
+      return { focus, tagKey: "受限", tagKind: "risk", reason: t("限流冷卻中") };
     }
     if (acc.status === "expired") {
-      return { focus, tagKey: "過期", tagKind: "risk", reason: t("憑證已過期，重新使用一次即自動更新") };
+      return { focus, tagKey: "過期", tagKind: "risk", reason: t("憑證過期（用一次即更新）") };
     }
     if (acc.effectiveRemaining === 0) {
-      return { focus, tagKey: "用盡", tagKind: "risk", reason: t("額度已用盡，請改用其他帳號") };
+      return { focus, tagKey: "用盡", tagKind: "risk", reason: t("已用完") };
     }
     if (fc) {
       return {
         focus,
         tagKey: "偏低",
         tagKind: "risk",
-        reason: t("依目前消耗速度，預計 {when} 用完", { when: whenText(fc.exhaustAt) }),
+        reason: t("預計 {when} 用完", { when: whenText(fc.exhaustAt) }),
       };
     }
     return {
       focus,
       tagKey: "偏低",
       tagKind: "risk",
-      reason: t("僅剩 {p}%，建議改用其他帳號", { p: acc.effectiveRemaining }),
+      reason: t("剩 {p}%", { p: acc.effectiveRemaining }),
     };
   }
   if (strategy === "soonest_reset") {
@@ -299,7 +299,7 @@ function makeHudItem(
       focus,
       tagKey: isWeekly ? "週將重設" : "5h 將重設",
       tagKind: "waste",
-      reason: t("{n} 分鐘後重設，建議優先使用", { n: mins }),
+      reason: t("{n} 分後重設", { n: mins }),
     };
   }
   return { focus, tagKey: "充裕", tagKind: "good", reason: t("目前剩餘額度最多") };

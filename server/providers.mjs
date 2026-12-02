@@ -214,7 +214,7 @@ export async function fetchClaudeQuota(acc) {
   const expiresAt = Number(oauth.expiresAt);
   if (Number.isFinite(expiresAt) && expiresAt > 0 && expiresAt <= now * 1000) {
     return {
-      quota: errorAccount(acc.id, "claude", acc.name, now, "expired", "憑證已過期：用這個帳號跑一次 Claude Code 就會自動更新", plan),
+      quota: errorAccount(acc.id, "claude", acc.name, now, "expired", "憑證過期（用一次即更新）", plan),
       networkHit: false,
       retryAfterSecs: null,
     };
@@ -238,10 +238,10 @@ export async function fetchClaudeQuota(acc) {
 
   const retryAfter = parseRetryAfter(resp.headers, now);
   if (resp.status === 401 || resp.status === 403) {
-    return { quota: errorAccount(acc.id, "claude", acc.name, now, "expired", "授權已過期，請在 Claude Code 重新登入", plan), networkHit: true, retryAfterSecs: null };
+    return { quota: errorAccount(acc.id, "claude", acc.name, now, "expired", "授權過期，請重登", plan), networkHit: true, retryAfterSecs: null };
   }
   if (resp.status === 429 || resp.status === 503) {
-    return { quota: errorAccount(acc.id, "claude", acc.name, now, "cooldown", "429 請求頻繁冷卻中", plan), networkHit: true, retryAfterSecs: retryAfter };
+    return { quota: errorAccount(acc.id, "claude", acc.name, now, "cooldown", "429 冷卻中", plan), networkHit: true, retryAfterSecs: retryAfter };
   }
   if (!resp.ok) {
     return { quota: errorAccount(acc.id, "claude", acc.name, now, "error", `HTTP ${resp.status}`, plan), networkHit: true, retryAfterSecs: null };
@@ -265,7 +265,7 @@ export async function fetchClaudeQuota(acc) {
 const AG_MIN_VALID_RESET_TS = 946_684_800; // 2000-01-01T00:00:00Z
 // T3 Code stopped reading Antigravity limits on 2026-11-25 (PR #43026: Google said its internal
 // APIs can get an account flagged; limits may return over ACP). Old cached limits are history.
-export const AG_NO_CACHE_MSG = "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）";
+export const AG_NO_CACHE_MSG = "無官方額度（本機統計）";
 export const AG_MAX_CACHE_AGE_SECS = 24 * 3600;
 
 /** Extracts only `usageLimits` from a parsed T3 cache document (everything else is dropped). */
@@ -578,7 +578,7 @@ export async function fetchCodexQuota(acc) {
     return { quota: errorAccount(acc.id, "codex", acc.name, now, "expired", "缺少 Access Token"), networkHit: false, retryAfterSecs: null };
   }
   if (jwtExpired(accessToken, now)) {
-    return { quota: errorAccount(acc.id, "codex", acc.name, now, "expired", "授權已過期，請在 Codex 重新登入"), networkHit: false, retryAfterSecs: null };
+    return { quota: errorAccount(acc.id, "codex", acc.name, now, "expired", "授權過期，請重登"), networkHit: false, retryAfterSecs: null };
   }
   const headers = {
     Accept: "application/json",
@@ -597,7 +597,7 @@ export async function fetchCodexQuota(acc) {
   }
   const retryAfter = parseRetryAfter(resp.headers, now);
   if (resp.status === 401 || resp.status === 403) {
-    return { quota: errorAccount(acc.id, "codex", acc.name, now, "expired", "授權已過期，請在 Codex 重新登入"), networkHit: true, retryAfterSecs: null };
+    return { quota: errorAccount(acc.id, "codex", acc.name, now, "expired", "授權過期，請重登"), networkHit: true, retryAfterSecs: null };
   }
   if (resp.status === 429 || resp.status === 503) {
     return { quota: errorAccount(acc.id, "codex", acc.name, now, "cooldown", `HTTP ${resp.status}`), networkHit: true, retryAfterSecs: retryAfter };

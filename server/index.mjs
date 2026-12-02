@@ -30,6 +30,7 @@ import {
 import { setPriceOverrides, UsageLedger } from "./usage.mjs";
 import { readAntigravityObservation, historicalAntigravityQuota } from "./agy-observation.mjs";
 import { createAgyConnect } from "./agy-connect.mjs";
+import { createAutoRelayMonitor } from "./auto-relay.mjs";
 import { getWarRoom, refreshWarRoom, safeOpenUrl } from "./warroom.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -387,7 +388,7 @@ class QuotaCache {
       b.next_allowed_at = now + wait;
       this.backoff[fresh.id] = b;
       const mins = Math.max(1, Math.ceil(wait / 60));
-      const note = `429 請求受限冷卻中，約 ${mins} 分鐘後重試`;
+      const note = `429 冷卻，${mins} 分後重試`;
       this.last_error[fresh.id] = note;
       return this._cachedView(fresh, now, "stale", note) ?? { ...fresh, error: note };
     }
@@ -416,8 +417,8 @@ class QuotaCache {
     if (br) {
       const mins = Math.max(1, Math.ceil(br.rem / 60));
       const note = br.isRateLimit
-        ? `429 請求受限冷卻中，約 ${mins} 分鐘後重試`
-        : (this.last_error[id] ?? `暫時連線失敗，約 ${mins} 分鐘後重試`);
+        ? `429 冷卻，${mins} 分後重試`
+        : (this.last_error[id] ?? `連線失敗，${mins} 分後重試`);
       return this._cachedView(fallback, now, "stale", note) ?? { ...fallback, status: br.isRateLimit ? "cooldown" : "error", error: note };
     }
     return this._cachedView(fallback, now, "ok", null) ?? fallback;
@@ -610,7 +611,7 @@ function buildPick(acc, strategy, forecasts, now, isActive = false) {
   if (resetAt != null && resetAt <= now) resetAt = null;
   let useBeforeReset = false;
   const note = acc.status === "expired"
-    ? "最後已知額度（憑證已過期，重新使用一次即自動更新）"
+    ? "憑證過期 · 上次額度"
     : null;
   const defaultReason = () => {
     const plain = (acc.primaryWindows ?? []).filter((w) => !w.label.includes(" "));
@@ -653,11 +654,11 @@ function buildPick(acc, strategy, forecasts, now, isActive = false) {
     tag = "最快重設";
     reason = soon ? `${formatCountdown(soon - now)}重設` : defaultReason();
   } else if (s === "risk_first") {
-    if (acc.status === "cooldown") { tag = "受限"; reason = "目前限流冷卻中，建議改用其他帳號"; }
-    else if (acc.status === "expired") { tag = "過期"; reason = "憑證已過期，重新使用一次即自動更新"; }
-    else if (acc.effectiveRemaining === 0) { tag = "用盡"; reason = "額度已用盡，請改用其他帳號"; }
-    else if (forecasts[acc.id]) { tag = "偏低"; reason = `依目前消耗速度，預計 ${formatCountdown(forecasts[acc.id].exhaustAt - now)} 用完`; }
-    else { tag = "偏低"; reason = `僅剩 ${acc.effectiveRemaining}%，建議改用其他帳號`; }
+    if (acc.status === "cooldown") { tag = "受限"; reason = "限流冷卻中"; }
+    else if (acc.status === "expired") { tag = "過期"; reason = "憑證過期（用一次即更新）"; }
+    else if (acc.effectiveRemaining === 0) { tag = "用盡"; reason = "已用完"; }
+    else if (forecasts[acc.id]) { tag = "偏低"; reason = `預計 ${formatCountdown(forecasts[acc.id].exhaustAt - now)} 用完`; }
+    else { tag = "偏低"; reason = `剩 ${acc.effectiveRemaining}%`; }
   }
   return {
     provider: acc.provider,
@@ -1988,6 +1989,16 @@ async function handleInvoke(cmd, args, ctx = {}) {
     }
     return state.snapshot ?? (await runRefresh("startup"));
   }
+  if (cmd === "get_auto_relay_status") {
+    return autoRelay.getStatus();
+  }
+  if (cmd === "set_auto_relay_enabled") {
+    return autoRelay.setEnabled(Boolean(args?.enabled));
+  }
+  if (cmd === "scan_auto_relay_now") {
+    if (!isLoopback) throw Object.assign(new Error("loopback only"), { code: 403 });
+    return await autoRelay.scanOnce();
+  }
   throw Object.assign(new Error("not allowed from web"), { code: 403 });
 }
 
@@ -2036,6 +2047,9 @@ async function handleRequest(req, res) {
   if (pathname === "/api/omnikit-snapshot") {
     // Read-only War Room view of ~/.omnikit/cockpit/snapshot.json (same shape as the Tauri command).
     return send(res, 200, "application/json; charset=utf-8", JSON.stringify(await getWarRoom()));
+  }
+  if (pathname === "/api/auto-relay") {
+    return send(res, 200, "application/json; charset=utf-8", JSON.stringify(autoRelay.getStatus()));
   }
   if (pathname === "/api/snapshot") {
     if (!state.snapshot) return send(res, 503, "application/json", '{"loading":true}');
@@ -2154,6 +2168,8 @@ async function rebindListeners(nextPort) {
   }
 }
 
+const autoRelay = createAutoRelayMonitor({ configDir: CONFIG_DIR, log: logLine });
+
 async function main() {
   mkdirSync(CONFIG_DIR, { recursive: true });
   writeFileSync(PID_PATH, String(process.pid), "utf8");
@@ -2168,6 +2184,7 @@ async function main() {
   syncTailscaleListener();
   await runRefresh("startup");
   logLine(`initial refresh complete: ${state.snapshot?.accounts?.length ?? 0} account(s)`);
+  autoRelay.start();
 
   setInterval(() => {
     const cfgPort = validPort(state.settings.mobilePort, currentPort);

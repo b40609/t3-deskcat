@@ -314,8 +314,16 @@ function bubbleLines(): string[] {
   const fc = snap.forecasts?.[f.acc.id];
   if (snap.offline || f.stale) lines.push(`?${t("資料可能非最新")}`);
   else if (fc) {
-    const base = t("依目前消耗速度，預計 {when} 用完", { when: whenText(fc.exhaustAt) });
-    lines.push(`?${base}${fc.resetAt ? ` · ${t("{when}重設", { when: whenText(fc.resetAt) })}` : ""}`);
+    const gap = fc.resetAt ? Math.max(0, fc.resetAt - fc.exhaustAt) : null;
+    const gapText =
+      gap == null
+        ? ""
+        : gap >= 86400
+          ? t("，提早 {d} 天", { d: Math.round(gap / 86400) })
+          : gap >= 3600
+            ? t("，提早 {h} 小時", { h: Math.round((gap / 3600) * 2) / 2 })
+            : t("，提早 {m} 分", { m: Math.max(1, Math.round(gap / 60)) });
+    lines.push(`?${t("預計 {when} 用完", { when: whenText(fc.exhaustAt) })}${gapText}`);
   } else if (tWin?.resetAt) lines.push(t("{when}重設", { when: whenText(tWin.resetAt) }));
   if (activity.accountId === f.acc.id) {
     if (activity.state === "working") lines.push(t("執行中"));
