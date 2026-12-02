@@ -26,7 +26,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const CANARY_TIMEOUT: Duration = Duration::from_secs(10);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-const LOGIN_LAUNCH_COOLDOWN: Duration = Duration::from_secs(30);
+const LOGIN_LAUNCH_COOLDOWN: Duration = Duration::from_secs(5);
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 
 /// Before agy 1.1.11, `/usage` in print mode ran as a billed model turn.

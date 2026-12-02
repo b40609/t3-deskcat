@@ -109,7 +109,8 @@ test("fetchAntigravityQuota reads the cache file only, with no network", async (
   const dir = mkdtempSync(join(tmpdir(), "deskcat-t3cache-"));
   try {
     const cachePath = join(dir, "antigravity_x.json");
-    writeFileSync(cachePath, JSON.stringify(FULL));
+    const freshDoc = { ...FULL, usageLimits: { ...FULL.usageLimits, checkedAt: new Date().toISOString() } };
+    writeFileSync(cachePath, JSON.stringify(freshDoc));
     const out = await fetchAntigravityQuota({ id: "ag:x", name: "X", cachePath });
     assert.equal(out.networkHit, false);
     assert.equal(out.quota.status, "ok");
