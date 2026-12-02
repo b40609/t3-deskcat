@@ -135,5 +135,5 @@ test("cached limits older than a day are history, reported idle with the last ch
   assert.equal(q.primaryWindows.length + q.extraWindows.length, 0);
   assert.equal(q.updatedAt, Date.parse("2026-11-23T01:31:50Z") / 1000);
   assert.match(q.error, /2026-11-23/);
-  assert.match(q.error, /ACP/);
+  assert.ok(q.error.startsWith(AG_NO_CACHE_MSG));
 });

@@ -99,7 +99,7 @@ async fn fetch_codex_quota_at(
             name,
             now,
             "expired",
-            crate::tr!("授權已過期，請在 Codex 重新登入"),
+            crate::tr!("授權過期，請重登"),
         ));
     }
 
@@ -144,7 +144,7 @@ async fn fetch_codex_quota_at(
             name,
             now,
             "expired",
-            crate::tr!("授權已過期，請在 Codex 重新登入"),
+            crate::tr!("授權過期，請重登"),
         ));
     }
     if status == 429 || status == 503 {

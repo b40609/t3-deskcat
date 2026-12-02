@@ -266,7 +266,7 @@ impl QuotaCache {
                 b.next_allowed_at = now + wait;
                 let mins = (wait + 59) / 60;
                 let note = Some(crate::tr!(
-                    "429 請求受限冷卻中，約 {m} 分鐘後重試",
+                    "429 冷卻，{m} 分後重試",
                     m = mins.max(1)
                 ));
                 if let Some(ref msg) = note {
@@ -323,14 +323,14 @@ impl QuotaCache {
             let mins = ((b.next_allowed_at - now) + 59) / 60;
             let note = if b.is_rate_limit {
                 Some(crate::tr!(
-                    "429 請求受限冷卻中，約 {m} 分鐘後重試",
+                    "429 冷卻，{m} 分後重試",
                     m = mins.max(1)
                 ))
             } else {
                 self.last_error
                     .get(id)
                     .cloned()
-                    .or_else(|| Some(crate::tr!("暫時連線失敗，約 {m} 分鐘後重試", m = mins.max(1))))
+                    .or_else(|| Some(crate::tr!("連線失敗，{m} 分後重試", m = mins.max(1))))
             };
             f.status = if b.is_rate_limit {
                 "cooldown".to_string()
@@ -580,7 +580,7 @@ mod tests {
         c.clear_last_good("claude:a");
         let mut idle = acc("idle", 0, None);
         idle.primary_windows.clear();
-        idle.error = Some("T3 目前不提供 Antigravity 額度（等官方 ACP 開放）".into());
+        idle.error = Some("無官方額度（本機統計）".into());
         let out = c.reconcile(idle, 9000);
         assert_eq!(out.status, "idle");
         assert!(out.primary_windows.is_empty());

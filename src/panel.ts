@@ -110,7 +110,7 @@ const offlineNote = $("offline-note");
 const inpMobile = $<HTMLInputElement>("inp-mobile");
 const btnMobileUrl = $<HTMLButtonElement>("btn-mobile-url");
 const mobileHint = $("mobile-hint");
-const mobileHintText = () => t("只透過 Tailscale 連線，區網與網際網路都看不到");
+const mobileHintText = () => t("僅限 Tailscale 存取");
 const selPanelPos = $<HTMLSelectElement>("sel-panel-pos");
 const btnHotkey = $<HTMLButtonElement>("btn-hotkey");
 const btnHotkeyClear = $<HTMLButtonElement>("btn-hotkey-clear");
@@ -139,7 +139,7 @@ let recordingHotkey = false;
 let providerFilter: "all" | ProviderKind = "all";
 let ctxAccId: string | null = null;
 let renameAccId: string | null = null;
-const hotkeyHintText = () => t("點快捷鍵後按下新的組合鍵，Esc 取消、Backspace 清除");
+const hotkeyHintText = () => t("按下新組合鍵（Esc 取消 · Backspace 清除）");
 
 const fallbackSettings: AppSettings = {
   petSize: 64,
@@ -270,22 +270,20 @@ function accountSortMode(): AccountSortMode {
 }
 
 function accountSortHintText(mode: AccountSortMode, grouped: boolean): string {
-  const groupNote = grouped ? t("（各平台分開排序）") : t("（跨平台混合排序）");
+  const groupNote = grouped ? t("（依平台分組）") : t("（跨平台）");
   switch (mode) {
     case "manual":
-      return grouped
-        ? t("各平台內完全依下方拖曳順序顯示；關閉「依平台分組」即可跨平台自由排列")
-        : t("完全依下方拖曳順序顯示，不會因剩餘額度變動而跳位");
+      return t("依下方手動順序") + groupNote;
     case "remaining_desc":
-      return t("剩餘額度較高的排在上方，異常帳號置底") + groupNote;
+      return t("剩餘多 → 少，異常置底") + groupNote;
     case "remaining_asc":
-      return t("剩餘額度較低的排在上方方便留意，異常帳號置底") + groupNote;
+      return t("剩餘少 → 多，異常置底") + groupNote;
     case "soonest_reset":
-      return t("最快重設的帳號排在上方，異常帳號置底") + groupNote;
+      return t("最快重設優先，異常置底") + groupNote;
     case "name":
-      return t("固定依帳號顯示名稱排序，列表位置不隨用量變動") + groupNote;
+      return t("依名稱排序") + groupNote;
     default:
-      return t("可用優先 → 偏低 → 本機統計 → 用完（最快恢復優先）→ 異常；同級距維持下方手動順序") + groupNote;
+      return t("可用 → 偏低 → 本機 → 用完 → 異常") + groupNote;
   }
 }
 
@@ -444,7 +442,7 @@ function getTone(pct: number, accId?: string): "good" | "warn" | "bad" {
 }
 
 
-/** Claude-style reset text: "於 下午7:00 重設" / "週六上午2:00 重設", or a countdown. */
+/** Concise reset text: "19:00 重設" / "週六 02:00 重設", or a countdown. */
 function formatResetAt(resetAt: number | null): string {
   if (!resetAt) return "";
   const diffSec = resetAt - Math.floor(Date.now() / 1000);
@@ -453,19 +451,25 @@ function formatResetAt(resetAt: number | null): string {
   if (fmt === "relative") {
     const hours = Math.floor(diffSec / 3600);
     const mins = Math.floor((diffSec % 3600) / 60);
-    if (hours >= 24) return t("{d} 天 {h} 小時後重設", { d: Math.floor(hours / 24), h: hours % 24 });
-    if (hours > 0) return t("{h} 小時 {m} 分後重設", { h: hours, m: mins });
-    return t("{m} 分鐘後重設", { m: Math.max(1, mins) });
+    if (hours >= 24) {
+      const d = Math.floor(hours / 24);
+      const h = hours % 24;
+      return h > 0 ? t("{d} 天 {h} 時後重設", { d, h }) : t("{d} 天後重設", { d });
+    }
+    if (hours > 0) {
+      return mins > 0 ? t("{h} 時 {m} 分後重設", { h: hours, m: mins }) : t("{h} 小時後重設", { h: hours });
+    }
+    return t("{m} 分後重設", { m: Math.max(1, mins) });
   }
   const d = new Date(resetAt * 1000);
   const now = new Date();
-  const time = d.toLocaleTimeString(locale(), { hour: "numeric", minute: "2-digit" });
-  if (d.toDateString() === now.toDateString()) return t("於 {time} 重設", { time });
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  if (d.toDateString() === now.toDateString()) return t("{time} 重設", { time: hm });
   const tomorrow = new Date(now);
   tomorrow.setDate(now.getDate() + 1);
-  if (d.toDateString() === tomorrow.toDateString()) return t("明天{time} 重設", { time });
-  if (diffSec < 6.5 * 86400) return t("{day}{time} 重設", { day: weekday(d), time });
-  return t("{date} {time} 重設", { date: `${d.getMonth() + 1}/${d.getDate()}`, time });
+  if (d.toDateString() === tomorrow.toDateString()) return t("明天 {time} 重設", { time: hm });
+  if (diffSec < 6.5 * 86400) return t("{day} {time} 重設", { day: weekday(d), time: hm });
+  return t("{date} {time} 重設", { date: `${d.getMonth() + 1}/${d.getDate()}`, time: hm });
 }
 
 /** Short reset text for dense dual-column cells ("3小時後", "4天後", "19:00", "明天 09:00"). */
@@ -569,8 +573,8 @@ function renderWindow(
   const pace =
     !ahead || pacePos < 4 || pacePos > 96
       ? ""
-      : `<i class="pace" style="left:${pacePos}%" title="${t("時間已過 {p}%：{hint}", { p: elapsed, hint: showUsed ? t("填色超過刻度代表用得比時間快") : t("填色短於刻度代表用得比時間快") })}"></i>`;
-  const lockedTip = locked ? ` title="${escapeHtml(t("受每週額度用完限制，目前無法使用"))}"` : "";
+      : `<i class="pace" style="left:${pacePos}%" title="${t("已過時間 {p}%（進度超前）", { p: elapsed })}"></i>`;
+  const lockedTip = locked ? ` title="${escapeHtml(t("每週額度用完，暫不可用"))}"` : "";
   return `
     <div class="win"${lockedTip}>
       <div class="win-line">
@@ -626,11 +630,29 @@ function fmtGap(secs: number): string {
 function shortWhen(ts: number): string {
   const d = new Date(ts * 1000);
   const now = new Date();
-  const hm = `${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
   if (d.toDateString() === now.toDateString()) return hm;
   const tmr = new Date(now);
   tmr.setDate(now.getDate() + 1);
   return `${d.toDateString() === tmr.toDateString() ? t("明天") : weekday(d)} ${hm}`;
+}
+
+/** Day-level target for weekly/monthly forecasts: "今天 14:30", "明天", "週四", "12/15". */
+function shortDayWhen(ts: number): string {
+  const d = new Date(ts * 1000);
+  const now = new Date();
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  if (d.toDateString() === now.toDateString()) return t("今天 {time}", { time: hm });
+  const tmr = new Date(now);
+  tmr.setDate(now.getDate() + 1);
+  if (d.toDateString() === tmr.toDateString()) return t("明天");
+  if (ts - Date.now() / 1000 < 6.5 * 86400) return weekday(d);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function isLongWindowLabel(label: string): boolean {
+  const secs = windowSeconds(label);
+  return (secs != null && secs >= 2 * 86400) || /(^|\s)Mo(\s|$)/.test(label);
 }
 
 function forecastHtml(f: Forecast | undefined, provider: ProviderKind): string {
@@ -639,14 +661,25 @@ function forecastHtml(f: Forecast | undefined, provider: ProviderKind): string {
   if (mins < 0) return "";
   const name = escapeHtml(windowName(f.label, provider));
   const short = name.split(" · ")[0];
-  const when = mins < 60 ? t("{m} 分鐘後", { m: Math.max(1, mins) }) : shortWhen(f.exhaustAt);
+  const isLong = isLongWindowLabel(f.label);
   const gap = forecastGap(f);
-  const text = t("{label} 照目前速度 {when} 用完", { label: short, when }) + (gap != null ? t("，比重設早 {gap}", { gap: fmtGap(gap) }) : "");
+  let headline: string;
+  if (isLong) {
+    const dayWhen = shortDayWhen(f.exhaustAt);
+    headline = /^\d/.test(dayWhen)
+      ? t("{label} 預計 {when} 用完", { label: short, when: dayWhen })
+      : t("{label} 預計{when}用完", { label: short, when: dayWhen });
+  } else if (mins < 60) {
+    headline = t("{label} 預計 {m} 分用完", { label: short, m: Math.max(1, mins) });
+  } else {
+    headline = t("{label} 預計 {when} 用完", { label: short, when: shortWhen(f.exhaustAt) });
+  }
+  const text = headline + (gap != null ? t("，提早 {gap}", { gap: fmtGap(gap) }) : "");
+  const detailWhen = mins < 60 ? t("{m} 分後", { m: Math.max(1, mins) }) : shortWhen(f.exhaustAt);
   const tip =
-    t("依近期用量推算，{name} 預計 {when} 耗盡", { name, when }) +
-    (gap != null ? t("，早於重設 {gap}", { gap: fmtGap(gap) }) : "") +
-    (f.resetAt ? t("；{reset}", { reset: formatResetAt(f.resetAt) }) : "") +
-    t("。消耗速率 {rate}%/h", { rate: f.ratePerHour });
+    t("{name} 預計 {when} 用完", { name, when: detailWhen }) +
+    (gap != null ? t("，提早 {gap}", { gap: fmtGap(gap) }) : "") +
+    `（${f.ratePerHour}%/h）`;
   return `<div class="acc-line fc-${forecastLevel(f)}" title="${escapeHtml(tip)}"><svg><use href="#i-alert" /></svg><span>${text}</span></div>`;
 }
 
@@ -667,7 +700,7 @@ function usageHtml(u: UsageToday | undefined): string {
     t("快取讀取 {n}", { n: fmtTokens(u.cacheReadTokens) }),
     t("快取寫入 {n}", { n: fmtTokens(u.cacheWriteTokens) }),
   ].join(" · ");
-  const note = u.costUsd != null ? "\n" + t("花費是換算成 API 牌價的估計，訂閱方案不會另外收費。") : "";
+  const note = u.costUsd != null ? "\n" + t("API 牌價估算（非實付）") : "";
   return `<div class="acc-line" title="${escapeHtml(tip + note)}"><svg><use href="#i-activity" /></svg><span>${parts.join(" · ")}</span></div>`;
 }
 
@@ -681,17 +714,14 @@ function ageLabel(ts: number): string {
 }
 
 function localUsageTip(acc: AccountQuota, u: UsageSummary | undefined): string {
-  const lines = [
-    acc.error ?? t("T3 目前不提供 Antigravity 額度（等官方 ACP 開放）"),
-    t("此為本機對話紀錄統計，不連網，非官方百分比"),
-  ];
+  const lines = [acc.error ?? t("無官方額度（本機統計）")];
   if (u && (u.tokensWeek > 0 || u.tokens5h > 0)) {
     lines.push(
       `${t("本週")} ${fmtTokens(u.tokensWeek)}（${t("{n} 次", { n: u.requestsWeek })}） · ${t("5小時")} ${fmtTokens(u.tokens5h)}（${t("{n} 次", { n: u.requests5h })}）`,
     );
     if (u.costWeekUsd != null) {
       const usd = u.costWeekUsd < 10 ? u.costWeekUsd.toFixed(2) : u.costWeekUsd.toFixed(0);
-      lines.push(t("本週換算 API 牌價約 ${usd}（訂閱方案不會另外收費）", { usd }));
+      lines.push(t("本週牌價估 ${usd}（非實付）", { usd }));
     }
   }
   return lines.join("\n");
@@ -706,17 +736,17 @@ function renderLocalUsageBody(
   const tip = escapeHtml(localUsageTip(acc, u));
   const hasUsage = Boolean(u && (u.tokensWeek > 0 || u.tokens5h > 0));
   const canAgyLogin = !isRemote && acc.provider === "antigravity" && acc.id.startsWith("ag:") && acc.id !== "ag:agy";
-  const loginTip = escapeHtml(t("點擊開啟官方 agy 登入此帳號的獨立設定目錄（不讀取 T3 憑證）"));
+  const loginTip = escapeHtml(t("開啟 agy 獨立登入"));
   const badgeOrLogin = canAgyLogin
     ? `<button type="button" class="lu-login-btn" data-agy-login="${escapeHtml(acc.id)}" title="${loginTip}">${escapeHtml(t("登入 agy"))}</button>`
     : `<span class="lu-pill">${escapeHtml(t("本機"))}</span>`;
 
   if (!hasUsage) {
     const emptyText = u?.lastActiveAt
-      ? `${t("近 7 天尚無本機用量")} · ${ageLabel(u.lastActiveAt)}`
+      ? `${t("近 7 天無用量")} · ${ageLabel(u.lastActiveAt)}`
       : acc.provider === "antigravity"
-        ? t("近 7 天尚無本機用量")
-        : (acc.error ?? t("閒置中，用一次即更新"));
+        ? t("近 7 天無用量")
+        : (acc.error ?? t("閒置"));
     if (variant === "ios") {
       return canAgyLogin
         ? `<div class="ios-sub-row lu-ios" title="${tip}"><span class="ios-sub lu-empty">${escapeHtml(emptyText)}</span>${badgeOrLogin}</div>`
@@ -790,7 +820,7 @@ function pickWindows(acc: AccountQuota, showExtra: boolean) {
 function accountNameTitle(acc: AccountQuota): string {
   const base = `${acc.name} · ${ageLabel(acc.updatedAt)}`;
   if (acc.id === "ag:agy") {
-    return `${base}\n${t("官方 agy CLI 低頻查詢（原環境執行，僅代表 agy 目前登入帳號）")}`;
+    return `${base}\n${t("agy CLI 目前登入帳號")}`;
   }
   return acc.status === "idle" && acc.error ? `${base}\n${acc.error}` : base;
 }
@@ -813,13 +843,13 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?
   let body: string;
   let note = "";
   if (isExpired && !isExpiredLastKnown) {
-    body = `<span class="status expired">${escapeHtml(acc.error ?? t("授權已過期，請重新登入這個帳號"))}</span>`;
+    body = `<span class="status expired">${escapeHtml(acc.error ?? t("授權過期，請重登"))}</span>`;
   } else if (isIdle && !hasIdleData) {
     body = renderLocalUsageBody(acc, snap, "classic");
   } else if (isErr) {
     body = `<span class="status error">${escapeHtml(acc.error ?? t("讀取失敗"))}</span>`;
   } else if (isCooldown) {
-    body = `<span class="status cooldown">${escapeHtml(acc.error ?? t("查詢受限，稍後自動重試"))}</span>`;
+    body = `<span class="status cooldown">${escapeHtml(acc.error ?? t("查詢受限，稍後重試"))}</span>`;
   } else {
     const wins = pickWindows(acc, showExtra);
     const longerDepleted = depletedLongerWindow(acc, wins);
@@ -869,10 +899,10 @@ function renderDenseWindow(
   const pace =
     !ahead || pacePos < 4 || pacePos > 96
       ? ""
-      : `<i class="pace" style="left:${pacePos}%" title="${t("時間已過 {p}%：{hint}", { p: elapsed, hint: showUsed ? t("填色超過刻度代表用得比時間快") : t("填色短於刻度代表用得比時間快") })}"></i>`;
+      : `<i class="pace" style="left:${pacePos}%" title="${t("已過時間 {p}%（進度超前）", { p: elapsed })}"></i>`;
   const valTitle =
     (showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value })) +
-    (locked ? ` · ${t("受每週額度用完限制")}` : "");
+    (locked ? ` · ${t("每週用完")}` : "");
   return `
     <div class="d-cell">
       <div class="d-wline">
@@ -905,20 +935,26 @@ function denseForecastParts(f: Forecast | undefined, provider: ProviderKind): Fo
   const mins = Math.round((f.exhaustAt - Date.now() / 1000) / 60);
   if (mins < 0) return null;
   const label = windowName(f.label, provider, true).split(" · ")[0];
+  const isLong = isLongWindowLabel(f.label);
   const gap = forecastGap(f);
-  const when = mins < 60 ? t("{m} 分鐘後", { m: Math.max(1, mins) }) : shortWhen(f.exhaustAt);
-  const rawShort =
-    mins < 180
-      ? t("{label} {when}用完", { label, when })
-      : gap != null
-        ? t("{label} 早 {gap} 用完", { label, gap: fmtGap(gap) })
-        : t("{label} {when}用完", { label, when });
+  const detailWhen = mins < 60 ? t("{m} 分後", { m: Math.max(1, mins) }) : shortWhen(f.exhaustAt);
+  let rawShort: string;
+  if (isLong) {
+    const dayWhen = shortDayWhen(f.exhaustAt);
+    rawShort = gap != null
+      ? t("{when}用完 · 早 {gap}", { when: dayWhen, gap: fmtGap(gap) })
+      : t("{when}用完", { when: dayWhen });
+  } else {
+    const when = mins < 60 ? t("{m} 分", { m: Math.max(1, mins) }) : shortWhen(f.exhaustAt);
+    rawShort = gap != null && mins >= 180
+      ? t("{label} 早 {gap}", { label, gap: fmtGap(gap) })
+      : t("{when}用完", { when });
+  }
   const shortText = compactZhSpacing(rawShort);
   const tip =
-    t("依近期用量推算，{name} 預計 {when} 耗盡", { name: windowName(f.label, provider), when }) +
-    (gap != null ? t("，早於重設 {gap}", { gap: fmtGap(gap) }) : "") +
-    (f.resetAt ? t("；{reset}", { reset: formatResetAt(f.resetAt) }) : "") +
-    t("。消耗速率 {rate}%/h", { rate: f.ratePerHour });
+    t("{name} 預計 {when} 用完", { name: windowName(f.label, provider), when: detailWhen }) +
+    (gap != null ? t("，提早 {gap}", { gap: fmtGap(gap) }) : "") +
+    `（${f.ratePerHour}%/h）`;
   const level = forecastLevel(f);
   const urgent = mins < 120;
   return { shortText, tip, level, urgent };
@@ -1020,13 +1056,13 @@ function renderDenseAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupN
 
   let body: string;
   if (isExpired && !isExpiredLastKnown) {
-    body = `<span class="status expired">${escapeHtml(acc.error ?? t("授權已過期，請重新登入這個帳號"))}</span>`;
+    body = `<span class="status expired">${escapeHtml(acc.error ?? t("授權過期，請重登"))}</span>`;
   } else if (isIdle && !hasIdleData) {
     body = renderLocalUsageBody(acc, snap, "dense");
   } else if (isErr) {
     body = `<span class="status error">${escapeHtml(acc.error ?? t("讀取失敗"))}</span>`;
   } else if (isCooldown) {
-    body = `<span class="status cooldown">${escapeHtml(acc.error ?? t("查詢受限，稍後自動重試"))}</span>`;
+    body = `<span class="status cooldown">${escapeHtml(acc.error ?? t("查詢受限，稍後重試"))}</span>`;
   } else {
     const wins = pickWindows(acc, showExtra);
     const longerDepleted = depletedLongerWindow(acc, wins);
@@ -1076,7 +1112,7 @@ function renderIosRing(
   const circ = +(2 * Math.PI * r).toFixed(2);
   const offset = +(circ * (1 - value / 100)).toFixed(2);
   const reset = formatResetShort(w.resetAt);
-  const valTitle = `${windowName(w.label, provider, true)} · ${showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value })}${reset ? ` · ${reset}` : ""}${locked ? ` · ${t("受每週額度用完限制")}` : ""}`;
+  const valTitle = `${windowName(w.label, provider, true)} · ${showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value })}${reset ? ` · ${reset}` : ""}${locked ? ` · ${t("每週用完")}` : ""}`;
   return `
     <div class="ios-ring${large ? " lg" : ""}" title="${escapeHtml(valTitle)}">
       <svg viewBox="0 0 ${vb} ${vb}">
@@ -1119,13 +1155,13 @@ function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNam
 
   let subHtml = "";
   if (isExpired && !isExpiredLastKnown) {
-    subHtml = `<span class="ios-sub bad">${escapeHtml(acc.error ?? t("授權已過期，請重新登入這個帳號"))}</span>`;
+    subHtml = `<span class="ios-sub bad">${escapeHtml(acc.error ?? t("授權過期，請重登"))}</span>`;
   } else if (isIdle && !hasIdleData) {
     subHtml = renderLocalUsageBody(acc, snap, "ios");
   } else if (isErr) {
     subHtml = `<span class="ios-sub bad">${escapeHtml(acc.error ?? t("讀取失敗"))}</span>`;
   } else if (isCooldown) {
-    subHtml = `<span class="ios-sub warn">${escapeHtml(acc.error ?? t("查詢受限，稍後自動重試"))}</span>`;
+    subHtml = `<span class="ios-sub warn">${escapeHtml(acc.error ?? t("查詢受限，稍後重試"))}</span>`;
   } else {
     const resetShort = wins[0]?.resetAt
       ? formatResetShort(wins[0].resetAt)
@@ -1237,13 +1273,13 @@ function renderGlassAccountCard(
 
   let bodyHtml = "";
   if (isExpired && !isExpiredLastKnown) {
-    bodyHtml = `<div class="status expired g-status">${escapeHtml(acc.error ?? t("授權已過期，請重新登入這個帳號"))}</div>`;
+    bodyHtml = `<div class="status expired g-status">${escapeHtml(acc.error ?? t("授權過期，請重登"))}</div>`;
   } else if (isIdle && !hasIdleData) {
     bodyHtml = renderLocalUsageBody(acc, snap, "glass");
   } else if (isErr) {
     bodyHtml = `<div class="status error g-status">${escapeHtml(acc.error ?? t("讀取失敗"))}</div>`;
   } else if (isCooldown) {
-    bodyHtml = `<div class="status cooldown g-status">${escapeHtml(acc.error ?? t("查詢受限，稍後自動重試"))}</div>`;
+    bodyHtml = `<div class="status cooldown g-status">${escapeHtml(acc.error ?? t("查詢受限，稍後重試"))}</div>`;
   } else if (orderedWins.length === 0) {
     bodyHtml = `<div class="status stale g-status">${t("沒有用量資料")}</div>`;
   } else {
@@ -1258,7 +1294,7 @@ function renderGlassAccountCard(
     const mainPace =
       !mainAhead || mainPacePos < 4 || mainPacePos > 96
         ? ""
-        : `<i class="pace" style="left:${mainPacePos}%" title="${t("時間已過 {p}%：{hint}", { p: mainElapsed, hint: showUsed ? t("填色超過刻度代表用得比時間快") : t("填色短於刻度代表用得比時間快") })}"></i>`;
+        : `<i class="pace" style="left:${mainPacePos}%" title="${t("已過時間 {p}%（進度超前）", { p: mainElapsed })}"></i>`;
     const mainTitle = showUsed ? t("用 {p}%", { p: mainVal }) : t("剩 {p}%", { p: mainVal });
     const mainWinLabel = windowName(mainW.label, acc.provider, true);
     const mainWinText =
@@ -1278,7 +1314,7 @@ function renderGlassAccountCard(
         const rst = formatResetShort(w.resetAt);
         const wTitle =
           (showUsed ? t("用 {p}%", { p: val }) : t("剩 {p}%", { p: val })) +
-          (locked ? ` · ${t("受每週額度用完限制")}` : "");
+          (locked ? ` · ${t("每週用完")}` : "");
         return `
           <div class="g-sub-win">
             <div class="g-sub-line">
@@ -1349,7 +1385,7 @@ function renderDenseToolbar(visible: AccountQuota[]) {
 
   const showUsed = (cfg().usageDisplay ?? "used") === "used";
   btnQuickDisplay.innerHTML = `<span>${showUsed ? t("已使用%") : t("剩餘%")}</span><svg><use href="#i-swap" /></svg>`;
-  btnQuickDisplay.title = t("點此切換剩餘 / 已使用百分比");
+  btnQuickDisplay.title = t("切換剩餘 / 已使用");
 }
 
 function renderAccounts(snap: DashboardSnapshot) {
@@ -1372,14 +1408,14 @@ function renderAccounts(snap: DashboardSnapshot) {
     secAccounts.classList.remove("hidden");
     secExpired.classList.add("hidden");
     accountsSection.className = "list";
-    accountsSection.innerHTML = `<div class="empty">${t("尚未找到 Claude / Gemini / ChatGPT 的登入憑證")}</div>`;
+    accountsSection.innerHTML = `<div class="empty">${t("未偵測到帳號")}</div>`;
     return;
   }
   if (visible.length === 0) {
     secAccounts.classList.remove("hidden");
     secExpired.classList.add("hidden");
     accountsSection.className = "list";
-    accountsSection.innerHTML = `<div class="empty">${t("所有帳號都已隱藏，可在設定 → 帳號中開啟")}</div>`;
+    accountsSection.innerHTML = `<div class="empty">${t("帳號皆已隱藏（至設定開啟）")}</div>`;
     return;
   }
 
@@ -1458,17 +1494,17 @@ function strategyHintText(st: string | undefined): string {
   switch (st) {
     case "use_before_reset_weekly":
     case "use_before_reset":
-      return t("優先挑出每週額度快重設且剩餘較多的帳號，避免訂閱額度浪費");
+      return t("週額度快重設且剩餘多者優先");
     case "use_before_reset_5h":
-      return t("優先挑出 5 小時額度快重設且還有餘裕的帳號，順手用完再重設");
+      return t("5h 快重設且剩餘多者優先");
     case "risk_first":
-      return t("優先列出剩餘過低、即將耗盡、限流或過期的帳號，方便留意避開");
+      return t("低額度、快用完或異常優先");
     case "soonest_reset":
-      return t("依下次重設時間由近到遠排列，掌握哪個帳號最快恢復");
+      return t("最快重設優先");
     case "pinned":
-      return t("僅顯示下方勾選的帳號，維持固定順序");
+      return t("僅顯示下方勾選帳號");
     default:
-      return t("依剩餘額度由高到低排列；30 分鐘內重設且剩餘 10% 以上者優先");
+      return t("剩餘多者優先（30 分內重設優先）");
   }
 }
 
@@ -1494,7 +1530,7 @@ function renderPicks(snap: DashboardSnapshot) {
   secPicks.classList.toggle("hidden", snap.settings.showPicks === false || (snap.picks.length === 0 && !agOnly));
   if (snap.picks.length === 0 && agOnly) {
     picksSection.className = "list";
-    picksSection.innerHTML = `<div class="picks-empty">${escapeHtml(t("目前沒有可用的 Gemini 推薦"))}</div>`;
+    picksSection.innerHTML = `<div class="picks-empty">${escapeHtml(t("無可用 Gemini"))}</div>`;
     return;
   }
   const th = panelTheme();
@@ -1669,7 +1705,7 @@ function syncSettingsForm(s: AppSettings) {
   valWorkTh.textContent = `${s.workingThreshold}%`;
   setRangeIfIdle(inpSleepTh, s.sleepingThreshold);
   valSleepTh.textContent = `${s.sleepingThreshold}%`;
-  valSweatRange.textContent = t("剩餘低於 {warn}% 轉為琥珀色；低於 {bad}% 轉為深琥珀色並發送通知", { warn: s.workingThreshold, bad: s.sleepingThreshold });
+  valSweatRange.textContent = t("<{warn}% 黃色 · <{bad}% 橘色並通知", { warn: s.workingThreshold, bad: s.sleepingThreshold });
   const th = $("th-preview");
   th.style.setProperty("--bad", `${s.sleepingThreshold}%`);
   th.style.setProperty("--warn", `${s.workingThreshold - s.sleepingThreshold}%`);
@@ -1693,10 +1729,10 @@ function syncSettingsForm(s: AppSettings) {
   segAccDetail.style.setProperty("--i", String(detailIdx));
   accDetailHint.textContent =
     detailMode === "compact"
-      ? t("精簡：每個帳號只顯示最吃緊的 1 條額度（5 小時或每週中剩餘最低者）")
+      ? t("精簡：最吃緊 1 條")
       : detailMode === "all"
-        ? t("全部：顯示主要額度，外加 Gemini 次要池（Claude/GPT 共用池、Argon）")
-        : t("標準：顯示每個帳號的主要額度（5 小時、每週及單模型限制）");
+        ? t("全部：含 Gemini 次要池")
+        : t("標準：主要額度");
   inpShowForecast.checked = s.showForecast !== false;
   inpShowUsage.checked = s.showUsageStats === true;
   inpMobile.checked = s.mobileEnabled === true;
@@ -1802,7 +1838,7 @@ function accSettingRow(acc: AccountQuota): string {
         <div class="row"><span>${t("顯示名稱")}</span><input class="text-input" data-f="alias" maxlength="40" placeholder="${escapeHtml(acc.name)}" value="${escapeHtml(p.alias ?? "")}" /></div>
         <div class="row"><span>${t("危險線")}</span><select class="select" data-f="th">${thOpts}</select></div>
         <div class="row"><span>${t("頭像")}</span><span class="av-actions">${p.avatar ? `<button class="link-btn" data-act="av-clear">${t("還原預設")}</button>` : ""}<label class="link-btn">${t("選擇圖片")}<input type="file" accept="image/*" class="hidden-file-input" data-f="avatar" /></label></span></div>
-        <div class="row acc-remove-row desktop-only"><span><span>${t("從 DeskCat 移除")}</span><small class="row-hint">${t("僅從清單忽略，不刪除本機登入檔")}</small></span><button type="button" class="link-btn danger" data-act="ignore">${t("移除")}</button></div>
+        <div class="row acc-remove-row desktop-only"><span><span>${t("從 DeskCat 移除")}</span><small class="row-hint">${t("不刪本機登入檔")}</small></span><button type="button" class="link-btn danger" data-act="ignore">${t("移除")}</button></div>
       </div>`
     : "";
   return `
@@ -1873,14 +1909,14 @@ function applyDisplay(s: AppSettings) {
   btnLayout.classList.remove("active", "hidden");
   btnLayout.title =
     uiTheme === "glass"
-      ? t("目前：玻璃磚主題（點此切換 iOS 雙環）")
+      ? t("主題：玻璃磚（點擊切換）")
       : uiTheme === "ios"
-        ? t("目前：iOS 雙環主題（點此切換經典）")
-        : t("目前：經典主題（點此切換玻璃磚）");
+        ? t("主題：iOS 雙環（點擊切換）")
+        : t("主題：經典（點擊切換）");
 
   pinned = s.panelPinned === true;
   btnPin.classList.toggle("active", pinned);
-  btnPin.title = pinned ? t("已釘選常駐（點此恢復自動收合）") : t("釘選為桌面常駐視窗");
+  btnPin.title = pinned ? t("已釘選（點擊取消）") : t("釘選常駐");
 }
 
 let saveTimer: number | undefined;
@@ -1956,7 +1992,7 @@ btnClose.addEventListener("click", () => {
 btnPin.addEventListener("click", async () => {
   pinned = !pinned;
   btnPin.classList.toggle("active", pinned);
-  btnPin.title = pinned ? t("已釘選常駐（點此恢復自動收合）") : t("釘選為桌面常駐視窗");
+  btnPin.title = pinned ? t("已釘選（點擊取消）") : t("釘選常駐");
   if (currentSettings) currentSettings = { ...currentSettings, panelPinned: pinned };
   await invoke("set_panel_pinned", { pinned });
 });
@@ -2094,7 +2130,7 @@ accCtxMenu.addEventListener("click", (e) => {
   } else if (act === "agy-logout") {
     const acc = currentSnapshot?.accounts.find((a) => a.id === id);
     const label = acc ? displayName(acc) : id;
-    if (window.confirm(t("確定要移除「{name}」的獨立 agy 登入設定並退回本機用量統計嗎？", { name: label }))) {
+    if (window.confirm(t("移除「{name}」的 agy 獨立登入並改回本機統計？", { name: label }))) {
       invoke<DashboardSnapshot>("clear_agy_profile_login", { accountId: id })
         .then(renderDashboard)
         .catch((err) => window.alert(String(err)));
@@ -2185,7 +2221,7 @@ if (isTauri) {
       if (msg && msg.type === "panel_pinned_changed") {
         pinned = Boolean(msg.pinned);
         btnPin.classList.toggle("active", pinned);
-        btnPin.title = pinned ? t("已釘選常駐（點此恢復自動收合）") : t("釘選為桌面常駐視窗");
+        btnPin.title = pinned ? t("已釘選（點擊取消）") : t("釘選常駐");
         if (currentSettings) currentSettings = { ...currentSettings, panelPinned: pinned };
       }
     } catch {
@@ -2704,8 +2740,8 @@ function renderAddAccount() {
   const slug = accSlug();
   const folder = addProvider === "claude" ? `.claude-${slug || "…"}` : `.codex-${slug || "…"}`;
   $("add-acc-hint").textContent = ag
-    ? t("在終端機開啟 agy，照畫面登入 Google 帳號。登入後會自動出現")
-    : t("會在使用者資料夾建立 {folder}，再開終端機執行官方登入。登入完成後會自動出現", { folder });
+    ? t("開啟終端機登入 agy，完成後自動加入")
+    : t("建立 {folder} 並開啟官方登入，完成後自動加入", { folder });
   ($("btn-acc-login") as HTMLButtonElement).disabled = !ag && !slug;
 }
 function resetAddAccount() {
@@ -2727,7 +2763,7 @@ $("btn-acc-login").addEventListener("click", async () => {
   try {
     const before = new Set((currentSnapshot?.accounts ?? []).map((a) => a.id));
     await invoke<string>("add_account_login", { provider: addProvider, name: accSlug() });
-    status.textContent = t("已開啟終端機，請在那裡完成登入");
+    status.textContent = t("已開終端機，請完成登入");
     stopLoginWatch();
     let n = 0;
     loginWatch = window.setInterval(async () => {
@@ -2776,7 +2812,7 @@ function stopRecording() {
 function showHotkeyBrowserWarning(hk: string) {
   if (hotkeyHint.classList.contains("error")) return;
   if (/^Ctrl\+[A-Z]$/i.test(hk)) {
-    hotkeyHint.textContent = t("提醒：{combo} 為全域快捷鍵，可能會覆蓋瀏覽器等軟體的同組合鍵", { combo: hk });
+    hotkeyHint.textContent = t("{combo} 可能覆蓋其他軟體快捷鍵", { combo: hk });
     hotkeyHint.classList.remove("error", "hidden");
   }
 }
@@ -2835,7 +2871,7 @@ window.addEventListener(
       return;
     }
     if (combo === "") {
-      hotkeyHint.textContent = t("需要搭配 Ctrl / Alt / Shift / Win（F1～F12 除外）");
+      hotkeyHint.textContent = t("需搭配 Ctrl / Alt / Shift / Win（F1–F12 除外）");
       hotkeyHint.classList.add("error");
       return;
     }

@@ -97,7 +97,7 @@ async fn fetch_claude_quota_at(
             primary_windows: Vec::new(),
             extra_windows: Vec::new(),
             status: "expired".to_string(),
-            error: Some(crate::tr!("憑證已過期：用這個帳號跑一次 Claude Code 就會自動更新")),
+            error: Some(crate::tr!("憑證過期（用一次即更新）")),
             updated_at: now,
         });
     }
@@ -137,7 +137,7 @@ async fn fetch_claude_quota_at(
             primary_windows: Vec::new(),
             extra_windows: Vec::new(),
             status: "expired".to_string(),
-            error: Some(crate::tr!("授權已過期，請在 Claude Code 重新登入")),
+            error: Some(crate::tr!("授權過期，請重登")),
             updated_at: now,
         });
     }
@@ -153,7 +153,7 @@ async fn fetch_claude_quota_at(
                 primary_windows: Vec::new(),
                 extra_windows: Vec::new(),
                 status: "cooldown".to_string(),
-                error: Some(crate::tr!("429 請求頻繁冷卻中")),
+                error: Some(crate::tr!("429 冷卻中")),
                 updated_at: now,
             },
             retry_after,

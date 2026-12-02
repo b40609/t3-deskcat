@@ -79,9 +79,9 @@ const accounts = [
   acc("a-idle", "antigravity", "ag-idle", "idle", [win("5h", 100, null), win("Wk", 77, 2 * 24 * h)]),
   acc("a-wk-out", "antigravity", "ag-wk-out", "ok", [win("5h", 98, 4 * h), win("Wk", 0, 3 * 24 * h)]),
   acc("a-out", "antigravity", "ag-out", "ok", [win("5h", 0, null), win("Wk", 0, 3 * 24 * h + 1800)]),
-  acc("ag:local-heavy", "antigravity", "ag-heavy", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
-  acc("ag:local-light", "antigravity", "ag-light", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
-  acc("ag:local-empty", "antigravity", "ag-empty", "idle", [], { error: "T3 目前不提供 Antigravity 額度（等官方 ACP 開放）" }),
+  acc("ag:local-heavy", "antigravity", "ag-heavy", "idle", [], { error: "無官方額度（本機統計）" }),
+  acc("ag:local-light", "antigravity", "ag-light", "idle", [], { error: "無官方額度（本機統計）" }),
+  acc("ag:local-empty", "antigravity", "ag-empty", "idle", [], { error: "無官方額度（本機統計）" }),
   acc("a-err", "antigravity", "ag-error", "error", [], { error: "fixture: read failed" }),
 ];
 const usageSummary = {
@@ -108,9 +108,13 @@ const usageSummary = {
     lastActiveAt: now - 3 * h,
   },
 };
+const forecasts = {
+  "c-ok": { label: "Wk", exhaustAt: now + 2 * 24 * h, resetAt: now + 4 * 24 * h, ratePerHour: 1.3 },
+  "c-low": { label: "5h", exhaustAt: now + 40 * 60, resetAt: now + 2 * h, ratePerHour: 18.0 },
+};
 const snapshot = {
   accounts, picks: [], overallScore: 64, mood: "working", tooltipText: "fixture",
-  lastRefreshedAt: now, settings, offline: false, forecasts: {}, usageToday: {}, usageSummary,
+  lastRefreshedAt: now, settings, offline: false, forecasts, usageToday: {}, usageSummary,
   agyProfileSignedIn: { "ag:local-heavy": false, "ag:local-light": false, "ag:local-empty": false },
   burnRates: {},
 };

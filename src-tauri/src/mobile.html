@@ -166,26 +166,44 @@ function ring(pct, size, stroke, cls) {
 function hm(ts) {
   const d = new Date(ts * 1000), now = new Date(), tmr = new Date(now);
   tmr.setDate(now.getDate() + 1);
-  const t = `${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const t = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
   if (d.toDateString() === now.toDateString()) return t;
   return `${d.toDateString() === tmr.toDateString() ? "明天" : WEEKDAYS[d.getDay()]} ${t}`;
+}
+function dayWhen(ts) {
+  const d = new Date(ts * 1000), now = new Date(), tmr = new Date(now);
+  tmr.setDate(now.getDate() + 1);
+  const t = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  if (d.toDateString() === now.toDateString()) return `今天 ${t}`;
+  if (d.toDateString() === tmr.toDateString()) return "明天";
+  if (ts - nowSec() < 6.5 * 86400) return WEEKDAYS[d.getDay()];
+  return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 function fcInfo(f) {
   if (!f || f.exhaustAt <= nowSec()) return null;
   const mins = (f.exhaustAt - nowSec()) / 60;
   const gap = f.resetAt ? Math.max(0, f.resetAt - f.exhaustAt) : null;
   const lv = (gap != null && gap >= 7200) || mins < 60 ? "bad" : "warn";
-  return { lv, at: mins < 60 ? `${Math.max(1, Math.round(mins))}m 後` : hm(f.exhaustAt), gap };
+  const isLong = /(^|\s)(Wk|週|Mo)(\s|$)/.test(f.label || "");
+  const at = isLong ? dayWhen(f.exhaustAt) : (mins < 60 ? `${Math.max(1, Math.round(mins))} 分` : hm(f.exhaustAt));
+  return { lv, at, isLong, gap };
 }
-function gapText(g) { return g < 3600 ? `${Math.max(1, Math.round(g / 60))}m` : `${Math.round(g / 1800) / 2}h`; }
+function gapText(g) {
+  if (g < 3600) return `${Math.max(1, Math.round(g / 60))} 分`;
+  const h = g / 3600;
+  if (h < 24) return `${h < 10 ? Math.round(h * 2) / 2 : Math.round(h)} 小時`;
+  let d = Math.floor(g / 86400), remH = Math.round((g % 86400) / 3600);
+  if (remH === 24) { d += 1; remH = 0; }
+  return d >= 2 || remH === 0 ? `${d} 天` : `${d} 天 ${remH} 小時`;
+}
 
 function relReset(resetAt) {
   const secs = resetAt - nowSec();
   if (secs <= 0) return "即將重設";
   const m = Math.floor(secs / 60), h = Math.floor(m / 60);
-  if (h >= 24) return `${Math.floor(h / 24)} 天 ${h % 24} 小時後重設`;
-  if (h > 0) return `${h} 小時 ${m % 60} 分後重設`;
-  return `${Math.max(1, m)} 分鐘後重設`;
+  if (h >= 24) return h % 24 ? `${Math.floor(h / 24)}天${h % 24}時後重設` : `${Math.floor(h / 24)}天後重設`;
+  if (h > 0) return m % 60 ? `${h}時${m % 60}分後重設` : `${h}小時後重設`;
+  return `${Math.max(1, m)}分後重設`;
 }
 
 function accountHtml(a) {
@@ -196,12 +214,14 @@ function accountHtml(a) {
   const fi = fcInfo(a.forecast);
   const u = a.usage && a.usage.requests > 0 ? a.usage : null;
   const usage = u ? `<span>今日 ${tokens(u.totalTokens)} · ${u.requests} 次${u.costUsd != null ? " · " + money(u.costUsd) : ""}</span>` : "";
-  const fc = fi ? `<span class="fc ${fi.lv}">⚠ ${esc(windowName(a.forecast.label, a.provider))} ${fi.at} 耗盡${fi.gap ? " · " + gapText(fi.gap) : ""} · ${a.forecast.ratePerHour}%/h</span>` : "";
+  const fcWin = a.forecast ? windowName(a.forecast.label, a.provider).replace(/^Wk\b/, "每週").replace(/^5h\b/, "5小時") : "";
+  const fcWhen = fi ? (fi.at.endsWith("分") ? `預計 ${fi.at}用完` : /^\d/.test(fi.at) ? `預計 ${fi.at} 用完` : `預計${fi.at}用完`) : "";
+  const fc = fi ? `<span class="fc ${fi.lv}">⚠ ${esc(fcWin)} ${fcWhen}${fi.gap ? `，提早 ${gapText(fi.gap)}` : ""}</span>` : "";
   const extras = usage || fc ? `<div class="extras">${usage}${fc}</div>` : "";
   let body = "";
-  if (idle && !idleWithData) body = `<div class="status cool">${esc(a.error || "閒置中，用一次即更新")}</div>`;
-  else if (a.status === "expired" && !expiredLastKnown) body = `<div class="status">${esc(a.error || "授權已過期，請在 T3 重新登入")}</div>`;
-  else if (a.status === "cooldown") body = `<div class="status cool">${esc(a.error || "查詢受限，稍後自動重試")}</div>`;
+  if (idle && !idleWithData) body = `<div class="status cool">${esc(a.error || "閒置")}</div>`;
+  else if (a.status === "expired" && !expiredLastKnown) body = `<div class="status">${esc(a.error || "授權過期，請重登")}</div>`;
+  else if (a.status === "cooldown") body = `<div class="status cool">${esc(a.error || "查詢受限，稍後重試")}</div>`;
   else if (a.status !== "ok" && a.status !== "stale" && !expiredLastKnown && !idleWithData) body = `<div class="status">${esc(a.error || "讀取失敗")}</div>`;
   else {
     const used = data.usageDisplay === "used";
@@ -214,8 +234,8 @@ function accountHtml(a) {
       return `<div class="wrow"><div class="wl"><b>${esc(windowName(w.label, a.provider))}${mark}</b><span>${w.resetAt ? esc(relReset(w.resetAt)) : ""}</span><i>${used ? "用 " : "剩 "}${val}%</i></div>
         <div class="bar"><span class="b-${cls}" style="width:${val}%"></span></div></div>`;
     }).join("")}</div>` : `<div class="status cool">沒有用量資料</div>`;
-    if (expiredLastKnown) body += `<div class="note warn">憑證過期，顯示最後一次的數字</div>`;
-    else if (a.status === "stale" && nowSec() - a.updatedAt >= 600) body += `<div class="note">資料時間 ${age(a.updatedAt)}</div>`;
+    if (expiredLastKnown) body += `<div class="note warn">憑證過期 · 上次額度</div>`;
+    else if (a.status === "stale" && nowSec() - a.updatedAt >= 600) body += `<div class="note">${age(a.updatedAt)}</div>`;
   }
   const titleAttr = idleWithData ? ` title="${esc(`${a.name} · ${age(a.updatedAt)}`)}"` : "";
   return `<div class="acc ${expiredLastKnown ? "last-known" : ""}">
@@ -232,8 +252,8 @@ function render() {
   if (!data) return;
   const n = $("notice");
   const stale = lastError && nowSec() - fetchedAt > 90;
-  if (stale) { n.textContent = `連不到電腦（${lastError}）。請確認電腦開著、Tailscale 已連線。`; n.classList.remove("hidden"); }
-  else if (data.offline) { n.textContent = "電腦暫時抓不到最新額度，顯示的是最後一次取得的數字。"; n.classList.remove("hidden"); }
+  if (stale) { n.textContent = `連不到電腦（${lastError}），請確認電腦與 Tailscale 連線`; n.classList.remove("hidden"); }
+  else if (data.offline) { n.textContent = "離線，顯示上次資料"; n.classList.remove("hidden"); }
   else n.classList.add("hidden");
 
   const live = data.accounts.filter((a) => a.status === "ok" || a.status === "stale" || (a.status === "idle" && a.windows.length > 0)).length;

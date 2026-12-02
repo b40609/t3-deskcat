@@ -202,21 +202,21 @@ export function createAnalyticsView(opts: AnalyticsViewOptions = {}): AnalyticsV
     const items =
       metric === "cost"
         ? [
-            [t("費用"), money(cost), report?.slot === "hour" ? t("過去 24 小時") : t("平均每天 {v}", { v: money(cost / days) })],
+            [t("費用"), money(cost), report?.slot === "hour" ? t("過去 24 小時") : t("日均 {v}", { v: money(cost / days) })],
             [t("Token"), tokens(tok), t("{n} 次請求", { n: req.toLocaleString(locale()) })],
-            [t("快取命中率"), inputSide ? pct(read / inputSide) : "—", t("輸入中由快取讀取的比例")],
-            [t("快取省下"), money(saved), t("和全部當一般輸入相比")],
+            [t("快取命中率"), inputSide ? pct(read / inputSide) : "—", ""],
+            [t("快取省下"), money(saved), ""],
           ]
         : [
-            [t("Token"), tokens(tok), report?.slot === "hour" ? t("過去 24 小時") : t("平均每天 {v}", { v: tokens(tok / days) })],
-            [t("請求"), req.toLocaleString(locale()), t("平均每次 {v}", { v: tokens(req ? tok / req : 0) })],
-            [t("快取命中率"), inputSide ? pct(read / inputSide) : "—", t("輸入中由快取讀取的比例")],
-            [t("輸出"), tokens(list.reduce((a, r) => a + r.output, 0)), t("模型產生的 Token")],
+            [t("Token"), tokens(tok), report?.slot === "hour" ? t("過去 24 小時") : t("日均 {v}", { v: tokens(tok / days) })],
+            [t("請求"), req.toLocaleString(locale()), t("均 {v}/次", { v: tokens(req ? tok / req : 0) })],
+            [t("快取命中率"), inputSide ? pct(read / inputSide) : "—", ""],
+            [t("輸出"), tokens(list.reduce((a, r) => a + r.output, 0)), ""],
           ];
     kpisEl.innerHTML = items
       .map(
         ([l, v, s]) =>
-          `<div class="an-kpi"><span class="an-kpi-l">${esc(l)}</span><b class="an-kpi-v">${esc(v)}</b><span class="an-kpi-s" title="${esc(s)}">${esc(s)}</span></div>`,
+          `<div class="an-kpi"><span class="an-kpi-l">${esc(l)}</span><b class="an-kpi-v">${esc(v)}</b>${s ? `<span class="an-kpi-s" title="${esc(s)}">${esc(s)}</span>` : ""}</div>`,
       )
       .join("");
   }
@@ -271,7 +271,7 @@ export function createAnalyticsView(opts: AnalyticsViewOptions = {}): AnalyticsV
       metric === "cost" ? (hourly ? t("每小時費用") : t("每天費用")) : hourly ? t("每小時 Token") : t("每天 Token");
     const unpriced = (report?.models ?? []).filter((m) => !m.price && list.some((r) => r.model === m.model)).length;
     chartNoteEl.textContent = report?.backfilling
-      ? t("正在讀取較早的紀錄，數字會再增加")
+      ? t("補讀舊紀錄中…")
       : metric === "cost" && unpriced
         ? t("{n} 個未定價", { n: unpriced })
         : "";
@@ -391,7 +391,7 @@ export function createAnalyticsView(opts: AnalyticsViewOptions = {}): AnalyticsV
     const keys: (keyof Price)[] = ["input", "output", "cacheRead", "cacheWrite"];
     const num = (v: number | undefined) => (v == null ? "" : String(+v.toFixed(4)));
     pricesEl.innerHTML =
-      `<p class="an-prices-hint">${esc(t("每百萬 Token 的美元價格，費用照這裡估算"))}</p>` +
+      `<p class="an-prices-hint">${esc(t("USD / 1M tokens"))}</p>` +
       models
         .map((m) => {
           const p = m.price;
