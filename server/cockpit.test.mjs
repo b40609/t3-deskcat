@@ -276,6 +276,28 @@ test("launchOmniKitWorktree enforces snapshot allowlist, local directory existen
   }
 });
 
+test("launchOmniKitWorktree requires a usable thread receipt before reporting success", async () => {
+  const reader = { read: async () => ({ projects: [{ id: "Example", path: process.cwd(), local_available: true }] }) };
+  const launch = (data) => launchOmniKitWorktree({ projectId: "Example" }, {
+    reader,
+    launcher: { exe: "example", prefixArgs: [] },
+    run: async () => ({ ok: true, code: 0, data }),
+  });
+  for (const data of [null, {}, [], "queued successfully", { threadId: 23 }, { threadId: " " },
+    { ok: false, id: "th-old" }, { thread: {} }, { link: "t3://thread/th-old" }]) {
+    const res = await launch(data);
+    assert.equal(res.ok, false, JSON.stringify(data));
+    assert.equal(res.threadId, null);
+    assert.equal(res.openUrl, null);
+    assert.match(res.error, /T3/);
+  }
+  const id = "2543a152-ef6e-4a6a-8914-736b72dd699e";
+  assert.equal((await launch(`mcp:${id}`)).threadId, `mcp:${id}`);
+  for (const data of [id, { id }, { thread: { id } }, { thread: { threadId: id } }]) {
+    assert.equal((await launch(data)).threadId, id);
+  }
+});
+
 test("searchOmniKitMem and retireLegacyCockpitServer validate inputs, uninstall watchdog, and hand off collector", async () => {
   const dir = makeTmpDir();
   resetCockpitCliCachesForTest();

@@ -670,14 +670,23 @@ export async function launchOmniKitWorktree(
   }
 
   const payload = res.data;
-  const threadId =
-    (typeof payload === "object" && payload
-      ? payload.threadId || payload.id || payload.thread?.id
-      : typeof payload === "string"
-        ? payload.split(/\r?\n/)[0]?.trim()
-        : null) || null;
-  const rawLink = typeof payload === "object" && payload ? (payload.link || payload.url || payload.openUrl) : null;
-  const candidateUrl = rawLink || (threadId ? `t3://thread/${threadId}` : null);
+  // In text mode T3 prints an ID. A status line or a diagnostic is not a receipt.
+  const plainId = typeof payload === "string" && /^(?:(?:mcp:)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|mcp:launch:[0-9a-f]{64})$/i.test(payload.trim())
+    ? payload.trim() : null;
+  const id = payload?.threadId ?? payload?.thread?.threadId ?? payload?.thread?.id ?? payload?.id ?? plainId;
+  const threadId = typeof id === "string" && /^[\w][\w.:-]{0,255}$/.test(id.trim()) ? id.trim() : null;
+  if (!threadId || payload?.ok === false) {
+    return {
+      ok: false,
+      error: "T3 沒有回傳有效的成功回執。請先在 T3 核對工作是否已建立，以免重複派送。",
+      branch: branchName,
+      threadId: null,
+      openUrl: null,
+      raw: payload,
+    };
+  }
+  const rawLink = payload?.link || payload?.url || payload?.openUrl || payload?.thread?.link;
+  const candidateUrl = rawLink || `t3://thread/${threadId}`;
   return {
     ok: true,
     error: null,
