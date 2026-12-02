@@ -1,4 +1,4 @@
-import { call as invoke, subscribe } from "./bridge";
+import { call as invoke } from "./bridge";
 import { t } from "./i18n";
 
 /** Mirrors `getStatus()` in `server/auto-relay.mjs`. The web server never sends webhook URLs. */
@@ -33,8 +33,6 @@ export interface RelayStatus {
   lastThreadsSeen?: number;
   lastScanAt: string | null;
   lastError: string | null;
-  /** Bumped by every switch; a poll answer with an older rev predates the last switch. */
-  rev?: number;
   recentEvents?: RelayEvent[];
 }
 
@@ -88,9 +86,7 @@ function eventStatus(ev: RelayEvent): { text: string; cls: string } {
           ? t("沒有可換的帳號")
           : ev.reason === "switched_not_resumed"
             ? t("已換號，需手動續跑")
-            : ev.reason === "switched_to_manual"
-              ? t("已切手動，請自行換號")
-              : t("需要手動換號"),
+            : t("需要手動換號"),
         cls: "bad",
       };
     default:
@@ -172,21 +168,33 @@ export function renderRelay(root: HTMLElement, s: RelayStatus | null, error = ""
     </div>`;
 }
 
+const POLL_MS = 20_000;
+
 export async function setupRelay(root: HTMLElement) {
   let last: RelayStatus | null = null;
   let busy = false;
-  let rev = -1;
-  // A poll that left before a switch can land after it: its older rev gives it away.
-  const stale = (v: RelayStatus | null) => !!v && typeof v.rev === "number" && v.rev < rev;
+  // Bumped by every switch. A poll answer is painted only if no switch started since it was
+  // asked for: one that left before the switch would paint the old state back.
+  let epoch = 0;
   const paint = (v: RelayStatus | null, error = "") => {
-    if (v && typeof v.rev === "number") rev = Math.max(rev, v.rev);
     last = v;
     renderRelay(root, v, error);
+  };
+  const poll = async () => {
+    if (document.hidden || busy) return;
+    const asked = epoch;
+    try {
+      const v = await invoke<RelayStatus>("get_auto_relay_status");
+      if (v && asked === epoch && !busy) paint(v);
+    } catch {
+      /* keep the last view; the next poll tries again */
+    }
   };
   root.addEventListener("change", async (ev) => {
     const input = ev.target as HTMLInputElement;
     if (!input.classList.contains("rl-switch") || busy) return;
     busy = true;
+    epoch += 1;
     input.disabled = true;
     try {
       paint(await invoke<RelayStatus>("set_auto_relay_enabled", { enabled: input.checked }));
@@ -201,12 +209,15 @@ export async function setupRelay(root: HTMLElement) {
     writeCollapsed(!readCollapsed());
     renderRelay(root, last);
   });
-  await subscribe<RelayStatus>("auto-relay", (v) => !busy && !stale(v) && paint(v), { cmd: "get_auto_relay_status", everyMs: 20000 });
   try {
-    const first = await invoke<RelayStatus>("get_auto_relay_status");
-    if (!stale(first)) paint(first);
+    paint(await invoke<RelayStatus>("get_auto_relay_status"));
   } catch {
     // Builds without the relay monitor (the Tauri app) have no such command: keep the card hidden.
     paint(null);
+    return;
   }
+  window.setInterval(() => void poll(), POLL_MS);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) void poll();
+  });
 }

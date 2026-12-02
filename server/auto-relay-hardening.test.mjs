@@ -3,9 +3,12 @@
 // stale threads, deadline timing and the manual switch).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import {
   classifyRelayOutcome,
@@ -34,13 +37,13 @@ function mkAccount(iid, f5, wk) {
   };
 }
 
-function setup({ executors = ["codex", "agy"], cfg = {} } = {}) {
+function setup({ executors = ["codex", "agy"], cfg = {}, threadless = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "deskcat-relay-hard-"));
   writeFileSync(join(dir, "auto-relay.json"), JSON.stringify({
     enabled: true,
     maxFailureAgeMs: 900000,
     verifyAfterMs: 180000,
-    executors: executors.map((id) => ({ id, label: id, webhookUrl: HOOK(id) })),
+    executors: executors.map((id) => ({ id, label: id, webhookUrl: HOOK(id), ...(threadless ? {} : { threadId: `exec-${id}` }) })),
     allowedInstances: ["ag_a", "ag_b", "ag_c", "ag_d"],
     projects: ["C:\\dev\\ProjA"],
     ...cfg,
@@ -75,6 +78,11 @@ function runner(threads, hooks = {}) {
     }
     if (args[0] === "thread" && args[1] === "show") {
       const id = args[args.length - 1];
+      if (id.startsWith("exec-")) {
+        // An executor's own thread: idle unless the test says it is still working.
+        const busy = hooks.executorBusy?.(id.slice(5));
+        return { thread: { threadId: id, status: busy ? "running" : "completed", activeRunId: busy ? `run:${id}:9` : null }, messages: [], error: null };
+      }
       if (hooks.onShow) {
         const r = await hooks.onShow(id, args);
         if (r !== undefined) return r;
@@ -456,6 +464,320 @@ test("every switch bumps rev, so the panel can drop a poll answer older than the
     assert.equal(mon.getStatus().rev, 0);
     assert.equal(mon.setEnabled(false).rev, 1);
     assert.equal(mon.setEnabled(true).rev, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- second review round
+
+test("an executor still at work on its own thread is never overtaken; once idle, the next one takes over", async () => {
+  const dir = setup();
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5") };
+    let codexBusy = true;
+    const posted = [];
+    const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads, { executorBusy: (id) => id === "codex" && codexBusy }), fetchImpl: okFetch(posted), nowFn: () => now });
+    await mon.scanOnce();
+    now = T0 + 200_000;
+    await mon.scanOnce();
+    assert.equal(posted.length, 1);
+    assert.equal(readQueue(dir).pending[0].executorId, "codex");
+    codexBusy = false;
+    now = T0 + 220_000;
+    await mon.scanOnce();
+    assert.equal(posted.length, 2);
+    assert.equal(readQueue(dir).pending[0].executorId, "agy");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an executor without a known thread keeps its events until they time out", async () => {
+  const dir = setup({ threadless: true });
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5") };
+    const posted = [];
+    const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch(posted), nowFn: () => now });
+    await mon.scanOnce();
+    now = T0 + 400_000;
+    await mon.scanOnce();
+    assert.equal(posted.length, 1);
+    assert.equal(mon.getStatus().executors[0].threadKnown, false);
+    now = T0 + 1_300_000;
+    await mon.scanOnce();
+    assert.equal(posted.length, 1);
+    assert.equal(mon.getStatus().recentEvents[0].reason, "too_old");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a doorbell whose answer was lost keeps its executor; one that never connected falls through", async () => {
+  for (const [code, expectOwners] of [[undefined, ["codex"]], ["ECONNREFUSED", ["codex", "agy"]]]) {
+    const dir = setup();
+    try {
+      const threads = { "th-1": failed("run:th-1:5") };
+      const posted = [];
+      const fetchImpl = async (url, opts) => {
+        posted.push({ url, body: JSON.parse(opts.body) });
+        if (/secret-codex/.test(url)) {
+          throw Object.assign(new TypeError("fetch failed"), code ? { cause: { code } } : { name: "TimeoutError" });
+        }
+        return { ok: true, status: 202, text: async () => "ok" };
+      };
+      const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl, nowFn: () => T0 });
+      await mon.scanOnce();
+      assert.deepEqual(posted.map((p) => (/secret-codex/.test(p.url) ? "codex" : "agy")), expectOwners, `code=${code}`);
+      assert.equal(mon.getStatus().inFlight, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("an account a relay just landed on stays taken after a restart, even while the list lags", async () => {
+  const dir = setup();
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5") };
+    const posted = [];
+    await createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch(posted), nowFn: () => now }).scanOnce();
+    // The relay went through on ag_b, but the list still shows the failed run.
+    threads["th-1"] = { status: "running", latestRunId: "run:th-1:6", providerInstanceId: "ag_b", updatedAt: "2026-12-02T06:10:20Z", listOverride: failed("run:th-1:5") };
+    threads["th-2"] = failed("run:th-2:2", "ag_a", "2026-12-02T06:10:20Z");
+    now = T0 + 31_000;
+    const r = await createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch(posted), nowFn: () => now }).scanOnce();
+    assert.equal(r.dispatched.length, 1);
+    assert.equal(r.dispatched[0].to, "ag_c");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("on hand-off an event may keep its own target, even when that is the only account left", async () => {
+  const dir = setup({ cfg: { verifyAfterMs: 30_000 } });
+  try {
+    let now = T0;
+    writeFileSync(join(dir, "quota_v1.json"), JSON.stringify({ schemaVersion: 1, accounts: [mkAccount("ag_a", 0, 40), mkAccount("ag_b", 90, 80), mkAccount("ag_c", 0, 10)] }), "utf8");
+    const threads = { "th-1": failed("run:th-1:5") };
+    const posted = [];
+    const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch(posted), nowFn: () => now });
+    await mon.scanOnce();
+    now = T0 + 31_000;
+    await mon.scanOnce();
+    assert.equal(posted.length, 2);
+    assert.deepEqual(readQueue(dir).pending.map((e) => [e.executorId, e.to]), [["agy", "ag_b"]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a switch to manual before any doorbell rang leaves the failed run for auto mode to pick up later", async () => {
+  const dir = setup();
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5") };
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let entered = false;
+    const onShow = async (id, args) => {
+      if (!entered && args.includes("6")) {
+        entered = true;
+        await gate;
+      }
+      return undefined;
+    };
+    const posted = [];
+    const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads, { onShow }), fetchImpl: okFetch(posted), nowFn: () => now });
+    const scan = mon.scanOnce();
+    for (let i = 0; i < 50 && !entered; i += 1) await new Promise((r) => setTimeout(r, 5));
+    mon.setEnabled(false);
+    release();
+    await scan;
+    assert.equal(posted.length, 0);
+    assert.equal(Object.keys(readState(dir).dispatched).length, 0);
+    mon.setEnabled(true);
+    now = T0 + 20_000;
+    await mon.scanOnce();
+    assert.equal(posted.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a queue write that fails stops the scan before the doorbell, and the next scan rings it", async () => {
+  const dir = setup({ executors: ["codex"] });
+  const queuePath = join(dir, RELAY_QUEUE_FILE);
+  const rename = fs.renameSync;
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5") };
+    const posted = [];
+    // Let the scan's opening queue heal through, then fail the queue write that precedes the doorbell.
+    let renames = 0;
+    fs.renameSync = (from, to) => {
+      if (to === queuePath && ++renames === 2) throw new Error("simulated queue rename failure");
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+    const r1 = await createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch(posted), nowFn: () => now }).scanOnce();
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+    assert.match(String(r1.error), /simulated queue rename failure/);
+    assert.equal(posted.length, 0);
+    now = T0 + 20_000;
+    await createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch(posted), nowFn: () => now }).scanOnce();
+    assert.equal(posted.length, 1);
+    assert.equal(readQueue(dir).pending[0].executorId, "codex");
+  } finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the queue sheds events of executors no longer configured, even when the scan stops early", async () => {
+  const dir = setup({ executors: ["codex"] });
+  try {
+    const threads = { "th-1": failed("run:th-1:5") };
+    await createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch([]), nowFn: () => T0 }).scanOnce();
+    assert.equal(readQueue(dir).pending.length, 1);
+    const cfg = readJson(dir, "auto-relay.json");
+    cfg.executors = [];
+    writeFileSync(join(dir, "auto-relay.json"), JSON.stringify(cfg), "utf8");
+    const r = await createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch([]), nowFn: () => T0 + 20_000 }).scanOnce();
+    assert.equal(r.reason, "invalid_or_missing_webhook_url");
+    assert.deepEqual(readQueue(dir).pending, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("hundreds of refused failed runs are each rung once, never again", async () => {
+  const dir = setup({ executors: ["codex"] });
+  try {
+    let now = T0;
+    const threads = Object.fromEntries(Array.from({ length: 260 }, (_, i) => [`th-${i}`, failed(`run:th-${i}:1`)]));
+    let posts = 0;
+    const fetchImpl = async () => {
+      posts += 1;
+      now += 1;
+      return { ok: false, status: 503, text: async () => "" };
+    };
+    await createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl, nowFn: () => now }).scanOnce();
+    assert.equal(posts, 260);
+    now += 20_000;
+    await createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl, nowFn: () => now }).scanOnce();
+    assert.equal(posts, 260);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a fresh read that renames the thread to a review, or a snooze before hand-off, stops the relay", async () => {
+  const dir = setup();
+  try {
+    const threads = { "th-1": { ...failed("run:th-1:5"), title: "審查改動", listOverride: failed("run:th-1:5") } };
+    const posted = [];
+    await createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch(posted), nowFn: () => T0 }).scanOnce();
+    assert.equal(posted.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const dir2 = setup();
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5") };
+    const posted = [];
+    const mon = createAutoRelayMonitor({ configDir: dir2, home: dir2, t3Runner: runner(threads), fetchImpl: okFetch(posted), nowFn: () => now });
+    await mon.scanOnce();
+    threads["th-1"] = { ...failed("run:th-1:5"), snoozed: true };
+    now = T0 + 200_000;
+    await mon.scanOnce();
+    assert.equal(posted.length, 1);
+    assert.equal(mon.getStatus().recentEvents[0].status, "resolved");
+  } finally {
+    rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
+test("the in-flight limit ends a relay that still reads as failed, before any further hand-off", async () => {
+  const dir = setup({ cfg: { maxInFlightMs: 45_000, verifyAfterMs: 60_000 } });
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5") };
+    const posted = [];
+    const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl: okFetch(posted), nowFn: () => now });
+    await mon.scanOnce();
+    now = T0 + 46_000;
+    await mon.scanOnce();
+    assert.equal(mon.getStatus().inFlight, 0);
+    now = T0 + 61_000;
+    await mon.scanOnce();
+    assert.equal(posted.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an executor's time runs from the request, and limits are read after the thread read", async () => {
+  const dir = setup();
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5") };
+    const posted = [];
+    // The first doorbell's answer takes 14 s: the hand-off still comes 180 s after the request.
+    const fetchImpl = okFetch(posted, (url) => { if (/secret-codex/.test(url)) now += 14_000; });
+    const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl, nowFn: () => now });
+    await mon.scanOnce();
+    now = T0 + 180_001;
+    await mon.scanOnce();
+    assert.equal(posted.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const dir2 = setup({ cfg: { maxFailureAgeMs: 180_100 } });
+  try {
+    let now = T0;
+    const threads = { "th-1": failed("run:th-1:5", "ag_a", "2026-12-02T06:10:00Z") };
+    const posted = [];
+    let slowVerify = false;
+    const onShow = (id, args) => {
+      if (slowVerify && args.includes("0")) now += 5_000;
+      return undefined;
+    };
+    const mon = createAutoRelayMonitor({ configDir: dir2, home: dir2, t3Runner: runner(threads, { onShow }), fetchImpl: okFetch(posted), nowFn: () => now });
+    await mon.scanOnce();
+    now = T0 + 180_001;
+    slowVerify = true;
+    await mon.scanOnce();
+    assert.equal(posted.length, 1);
+  } finally {
+    rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
+test("adding an executor from the command line never undoes a switch made meanwhile", async () => {
+  const dir = setup();
+  try {
+    const mon = createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner({}), fetchImpl: okFetch([]), nowFn: () => T0 });
+    const child = spawn(process.execPath, [resolve("scripts/relay-executors.mjs"), "add", "extra", "Extra"], {
+      env: { ...process.env, DESKCAT_CONFIG_DIR: dir },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const exited = once(child, "exit");
+    // The command is waiting for its URL on stdin while the panel switches to manual.
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(mon.setEnabled(false).rev, 1);
+    child.stdin.end(HOOK("extra"));
+    assert.equal((await exited)[0], 0);
+    const cfg = readJson(dir, "auto-relay.json");
+    assert.equal(cfg.enabled, false);
+    assert.equal(cfg.rev, 1);
+    assert.deepEqual(cfg.executors.map((e) => e.id), ["codex", "agy", "extra"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

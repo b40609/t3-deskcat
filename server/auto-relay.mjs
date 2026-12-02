@@ -16,8 +16,12 @@ const DEFAULT_VERIFY_AFTER_MS = 180_000;
 const EARLY_CHECK_MS = 30_000;
 // An executor whose last relay failed goes to the back of the chain for this long.
 const DEFAULT_EXECUTOR_COOLDOWN_MS = 30 * 60 * 1000;
-const MAX_STATE_EVENTS = 250;
 const MAX_RECENT_EVENTS = 25;
+// A failed run stays marked as handled this long, so it is never relayed twice.
+const DEDUPE_KEEP_MS = 7 * 24 * 3600 * 1000;
+const MAX_DEDUPE_ENTRIES = 5000;
+// fetch errors raised before any byte left this machine: the executor certainly never saw the doorbell.
+const NEVER_CONNECTED_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
 
 /**
  * Webhook URLs carry their hook's secret, and an executor's error page could echo one back.
@@ -33,6 +37,8 @@ export function redactSecrets(text) {
  * The relay executors, in the order DeskCat tries them. Each one is a T3 webhook schedule
  * bound to its own thread; they should sit on different providers so one provider running
  * out of quota cannot stop the relay. A legacy single `webhookUrl` still works as one executor.
+ * `threadId` is the executor's own T3 thread: DeskCat hands an event on to the next executor
+ * only once that thread is idle, so without it an executor keeps its events until they time out.
  */
 export function normalizeExecutors(cfg) {
   const out = [];
@@ -50,6 +56,7 @@ export function normalizeExecutors(cfg) {
       id,
       label: typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : fallbackLabel,
       webhookUrl: url,
+      threadId: typeof raw.threadId === "string" && raw.threadId.trim() ? raw.threadId.trim() : null,
     });
   };
   const list = Array.isArray(cfg?.executors) ? cfg.executors : [];
@@ -122,6 +129,20 @@ export function classifyRelayOutcome(thread, event) {
     return targets.has(thread.providerInstanceId) ? "switching" : "resolved";
   }
   return "pending";
+}
+
+/**
+ * Whether a thread may still be relayed at all, checked on every fresh read: nothing a person
+ * paused, closed, branched off, renamed to a review or delegation, or is answering right now.
+ */
+export function stillRelayable(thread, { excludeTitleKeywords } = {}) {
+  if (!thread || typeof thread !== "object") return false;
+  if (thread.archived || thread.settled || thread.snoozed || thread.parentThreadId) return false;
+  if (Number(thread.pendingRequestCount || 0) > 0) return false;
+  if (Array.isArray(thread.pendingBackgroundTasks) && thread.pendingBackgroundTasks.length > 0) return false;
+  const title = typeof thread.title === "string" ? thread.title : "";
+  const keywords = Array.isArray(excludeTitleKeywords) ? excludeTitleKeywords : ["審查", "委派"];
+  return !keywords.some((kw) => kw && title.includes(kw));
 }
 
 export function isAllowedWebhookUrl(raw) {
@@ -375,7 +396,6 @@ export function createAutoRelayMonitor({
 
   let timer = null;
   let scanning = false;
-  const reservedTargets = new Map();
   let lastScanAt = null;
   let lastScanMs = null;
   let lastError = null;
@@ -414,43 +434,62 @@ export function createAutoRelayMonitor({
   }
 
   const iso = (ms) => new Date(ms).toISOString();
+  /** Milliseconds since an ISO time, read from the clock at the moment of asking. */
+  const since = (when) => {
+    const t = Date.parse(when || "");
+    return Number.isFinite(t) ? nowFn() - t : Infinity;
+  };
 
   /** Read straight from the config file, so a switch to manual stops the very next doorbell. */
   function isEnabledNow() {
     return loadConfig()?.enabled === true;
   }
 
-  /** Ring one executor's doorbell. Only the action and event id leave this machine. */
+  /**
+   * Ring one executor's doorbell. Only the action and event id leave this machine.
+   * A refusal the executor certainly never acted on (an HTTP error status, or no connection at
+   * all) is marked `definite`; a timeout or dropped connection may have reached it, so it is not.
+   */
   async function ringExecutor(executor, eventRecord) {
-    const resp = await fetchImpl(executor.webhookUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        action: "quota_relay",
-        eventId: eventRecord.eventId,
-        detectedAt: eventRecord.at,
-        attempt: Array.isArray(eventRecord.attempts) ? eventRecord.attempts.length : 1,
-      }),
-      signal: AbortSignal.timeout(15_000),
-    });
+    let resp;
+    try {
+      resp = await fetchImpl(executor.webhookUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "quota_relay",
+          eventId: eventRecord.eventId,
+          detectedAt: eventRecord.at,
+          attempt: Array.isArray(eventRecord.attempts) ? eventRecord.attempts.length : 1,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (err) {
+      const code = err?.cause?.code || err?.code || "";
+      throw Object.assign(new Error(`${redactSecrets(err?.message)}${code ? ` (${code})` : ""}`), {
+        definite: NEVER_CONNECTED_CODES.has(code),
+      });
+    }
     if (!resp.ok) {
       // The body is never kept: an error page can echo the hook URL back.
-      throw new Error(`HTTP ${resp.status}`);
+      throw Object.assign(new Error(`HTTP ${resp.status}`), { definite: true });
     }
   }
 
   /**
-   * Ring executors down the chain until one accepts the doorbell. Before each doorbell the event
+   * Ring executors down the chain until one takes the doorbell. Before each doorbell the event
    * is saved with that executor as its owner, so the queue already names it when it reads.
-   * Returns `{ taker }`, `{ taker: null }` once every executor has been tried, or
-   * `{ taker: null, aborted: true }` when auto-relay was switched off meanwhile.
+   * Returns `{ taker }` (with `uncertain` when the answer was lost on the way back),
+   * `{ taker: null }` once every executor refused, `{ expired: true }` past `notAfterMs`,
+   * or `{ aborted: true }` when auto-relay was switched off meanwhile.
    */
-  async function ringChain(st, executors, eventRecord, cfg) {
+  async function ringChain(st, executors, eventRecord, cfg, notAfterMs) {
     const cooldownMs = Number(cfg.executorCooldownMs) > 0 ? Number(cfg.executorCooldownMs) : DEFAULT_EXECUTOR_COOLDOWN_MS;
     const tried = (eventRecord.attempts || []).map((a) => a.executorId);
     for (;;) {
       const next = pickNextExecutor(executors, tried, st.executorHealth, nowFn(), cooldownMs);
-      if (!next) return { taker: null, aborted: false };
+      if (!next) return { taker: null };
+      if (Number.isFinite(notAfterMs) && nowFn() > notAfterMs) return { taker: null, expired: true };
       // Nothing between this check and the POST yields, so once the switch to manual has
       // returned, no further doorbell can ring.
       if (!isEnabledNow()) return { taker: null, aborted: true };
@@ -458,60 +497,84 @@ export function createAutoRelayMonitor({
       eventRecord.attempts = [...(eventRecord.attempts || []), attempt];
       eventRecord.executorId = next.id;
       eventRecord.executorLabel = next.label;
+      // The executor's time starts when its doorbell is sent.
       eventRecord.lastAttemptAt = attempt.at;
       saveState(st);
       try {
         await ringExecutor(next, eventRecord);
-        // The executor's time starts when its doorbell actually rang.
-        eventRecord.lastAttemptAt = iso(nowFn());
-        return { taker: next, aborted: false };
+        return { taker: next };
       } catch (err) {
-        tried.push(next.id);
         attempt.error = redactSecrets(err?.message).slice(0, 160);
+        if (!err?.definite) {
+          // The doorbell may have rung: the executor keeps the event, and the in-flight check
+          // decides later from the thread and the executor's own thread.
+          attempt.uncertain = true;
+          log(`auto-relay doorbell unconfirmed (${next.id}): ${attempt.error}`);
+          return { taker: next, uncertain: true };
+        }
+        tried.push(next.id);
         markExecutor(st, next.id, false, nowFn());
-        log(`auto-relay doorbell failed (${next.id}): ${attempt.error}`);
+        log(`auto-relay doorbell refused (${next.id}): ${attempt.error}`);
       }
     }
   }
 
-  /** Accounts other relays still in flight are headed to; `except` keeps an event's own target usable. */
-  function inFlightTargets(st, except = null) {
+  /**
+   * Accounts no new relay may take: where relays in flight are headed (`except` keeps an event's
+   * own target usable for its own hand-off) and where a relay just landed, until the thread list
+   * catches up. All of it comes from the state file, so it holds across restarts.
+   */
+  function takenTargets(st, cfg, except = null) {
+    const reserveMs = Number(cfg.reserveTargetMs) > 0 ? Number(cfg.reserveTargetMs) : DEFAULT_RESERVE_MS;
     const out = new Set();
     for (const e of st.recentEvents) {
-      if (e && e !== except && e.status === "dispatched" && typeof e.to === "string" && e.to) out.add(e.to);
+      if (!e || e === except) continue;
+      if (e.status === "dispatched" && typeof e.to === "string" && e.to) out.add(e.to);
+      if ((e.status === "relayed" || e.status === "resolved") && typeof e.resolvedInstance === "string" && e.resolvedInstance
+        && since(e.resolvedAt) < reserveMs) out.add(e.resolvedInstance);
     }
     return out;
   }
 
-  function giveUp(ev, reason, nowMs) {
+  /**
+   * Whether an executor is still at work: `true` while its own thread has a run going, `false`
+   * once that thread is idle, `null` when it cannot be known (no thread configured or unreadable).
+   */
+  async function executorBusy(executor) {
+    if (!executor?.threadId) return null;
+    try {
+      const d = await runT3(["thread", "show", "--messages", "0", "--json", executor.threadId]);
+      const t = d?.thread;
+      if (!t) return null;
+      return ACTIVE_STATUSES.has(t.status) || Boolean(t.activeRunId);
+    } catch (err) {
+      log(`auto-relay executor check error (${executor.id}): ${err.message}`);
+      return null;
+    }
+  }
+
+  function giveUp(ev, reason) {
     ev.status = "needs_manual";
-    ev.resolvedAt = iso(nowMs);
+    ev.resolvedAt = iso(nowFn());
     ev.reason = reason;
     log(`auto-relay gave up on ${ev.threadId}: ${reason}`);
   }
 
   /**
-   * Check every relay still in flight. An executor that did not move the thread on in time
-   * is marked failed and the next one in the chain is rung; with none left, or once the relay
-   * has waited too long to be confirmed, the event waits for a person.
+   * Check every relay still in flight. A relay moves on to the next executor only when the thread
+   * still sits on the failed run on the exhausted account, its executor had its full time, and
+   * that executor's own thread is idle (so nothing can still be moving the thread). Past the
+   * in-flight limit, whatever the thread reads, a person takes over.
    */
-  async function verifyInFlight(st, executors, cfg, accounts, busyInstances) {
+  async function verifyInFlight(st, executors, cfg, accounts, listBusy) {
     const verifyAfterMs = Number(cfg.verifyAfterMs) >= 30_000 ? Number(cfg.verifyAfterMs) : DEFAULT_VERIFY_AFTER_MS;
     const maxFailureAgeMs = Number(cfg.maxFailureAgeMs) > 0 ? Number(cfg.maxFailureAgeMs) : DEFAULT_MAX_FAILURE_AGE_MS;
-    // However the thread reads, nothing stays "in flight" past this.
     const maxInFlightMs = Number(cfg.maxInFlightMs) > 0 ? Number(cfg.maxInFlightMs) : maxFailureAgeMs + 2 * verifyAfterMs;
-    const changed = [];
+    const changed = new Set();
     for (const ev of st.recentEvents) {
       if (!ev || ev.status !== "dispatched") continue;
-      const nowMs = nowFn();
-      const lastAt = Date.parse(ev.lastAttemptAt || ev.at || "");
-      const elapsed = Number.isFinite(lastAt) ? nowMs - lastAt : Infinity;
-      const detectedAt = Date.parse(ev.at || "");
-      const age = Number.isFinite(detectedAt) ? nowMs - detectedAt : Infinity;
-      // Give the executor a moment to start; a finished relay is confirmed on the next tick,
-      // but only a relay still stuck after verifyAfterMs moves on to the next executor.
-      if (elapsed < EARLY_CHECK_MS) continue;
-      const due = elapsed >= verifyAfterMs;
+      // Give the executor a moment to start; a finished relay is confirmed on the next tick.
+      if (since(ev.lastAttemptAt || ev.at) < EARLY_CHECK_MS) continue;
 
       let detail = null;
       try {
@@ -519,58 +582,56 @@ export function createAutoRelayMonitor({
       } catch (err) {
         log(`auto-relay verify error (${ev.threadId}): ${err.message}`);
       }
-      if (!detail?.thread) {
-        // A thread DeskCat cannot read is never handed to another executor; past the limit a person takes over.
-        if (age > maxInFlightMs) {
-          giveUp(ev, "verify_failed", nowMs);
-          changed.push(ev);
-        }
-        continue;
-      }
-      const outcome = classifyRelayOutcome(detail.thread, ev);
+      const thread = detail?.thread || null;
+      let outcome = thread ? classifyRelayOutcome(thread, ev) : "unreadable";
+      // A thread that stopped qualifying (snoozed, renamed to a review, waiting on a request...) is left to people.
+      if (outcome === "pending" && !stillRelayable(thread, cfg)) outcome = "resolved";
       if (outcome === "relayed") {
         ev.status = "relayed";
-        ev.resolvedAt = iso(nowMs);
-        ev.resolvedInstance = detail.thread.providerInstanceId;
-        markExecutor(st, ev.executorId, true, nowMs);
-        changed.push(ev);
+        ev.resolvedAt = iso(nowFn());
+        ev.resolvedInstance = thread.providerInstanceId;
+        markExecutor(st, ev.executorId, true, nowFn());
+        changed.add(ev);
         log(`auto-relay verified ${ev.threadId}: now on ${ev.resolvedInstance} via ${ev.executorId}`);
         continue;
       }
       if (outcome === "resolved") {
         ev.status = "resolved";
-        ev.resolvedAt = iso(nowMs);
-        ev.resolvedInstance = detail.thread.providerInstanceId || null;
-        changed.push(ev);
+        ev.resolvedAt = iso(nowFn());
+        ev.resolvedInstance = thread?.providerInstanceId || null;
+        changed.add(ev);
         continue;
       }
-      if (outcome === "switching") {
-        // The executor already moved the thread; another executor must not move it again.
-        if (age > maxInFlightMs) {
-          giveUp(ev, "switched_not_resumed", nowMs);
-          changed.push(ev);
-        }
+      // Times are read after every await: a slow read never stretches a limit.
+      if (since(ev.at) > maxInFlightMs) {
+        giveUp(ev, outcome === "switching" ? "switched_not_resumed" : outcome === "unreadable" ? "verify_failed" : "too_old");
+        changed.add(ev);
         continue;
       }
+      // Unreadable, or already moved to the target by an executor: never moved again.
+      if (outcome !== "pending") continue;
+      if (since(ev.lastAttemptAt || ev.at) < verifyAfterMs) continue;
+      if (since(ev.at) > maxFailureAgeMs) {
+        giveUp(ev, "too_old");
+        changed.add(ev);
+        continue;
+      }
+      // Never move the thread out from under an executor that may still be working on it.
+      const owner = executors.find((x) => x.id === ev.executorId);
+      if ((await executorBusy(owner)) !== false) continue;
+      if (since(ev.at) > maxFailureAgeMs) continue; // the limit is enforced on the next tick
 
-      if (!due) continue;
-
-      // Still on the failed run and the exhausted account: this executor did not get it done.
-      markExecutor(st, ev.executorId, false, nowMs);
-      changed.push(ev);
-      if (age > maxFailureAgeMs) {
-        giveUp(ev, "too_old", nowMs);
-        continue;
-      }
+      markExecutor(st, ev.executorId, false, nowFn());
+      changed.add(ev);
       const target = pickBestRelayTarget({
         accounts,
         allowedInstances: cfg.allowedInstances,
         sourceInstanceId: ev.from,
-        busyInstances: new Set([...busyInstances, ...inFlightTargets(st, ev)]),
-        nowSec: Math.floor(nowMs / 1000),
+        busyInstances: new Set([...listBusy, ...takenTargets(st, cfg, ev)]),
+        nowSec: Math.floor(nowFn() / 1000),
       });
       if (!target) {
-        giveUp(ev, "no_target", nowMs);
+        giveUp(ev, "no_target");
         continue;
       }
       if (ev.to && ev.to !== target.instanceId) {
@@ -578,34 +639,42 @@ export function createAutoRelayMonitor({
       }
       ev.to = target.instanceId;
       ev.quotaSummary = `target=${target.instanceId} (5h ${target.fiveHourPct}%, wk ${target.weeklyPct}%, eff ${target.effectivePct}%)`;
-      const { taker, aborted } = await ringChain(st, executors, ev, cfg);
-      if (taker) {
-        reservedTargets.set(target.instanceId, nowFn() + (Number(cfg.reserveTargetMs) || DEFAULT_RESERVE_MS));
-        log(`auto-relay retry ${ev.threadId}: next executor ${taker.id} -> ${ev.to}`);
-      } else {
-        giveUp(ev, aborted ? "switched_to_manual" : "executors_exhausted", nowFn());
+      const detectedMs = Date.parse(ev.at || "");
+      const r = await ringChain(st, executors, ev, cfg, detectedMs + Math.min(maxFailureAgeMs, maxInFlightMs));
+      if (r.taker) {
+        log(`auto-relay retry ${ev.threadId}: next executor ${r.taker.id} -> ${ev.to}`);
+      } else if (!r.aborted) {
+        // Switched to manual meanwhile: nothing rang, and the relay waits as it was.
+        giveUp(ev, r.expired ? "too_old" : "executors_exhausted");
       }
     }
-    return changed;
+    return [...changed];
   }
 
   /**
-   * Rewrite the queue from the state. Runs on every save and once per scan, so a queue left
-   * behind by an interrupted save heals within one tick. With auto-relay off the queue is empty.
+   * Rewrite the queue from the state: only relays in flight, owned by an executor still
+   * configured, and nothing at all in manual mode. Runs on every save and at the start and end
+   * of every scan, so a queue an interrupted save left behind heals within one tick.
    */
-  function syncQueue(st, enabled) {
-    const next = buildRelayQueue(enabled ? st.recentEvents : [], nowFn());
+  function syncQueue(st) {
+    const cfg = loadConfig();
+    const ids = new Set(normalizeExecutors(cfg).map((x) => x.id));
+    const events = cfg?.enabled === true ? st.recentEvents.filter((e) => e && ids.has(e.executorId)) : [];
+    const next = buildRelayQueue(events, nowFn());
     const cur = readJsonSafe(queuePath, null);
     if (cur && JSON.stringify(cur.pending) === JSON.stringify(next.pending)) return;
     writeJsonAtomic(queuePath, next);
   }
 
   function saveState(st) {
-    const entries = Object.entries(st.dispatched || {});
-    if (entries.length > MAX_STATE_EVENTS) {
+    // A failed run stays marked as handled for a week, never just because others came after it.
+    const keepAfter = nowFn() - DEDUPE_KEEP_MS;
+    let entries = Object.entries(st.dispatched || {}).filter(([, ts]) => Number(ts) >= keepAfter);
+    if (entries.length > MAX_DEDUPE_ENTRIES) {
       entries.sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0));
-      st.dispatched = Object.fromEntries(entries.slice(0, MAX_STATE_EVENTS));
+      entries = entries.slice(0, MAX_DEDUPE_ENTRIES);
     }
+    st.dispatched = Object.fromEntries(entries);
     if (Array.isArray(st.recentEvents) && st.recentEvents.length > MAX_RECENT_EVENTS) {
       // Relays still in flight are never trimmed away; only finished ones make room.
       const inFlight = st.recentEvents.filter((e) => e && e.status === "dispatched").length;
@@ -619,8 +688,10 @@ export function createAutoRelayMonitor({
         return false;
       });
     }
+    // Queue first: if the state write then fails, the scan stops before any doorbell, and the
+    // next scan rebuilds the queue from the state that did persist.
+    syncQueue(st);
     writeJsonAtomic(statePath, st);
-    syncQueue(st, isEnabledNow());
   }
 
   function getAccounts() {
@@ -632,21 +703,15 @@ export function createAutoRelayMonitor({
     return Array.isArray(doc?.accounts) ? doc.accounts : [];
   }
 
-  function pruneReservations(nowMs) {
-    for (const [iid, exp] of reservedTargets.entries()) {
-      if (exp <= nowMs) reservedTargets.delete(iid);
-    }
-  }
-
   async function scanOnce() {
     if (scanning) return { skipped: true, reason: "already_scanning" };
     scanning = true;
     const t0 = nowFn();
     try {
+      // Every scan starts by healing the queue, also when it stops right below.
+      syncQueue(loadState());
       const cfg = loadConfig();
       if (!cfg || cfg.enabled !== true) {
-        // Manual mode: executors must find nothing to act on.
-        syncQueue(loadState(), false);
         return { skipped: true, reason: "disabled" };
       }
       const executors = normalizeExecutors(cfg);
@@ -662,10 +727,7 @@ export function createAutoRelayMonitor({
       }
 
       const nowMs = nowFn();
-      const nowSec = Math.floor(nowMs / 1000);
-      pruneReservations(nowMs);
-
-      const busyInstances = new Set(reservedTargets.keys());
+      const listBusy = new Set();
       const failedCandidates = [];
       const seenThreadIds = new Set();
       const maxFailureAgeMs = Number(cfg.maxFailureAgeMs) > 0 ? Number(cfg.maxFailureAgeMs) : DEFAULT_MAX_FAILURE_AGE_MS;
@@ -698,7 +760,7 @@ export function createAutoRelayMonitor({
           if (!th || typeof th.threadId !== "string" || seenThreadIds.has(th.threadId)) continue;
           seenThreadIds.add(th.threadId);
           if (ACTIVE_STATUSES.has(th.status) && typeof th.providerInstanceId === "string" && th.providerInstanceId) {
-            busyInstances.add(th.providerInstanceId);
+            listBusy.add(th.providerInstanceId);
           }
           if (evaluateFailedCandidate(th, {
             allowedInstances: cfg.allowedInstances,
@@ -720,7 +782,7 @@ export function createAutoRelayMonitor({
       let tickError = null;
 
       // Relays already in flight first: confirm them, or hand them to the next executor.
-      const verified = await verifyInFlight(st, executors, cfg, accounts, busyInstances);
+      const verified = await verifyInFlight(st, executors, cfg, accounts, listBusy);
       if (verified.length > 0) saveState(st);
 
       for (const cand of failedCandidates) {
@@ -739,21 +801,20 @@ export function createAutoRelayMonitor({
         const fresh = detail?.thread;
         if (!fresh || fresh.status !== "failed") continue;
         if (fresh.latestRunId !== cand.latestRunId) continue;
-        if (fresh.archived || fresh.settled || fresh.snoozed || fresh.parentThreadId) continue;
-        if (Number(fresh.pendingRequestCount || 0) > 0) continue;
-        if (Array.isArray(fresh.pendingBackgroundTasks) && fresh.pendingBackgroundTasks.length > 0) continue;
+        if (!stillRelayable(fresh, cfg)) continue;
         if (fresh.providerInstanceId && fresh.providerInstanceId !== cand.providerInstanceId) continue;
         if (fresh.model && fresh.model !== cand.model) continue;
         if (!isQuotaExhaustedError(detail.error)) continue;
         if (hasRelaySinceLastUserTurn(detail.messages)) continue;
+        const failedMs = Date.parse(fresh.updatedAt || cand.updatedAt || "");
+        if (Number.isFinite(failedMs) && nowFn() - failedMs > maxFailureAgeMs) continue;
 
         const target = pickBestRelayTarget({
           accounts,
           allowedInstances: cfg.allowedInstances,
           sourceInstanceId: cand.providerInstanceId,
-          // Accounts that relays still in flight are headed to stay taken until those relays finish.
-          busyInstances: new Set([...busyInstances, ...inFlightTargets(st)]),
-          nowSec,
+          busyInstances: new Set([...listBusy, ...takenTargets(st, cfg)]),
+          nowSec: Math.floor(nowFn() / 1000),
         });
         if (!target) {
           log(`auto-relay no available target for ${cand.threadId} (from ${cand.providerInstanceId})`);
@@ -782,25 +843,33 @@ export function createAutoRelayMonitor({
         // never ring for the same failed run again; the in-flight check picks it up instead.
         st.dispatched[eventId] = detectedMs;
         st.recentEvents.unshift(eventRecord);
-        const { taker, aborted } = await ringChain(st, executors, eventRecord, cfg);
-        if (!taker) {
-          const lastErr = [...eventRecord.attempts].reverse().find((a) => a.error)?.error || "no executor accepted";
-          giveUp(eventRecord, aborted ? "switched_to_manual" : "doorbell_failed", nowFn());
+        const r = await ringChain(st, executors, eventRecord, cfg, (Number.isFinite(failedMs) ? failedMs : detectedMs) + maxFailureAgeMs);
+        if (r.aborted) {
+          // Switched to manual before any executor took it: as if never seen, so auto mode picks
+          // the run up again once switched back on.
+          const idx = st.recentEvents.indexOf(eventRecord);
+          if (idx >= 0) st.recentEvents.splice(idx, 1);
+          delete st.dispatched[eventId];
           saveState(st);
-          if (!aborted) {
+          break;
+        }
+        if (!r.taker) {
+          const lastErr = [...eventRecord.attempts].reverse().find((a) => a.error)?.error || "no executor accepted";
+          giveUp(eventRecord, r.expired ? "too_old" : "doorbell_failed");
+          saveState(st);
+          if (!r.expired) {
             tickError = `webhook_post_failed: ${lastErr}`;
             log(`auto-relay webhook error (${cand.threadId}): ${lastErr}`);
           }
           continue;
         }
         saveState(st);
-        reservedTargets.set(target.instanceId, nowFn() + (Number(cfg.reserveTargetMs) || DEFAULT_RESERVE_MS));
         dispatchedNow.push(eventRecord);
-        log(`auto-relay dispatched ${cand.threadId}: ${cand.providerInstanceId} -> ${target.instanceId} (${cand.model}) via ${taker.id}`);
+        log(`auto-relay dispatched ${cand.threadId}: ${cand.providerInstanceId} -> ${target.instanceId} (${cand.model}) via ${r.taker.id}`);
       }
 
       // Heal a queue an interrupted save left behind.
-      syncQueue(st, isEnabledNow());
+      syncQueue(st);
 
       lastScanAt = new Date(nowMs).toISOString();
       lastScanMs = Math.max(0, nowFn() - t0);
@@ -842,6 +911,8 @@ export function createAutoRelayMonitor({
         return {
           id: ex.id,
           label: ex.label,
+          // Without its thread DeskCat cannot tell when the executor is done, so it never hands its events on.
+          threadKnown: Boolean(ex.threadId),
           lastOkAt: lastOkAt ? new Date(lastOkAt).toISOString() : null,
           lastFailAt: lastFailAt ? new Date(lastFailAt).toISOString() : null,
           fails: Number(h.fails) || 0,
@@ -874,7 +945,7 @@ export function createAutoRelayMonitor({
     const next = { ...cfg, enabled: Boolean(enabled), rev: (Number(cfg.rev) || 0) + 1 };
     writeJsonAtomic(configPath, next);
     // Switching to manual empties the queue at once: an executor whose doorbell already rang finds nothing.
-    syncQueue(loadState(), next.enabled);
+    syncQueue(loadState());
     log(`auto-relay toggled: enabled=${next.enabled}`);
     return getStatus();
   }

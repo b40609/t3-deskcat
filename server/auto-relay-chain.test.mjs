@@ -76,7 +76,8 @@ function chainFixture(dir, { executors, threadState }) {
     enabled: true,
     maxFailureAgeMs: 900000,
     verifyAfterMs: 180000,
-    executors,
+    // Each executor's own thread: idle in these fixtures, so a silent executor can be handed on.
+    executors: executors.map((ex) => ({ threadId: `exec-${ex.id}`, ...ex })),
     allowedInstances: ["ag_a", "ag_b", "ag_c"],
     projects: ["C:\\dev\\ProjA"],
   }), "utf8");
@@ -106,6 +107,9 @@ function chainFixture(dir, { executors, threadState }) {
         pendingBackgroundTasks: [],
         updatedAt: threadState.updatedAt,
       }];
+    }
+    if (args[0] === "thread" && args[1] === "show" && String(args[args.length - 1]).startsWith("exec-")) {
+      return { thread: { threadId: args[args.length - 1], status: "completed", activeRunId: null }, messages: [], error: null };
     }
     if (args[0] === "thread" && args[1] === "show") {
       return {
