@@ -28,7 +28,7 @@ import {
   readLocalCodexQuota,
 } from "./providers.mjs";
 import { setPriceOverrides, UsageLedger } from "./usage.mjs";
-import { readAntigravityObservation, historicalAntigravityQuota } from "./agy-observation.mjs";
+import { readAntigravityObservation, historicalAntigravityQuota, observationConfigDir } from "./agy-observation.mjs";
 import { createAgyConnect } from "./agy-connect.mjs";
 import { createAutoRelayMonitor } from "./auto-relay.mjs";
 import { getWarRoom, refreshWarRoom, safeOpenUrl } from "./warroom.mjs";
@@ -46,7 +46,7 @@ function currentBuildId() {
 }
 const ICON_PATH = join(REPO_ROOT, "src-tauri", "icons", "touch-icon.png");
 const FALLBACK_MOBILE_HTML = join(REPO_ROOT, "src-tauri", "src", "mobile.html");
-const CONFIG_DIR = join(process.env.APPDATA ?? join(homedir(), ".config"), "t3-deskcat");
+const CONFIG_DIR = observationConfigDir();
 const SETTINGS_PATH = join(CONFIG_DIR, "settings.json");
 const CACHE_PATH = join(CONFIG_DIR, "quota_cache.json");
 const HISTORY_PATH = join(CONFIG_DIR, "history.json");

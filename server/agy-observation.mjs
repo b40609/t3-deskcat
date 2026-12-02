@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { AG_MAX_CACHE_AGE_SECS, parseT3UsageWindows } from "./providers.mjs";
+
+export function observationConfigDir(env = process.env, home = homedir()) {
+  return join(env.APPDATA ?? join(home, ".config"), "t3-deskcat");
+}
 
 export function observationPath(configDir, accountId) {
   const match = /^ag:([a-zA-Z0-9_-]{1,120})$/.exec(accountId);
@@ -8,25 +13,42 @@ export function observationPath(configDir, accountId) {
   return join(configDir, "agy-observations", `agy-${match[1]}.json`);
 }
 
-export function statusLineObservation(payload, expectedEmail, now = new Date()) {
+export function observationBindingPath(path) {
+  return path.replace(/\.json$/, ".binding.json");
+}
+
+export function statusLineObservation(payload, expectedEmail, now = new Date(), previous = null) {
   if (payload?.product !== "antigravity" || typeof payload.email !== "string" ||
       payload.email.trim().toLowerCase() !== expectedEmail.trim().toLowerCase()) return null;
   const windows = [];
-  let incomplete = false;
+  const missing = new Set();
   for (const [id, window] of Object.entries(payload.quota ?? {})) {
     if (!/^(?:gemini(?:-[a-z0-9]+)*|3p)-(?:5h|weekly)$/.test(id)) continue;
     const remaining = window?.remaining_fraction;
     if (window?.disabled) continue;
     if (typeof remaining !== "number" || !(remaining >= 0 && remaining <= 1)) {
       // Some CLI payloads omit a numeric percentage. Keep it unknown, including at reset.
-      incomplete = true;
+      missing.add(id);
       continue;
     }
     const reset = typeof window.reset_time === "string" ? Date.parse(window.reset_time) : NaN;
     windows.push({ id, usedPercent: 100 * (1 - remaining), ...(Number.isFinite(reset) ? { resetsAt: new Date(reset).toISOString() } : {}) });
   }
-  if (!windows.length && !incomplete) return null;
-  return { usageLimits: { checkedAt: now.toISOString(), windows, ...(incomplete ? { incomplete } : {}) } };
+  if (!windows.length && !missing.size) return null;
+  const hasNumericReading = windows.length > 0;
+  if (missing.size && Array.isArray(previous?.windows)) {
+    for (const window of previous.windows) {
+      if (missing.has(window?.id) && Number.isFinite(window.usedPercent)) {
+        const { id, usedPercent, resetsAt } = window;
+        windows.push({ id, usedPercent, ...(typeof resetsAt === "string" ? { resetsAt } : {}) });
+      }
+    }
+  }
+  // An entirely missing reading does not renew the timestamp of retained values.
+  const checkedAt = !hasNumericReading && windows.length && Number.isFinite(Date.parse(previous?.checkedAt))
+    ? previous.checkedAt
+    : now.toISOString();
+  return { usageLimits: { checkedAt, windows, ...(missing.size ? { incomplete: true } : {}) } };
 }
 
 export function readAntigravityObservation(configDir, id, name, now) {

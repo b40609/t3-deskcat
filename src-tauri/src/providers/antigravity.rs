@@ -19,7 +19,7 @@ use crate::models::{AccountQuota, ProviderKind, QuotaWindow};
 use crate::providers::FetchOutcome;
 use chrono::Utc;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Epoch-zero (`1970-01-01T00:00:00Z`) and pre-2000 values are sentinel timestamps for full pools.
 const MIN_VALID_RESET_TS: i64 = 946_684_800; // 2000-01-01T00:00:00Z
@@ -67,13 +67,28 @@ pub(crate) fn cache_has_fresh_limits(cache_path: &Path, now: i64) -> bool {
 
 /// Read the local snapshot emitted by the official interactive CLI status line only.
 pub(crate) fn read_observation(id: &str, name: &str, now: i64) -> Option<AccountQuota> {
+    let config_dir = dirs::config_dir()?.join("t3-deskcat");
+    let path = observation_path(&config_dir, id)?;
+    read_t3_observation(&path, id, name, now)
+}
+
+pub(crate) fn observation_path(config_dir: &Path, id: &str) -> Option<PathBuf> {
     let slug = id.strip_prefix("ag:")?;
-    if slug.is_empty() || slug.len() > 120 ||
-        !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+    if slug.is_empty()
+        || slug.len() > 120
+        || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
         return None;
     }
-    let path = dirs::config_dir()?.join("t3-deskcat").join("agy-observations").join(format!("agy-{slug}.json"));
-    read_t3_observation(&path, id, name, now)
+    let lower = slug.to_ascii_lowercase();
+    if matches!(lower.as_str(), "con" | "prn" | "aux" | "nul")
+        || (lower.len() == 4
+            && (lower.starts_with("com") || lower.starts_with("lpt"))
+            && lower.as_bytes()[3].is_ascii_digit())
+    {
+        return None;
+    }
+    Some(config_dir.join("agy-observations").join(format!("agy-{slug}.json")))
 }
 
 pub(crate) fn read_t3_observation(path: &Path, id: &str, name: &str, now: i64) -> Option<AccountQuota> {

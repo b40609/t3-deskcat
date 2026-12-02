@@ -1,11 +1,23 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { historicalAntigravityQuota, observationPath, readAntigravityObservation, statusLineObservation } from "./agy-observation.mjs";
+import { clearAgyProfileLogin, profileHomeForAccount } from "./antigravity-cli.mjs";
+
+function runHook(root, id, email, quota) {
+  const script = fileURLToPath(new URL("../scripts/agy-quota-statusline.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [script], {
+    encoding: "utf8",
+    env: { ...process.env, DESKCAT_AGY_OBSERVATION_ID: id, DESKCAT_AGY_OBSERVATION_EMAIL: "", DESKCAT_AGY_OBSERVATION_DIR: root },
+    input: JSON.stringify({ product: "antigravity", email, quota }),
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+}
 
 test("status line only exports official numeric quota for the bound account", async () => {
   const now = new Date("2026-11-30T00:00:00Z");
@@ -42,15 +54,8 @@ test("the official hook binds the profile and retains its quota across incomplet
   const root = await mkdtemp(join(tmpdir(), "deskcat-observation-hook-"));
   const id = "ag:test_profile";
   const path = observationPath(root, id);
-  const script = fileURLToPath(new URL("../scripts/agy-quota-statusline.mjs", import.meta.url));
   function run(email, quota) {
-    const result = spawnSync(process.execPath, [script], {
-      encoding: "utf8",
-      env: { ...process.env, DESKCAT_AGY_OBSERVATION_ID: id, DESKCAT_AGY_OBSERVATION_EMAIL: "", DESKCAT_AGY_OBSERVATION_DIR: root },
-      input: JSON.stringify({ product: "antigravity", email, quota }),
-    });
-    assert.equal(result.status, 0, result.stderr);
-    return result.stdout;
+    return runHook(root, id, email, quota);
   }
   run("first@example.test", { "gemini-5h": { remaining_fraction: 0 } });
   const first = JSON.parse(await readFile(path, "utf8"));
@@ -67,4 +72,66 @@ test("the official hook binds the profile and retains its quota across incomplet
   assert.doesNotMatch(JSON.stringify(current), /example\.test/);
   const binding = JSON.parse(await readFile(path.replace(/\.json$/, ".binding.json"), "utf8"));
   assert.match(binding.sha256, /^[a-f0-9]{64}$/);
+});
+
+test("clearing a profile removes its observation and allows a different Google account to bind", async () => {
+  const home = await mkdtemp(join(tmpdir(), "deskcat-observation-clear-"));
+  const env = { APPDATA: home, XDG_CONFIG_HOME: home };
+  const root = join(home, "t3-deskcat");
+  const id = "ag:test_profile";
+  const profile = profileHomeForAccount(id, env, home);
+  const path = observationPath(root, id);
+  const binding = path.replace(/\.json$/, ".binding.json");
+  await mkdir(profile, { recursive: true });
+  runHook(root, id, "first@example.test", { "gemini-5h": { remaining_fraction: 0.5 } });
+  const originalBinding = await readFile(binding, "utf8");
+  const otherId = "ag:other_profile";
+  runHook(root, otherId, "other@example.test", { "gemini-5h": { remaining_fraction: 1 } });
+  const read = (account) => readAntigravityObservation(root, account, "Sample", Date.now() / 1000);
+  assert.equal(read(id).effectiveRemaining, 50);
+
+  assert.deepEqual(clearAgyProfileLogin(id, env, home), { cleared: true });
+  await assert.rejects(readFile(path), { code: "ENOENT" });
+  await assert.rejects(readFile(binding), { code: "ENOENT" });
+  await assert.rejects(stat(profile), { code: "ENOENT" });
+  assert.equal(read(id), null);
+  assert.equal(read(otherId).effectiveRemaining, 100);
+  await mkdir(profile, { recursive: true });
+
+  assert.equal(runHook(root, id, "second@example.test", { "gemini-5h": { remaining_fraction: 0.2 } }), "");
+  assert.notEqual(await readFile(binding, "utf8"), originalBinding);
+  assert.equal(read(id).effectiveRemaining, 20);
+  assert.equal(read(id).status, "ok");
+});
+
+test("successive partial payloads update numeric windows and retain only missing windows", async () => {
+  const root = await mkdtemp(join(tmpdir(), "deskcat-observation-partial-"));
+  const id = "ag:test_profile";
+  const file = observationPath(root, id);
+  const read = async () => JSON.parse(await readFile(file, "utf8")).usageLimits;
+  const run = (quota) => runHook(root, id, "first@example.test", quota);
+  run({
+    "gemini-5h": { remaining_fraction: 0.5 },
+    "gemini-weekly": { remaining_fraction: 0.8, reset_time: "2099-01-01T00:00:00Z" },
+    "3p-5h": { remaining_fraction: 0.5 },
+    "3p-weekly": { remaining_fraction: 0.5 },
+  });
+  let previous = await read();
+  const weekly = previous.windows.find(({ id }) => id === "gemini-weekly");
+  for (const [remaining, used] of [[0.2, 80], [0, 100]]) {
+    // Backdate the previous observation to make checkedAt advancement deterministic.
+    const old = "2026-01-01T00:00:00.000Z";
+    await writeFile(file, JSON.stringify({ usageLimits: { ...previous, checkedAt: old } }));
+    run({
+      "gemini-5h": { remaining_fraction: remaining },
+      "gemini-weekly": { remaining_amount: 12, reset_time: "2099-02-01T00:00:00Z" },
+      "3p-5h": { disabled: true },
+    });
+    const current = await read();
+    assert.deepEqual(current.windows, [{ id: "gemini-5h", usedPercent: used }, weekly]);
+    assert.ok(Date.parse(current.checkedAt) > Date.parse(old));
+    assert.equal(current.incomplete, true);
+    assert.equal(readAntigravityObservation(root, id, "Sample", Date.now() / 1000).status, "stale");
+    previous = current;
+  }
 });
