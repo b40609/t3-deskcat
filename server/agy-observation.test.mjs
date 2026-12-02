@@ -44,10 +44,11 @@ test("status line only exports official numeric quota for the bound account", as
   const afterReset = Math.floor(Date.parse("2026-11-30T03:00:00Z") / 1000);
   assert.equal(readAntigravityObservation(root, "ag:antigravity_sample", "Sample", now.valueOf() / 1000).status, "stale");
   const quota = readAntigravityObservation(root, "ag:antigravity_sample", "Sample", afterReset);
-  assert.equal(quota.primaryWindows[0].remainingPercent, 28);
+  assert.equal(quota.primaryWindows[0].remainingPercent, 100);
+  assert.equal(quota.primaryWindows[0].resetAt, null);
   assert.equal(quota.extraWindows[0].remainingPercent, 0);
   assert.equal(quota.status, "stale");
-  assert.equal(historicalAntigravityQuota(quota, "Renamed").updatedAt, now.valueOf() / 1000);
+  assert.equal(historicalAntigravityQuota(quota, "Renamed", afterReset).updatedAt, now.valueOf() / 1000);
 });
 
 test("the official hook binds the profile and retains its quota across incomplete and mismatched payloads", async () => {
@@ -162,7 +163,7 @@ test("successive partial payloads update numeric windows and retain only missing
   }
 });
 
-test("regression: cached Antigravity view across a reset stays history, never a guessed 100%", () => {
+test("cached Antigravity view rolls over passed reset to 100% and marks >24h observations stale", () => {
   const observedAt = Date.parse("2026-12-01T00:00:00Z") / 1000;
   const reset5h = observedAt + 3600;
   const cached = {
@@ -172,12 +173,12 @@ test("regression: cached Antigravity view across a reset stays history, never a 
   };
   assert.equal(antigravityCachedView(cached, observedAt + 60), cached, "fresh view untouched");
   const after = antigravityCachedView(cached, reset5h + 60);
-  assert.equal(after.status, "stale");
-  assert.equal(after.error, "顯示上次記錄的額度");
+  assert.equal(after.status, "ok");
+  assert.equal(after.error, null);
   assert.equal(after.updatedAt, observedAt);
   assert.equal(after.quotaSource, "agy_statusline");
-  assert.deepEqual(after.primaryWindows.map((w) => [w.remainingPercent, w.resetAt]), [[20, reset5h], [70, observedAt + 5 * 86400]]);
-  assert.equal(after.effectiveRemaining, 20);
+  assert.deepEqual(after.primaryWindows.map((w) => [w.remainingPercent, w.resetAt]), [[100, null], [70, observedAt + 5 * 86400]]);
+  assert.equal(after.effectiveRemaining, 70);
   const aged = antigravityCachedView({ ...cached, primaryWindows: [cached.primaryWindows[1]] }, observedAt + 2 * 86400);
   assert.equal(aged.status, "stale", "older than a day = history");
   const idle = antigravityCachedView({ ...cached, status: "idle", error: "x" }, reset5h + 60);

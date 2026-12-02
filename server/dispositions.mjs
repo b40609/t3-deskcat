@@ -13,6 +13,7 @@ import { dirname } from "node:path";
 
 export const ACTION_TOKEN_HEADER = "x-deskcat-action-token";
 export const ACTION_SCOPE = "set_omnikit_disposition";
+export const QUOTA_REFRESH_SCOPE = "refresh_official_agy_quota";
 export const DISPOSITION_STATES = Object.freeze({ claim: "已認領", follow_up: "待跟進" });
 export const DISPOSITION_EFFECT =
   "只記在 DeskCat 指揮台的處置紀錄（桌機與手機同步顯示）；不改 T3 對話狀態、不改 NOW.md、不派工。";
@@ -97,7 +98,7 @@ export class DispositionStore {
     const nowMs = this.now();
     const doc = {
       token_sha256: sha256(token),
-      scope: [ACTION_SCOPE],
+      scope: [ACTION_SCOPE, QUOTA_REFRESH_SCOPE],
       created_at: new Date(nowMs).toISOString(),
       expires_at: new Date(nowMs + PAIRING_TTL_MS).toISOString(),
       expires_at_ms: nowMs + PAIRING_TTL_MS,
@@ -135,6 +136,24 @@ export class DispositionStore {
   canWrite({ isLoopback, headers }) {
     if (isLoopback) return true;
     return this.tokenAllows(headerValue(headers, ACTION_TOKEN_HEADER));
+  }
+
+  /** True when the caller may trigger official Antigravity quota refresh (loopback or paired phone). */
+  canRefreshQuota({ isLoopback, headers }) {
+    if (isLoopback) return true;
+    const token = headerValue(headers, ACTION_TOKEN_HEADER);
+    return this.tokenAllows(token, QUOTA_REFRESH_SCOPE) || this.tokenAllows(token, ACTION_SCOPE);
+  }
+
+  /** Returns the actor label or throws 403 for official Antigravity quota refresh. */
+  authorizeQuotaRefresh({ isLoopback, headers }) {
+    if (isLoopback) return "desktop";
+    const token = headerValue(headers, ACTION_TOKEN_HEADER);
+    if (!token) throw httpError("未配對：手機查詢官方額度要先在桌機產生配對連結", 403);
+    if (!this.tokenAllows(token, QUOTA_REFRESH_SCOPE) && !this.tokenAllows(token, ACTION_SCOPE)) {
+      throw httpError("配對無效或已過期：請在桌機重新產生配對連結", 403);
+    }
+    return "phone";
   }
 
   // ---------------------------------------------------------------- read / write

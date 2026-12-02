@@ -43,7 +43,7 @@ export function postHostMessage(msg: Record<string, unknown>): boolean {
 
 const ACTION_TOKEN_KEY = "deskcat.mobileActionToken";
 
-/** Desktop-issued pairing token that unlocks only the cockpit disposition write from a phone. */
+/** Desktop-issued pairing token that unlocks authorized mobile actions (dispositions & official quota refresh). */
 export function getActionToken(): string {
   try {
     return window.localStorage.getItem(ACTION_TOKEN_KEY) || "";
@@ -57,6 +57,15 @@ export function setActionToken(token: string | null): void {
     if (token) window.localStorage.setItem(ACTION_TOKEN_KEY, token);
     else window.localStorage.removeItem(ACTION_TOKEN_KEY);
   } catch {}
+}
+
+/** Captures `#pair=<token>` from the URL hash, persists it, and scrubs the hash from history. */
+export function capturePairingFromHash(): boolean {
+  const m = /(?:^|[#&])pair=([A-Za-z0-9_-]{32,128})/.exec(window.location.hash);
+  if (!m) return false;
+  setActionToken(m[1]);
+  history.replaceState(null, "", window.location.pathname + window.location.search);
+  return true;
 }
 
 export class RemoteError extends Error {
@@ -98,7 +107,16 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     return { ok: true } as T;
   }
   const headers: Record<string, string> = { "Content-Type": "application/json", "X-DeskCat-Invoke": "1" };
-  if (cmd.includes("disposition")) {
+  if (
+    cmd.includes("disposition") ||
+    cmd === "get_snapshot" ||
+    cmd === "refresh_now" ||
+    cmd === "rescan_accounts" ||
+    cmd === "update_settings" ||
+    cmd === "clear_custom_images" ||
+    cmd === "refresh_official_agy_quota" ||
+    cmd === "logout_agy_profile"
+  ) {
     const token = getActionToken();
     if (token) headers["X-DeskCat-Action-Token"] = token;
   }

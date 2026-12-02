@@ -285,11 +285,10 @@ export function pickT3UsageLimits(doc) {
 /**
  * Converts T3 `usageLimits.windows` into DeskCat quota windows.
  * `gemini-5h`/`gemini-weekly` -> primary `5h`/`Wk`; `3p-*` -> extra `3P 5h`/`3P Wk`;
- * any `*argon*` weekly -> extra `Argon Wk`. Values are observations: a window whose `resetsAt`
- * already passed keeps its recorded value and reset time (callers mark it stale / pending update);
- * it is never turned into a guessed 100%.
+ * any `*argon*` weekly -> extra `Argon Wk`. Any window whose `resetsAt` already passed
+ * has reset to 100% (`resetAt: null`).
  */
-export function parseT3UsageWindows(windows) {
+export function parseT3UsageWindows(windows, now = nowSec()) {
   let gemini5h = null;
   let geminiWk = null;
   const extras = [];
@@ -301,9 +300,13 @@ export function parseT3UsageWindows(windows) {
     const isWeekly = wid.endsWith("-weekly");
     const is5h = wid.endsWith("-5h");
     if (!isWeekly && !is5h) continue;
-    const remaining = Math.min(100, Math.max(0, Math.round(100 - used)));
+    let remaining = Math.min(100, Math.max(0, Math.round(100 - used)));
     let resetAt = parseRfc3339(typeof w.resetsAt === "string" ? w.resetsAt : null);
     if (resetAt != null && resetAt < AG_MIN_VALID_RESET_TS) resetAt = null;
+    if (resetAt != null && resetAt <= now) {
+      remaining = 100;
+      resetAt = null;
+    }
     const winTag = isWeekly ? "Wk" : "5h";
     if (wid.includes("argon")) {
       if (isWeekly) extras.push({ id: wid, label: "Argon Wk", remainingPercent: remaining, resetAt });
@@ -326,8 +329,7 @@ export function parseT3UsageWindows(windows) {
 
 /**
  * Builds an AccountQuota from a parsed T3 cache document (pure; used by tests too).
- * Always observation semantics: values keep their source time (`updatedAt` = `checkedAt`);
- * older than a day or past a window reset -> `stale` (history / pending update), never 100%.
+ * Windows past `resetsAt` roll over to 100%; caches older than a day become `stale` history.
  */
 export function buildT3CacheQuota(id, name, doc, now = nowSec()) {
   const lim = pickT3UsageLimits(doc);
@@ -335,12 +337,11 @@ export function buildT3CacheQuota(id, name, doc, now = nowSec()) {
     errorAccount(id, "antigravity", name, now, "idle", detail ? `${AG_NO_CACHE_MSG}：${detail}` : AG_NO_CACHE_MSG);
   if (!lim) return idle(null);
   const checkedAt = parseRfc3339(lim.checkedAt);
-  const { primary, extras } = parseT3UsageWindows(lim.windows);
+  const { primary, extras } = parseT3UsageWindows(lim.windows, now);
   if (!primary.length && !extras.length) return idle(lim.unavailableMsg);
   // No (or future) observation time: the numbers cannot be dated, so they are not shown.
   if (checkedAt == null || checkedAt > now + 60) return idle(lim.unavailableMsg);
-  const stale = now - checkedAt > AG_MAX_CACHE_AGE_SECS ||
-    [...primary, ...extras].some((window) => window.resetAt != null && window.resetAt <= now);
+  const stale = now - checkedAt > AG_MAX_CACHE_AGE_SECS;
   const basis = primary.length ? primary : extras;
   return {
     id,

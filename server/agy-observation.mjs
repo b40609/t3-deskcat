@@ -79,11 +79,10 @@ function readObservation(configDir, id, name, now, manual) {
     const { usageLimits } = JSON.parse(readFileSync(path, "utf8"));
     const updatedAt = Date.parse(usageLimits?.checkedAt) / 1000;
     if (!Number.isFinite(updatedAt) || updatedAt > now + 60) return null;
-    const { primary, extras } = parseT3UsageWindows(usageLimits.windows);
+    const { primary, extras } = parseT3UsageWindows(usageLimits.windows, now);
     const windows = [...primary, ...extras];
     if (!windows.length) return null;
-    const stale = usageLimits.incomplete === true || now - updatedAt > AG_MAX_CACHE_AGE_SECS ||
-      windows.some((window) => window.resetAt != null && window.resetAt <= now);
+    const stale = usageLimits.incomplete === true || now - updatedAt > AG_MAX_CACHE_AGE_SECS;
     return {
       id, name, provider: "antigravity", plan: null,
       effectiveRemaining: Math.min(...(primary.length ? primary : extras).map((window) => window.remainingPercent)),
@@ -102,24 +101,43 @@ export function readAntigravityObservation(configDir, id, name, now) {
   return passive;
 }
 
-export function historicalAntigravityQuota(quota, name) {
-  if (!quota?.primaryWindows?.length && !quota?.extraWindows?.length) return null;
-  return { ...quota, name, status: "stale", error: "顯示上次記錄的額度", quotaSource: quota.quotaSource ?? "deskcat_history" };
+function rolloverQuotaWindows(quota, now) {
+  let changed = false;
+  const rollover = (list) =>
+    (list ?? []).map((w) => {
+      if (w.resetAt != null && w.resetAt <= now) {
+        changed = true;
+        return { ...w, remainingPercent: 100, resetAt: null };
+      }
+      return w;
+    });
+  const primaryWindows = rollover(quota.primaryWindows);
+  const extraWindows = rollover(quota.extraWindows);
+  if (!changed) return quota;
+  const basis = primaryWindows.length ? primaryWindows : extraWindows;
+  const plain = basis.filter((w) => !w.label?.includes(" "));
+  const pool = plain.length ? plain : basis;
+  const effectiveRemaining = pool.length ? Math.min(...pool.map((w) => w.remainingPercent)) : quota.effectiveRemaining;
+  return { ...quota, primaryWindows, extraWindows, effectiveRemaining };
 }
 
-/** True when an Antigravity observation is older than a day or any window already passed its reset. */
+export function historicalAntigravityQuota(quota, name, now = Math.floor(Date.now() / 1000)) {
+  if (!quota?.primaryWindows?.length && !quota?.extraWindows?.length) return null;
+  const rolled = rolloverQuotaWindows(quota, now);
+  return { ...rolled, name, status: "stale", error: "顯示上次記錄的額度", quotaSource: rolled.quotaSource ?? "deskcat_history" };
+}
+
+/** True when an Antigravity observation is older than a day. */
 export function antigravityOutdated(quota, now) {
-  const windows = [...(quota?.primaryWindows ?? []), ...(quota?.extraWindows ?? [])];
-  return now - (quota?.updatedAt ?? 0) > AG_MAX_CACHE_AGE_SECS ||
-    windows.some((window) => window.resetAt != null && window.resetAt <= now);
+  return now - (quota?.updatedAt ?? 0) > AG_MAX_CACHE_AGE_SECS;
 }
 
 /**
- * Cached-view rule for Antigravity (replaces the generic "passed reset -> 100%" rule):
- * values, reset times, source and observation time stay as recorded; an outdated "ok" view
- * becomes "stale" so every window reads as history / pending update.
+ * Cached-view rule for Antigravity: any window past its reset rolls back to 100% (`resetAt: null`);
+ * an observation older than a day becomes `stale` history.
  */
 export function antigravityCachedView(quota, now) {
-  if (quota.status !== "ok" || !antigravityOutdated(quota, now)) return quota;
-  return { ...quota, status: "stale", error: "顯示上次記錄的額度" };
+  const rolled = rolloverQuotaWindows(quota, now);
+  if (rolled.status !== "ok" || !antigravityOutdated(rolled, now)) return rolled;
+  return { ...rolled, status: "stale", error: "顯示上次記錄的額度" };
 }

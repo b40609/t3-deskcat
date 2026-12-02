@@ -1,6 +1,6 @@
 import { mainWindows, normalizeStrategy } from "./focus";
 import { applyI18n, LANGUAGES, locale, setLang, t, weekday } from "./i18n";
-import { call as invoke, hasWebViewHost, isDesktop, isRemote, isTauri, postHostMessage, subscribe } from "./bridge";
+import { call as invoke, capturePairingFromHash, hasWebViewHost, isDesktop, isRemote, isTauri, postHostMessage, subscribe } from "./bridge";
 import { createAnalyticsView } from "./analyticsView";
 import { providerBadgeLabel } from "./modelFormat";
 import { normalizePetTheme } from "./themeRenderer";
@@ -123,6 +123,7 @@ const accSettingsEl = $("acc-settings");
 const selAccountSort = $<HTMLSelectElement>("sel-account-sort");
 const inpAccountGroup = $<HTMLInputElement>("inp-account-group");
 const accountSortHint = $("account-sort-hint");
+const selAgyRefreshInterval = $<HTMLSelectElement>("sel-agy-refresh-interval");
 const secIgnoredAccounts = $("sec-ignored-accounts");
 const ignoredAccountsList = $("ignored-accounts-list");
 const inpNotifyReset = $<HTMLInputElement>("inp-notify-reset");
@@ -191,6 +192,7 @@ const fallbackSettings: AppSettings = {
   hotkey: "Ctrl+Alt+Q",
   compactAccounts: false,
   claudeMinIntervalSecs: 90,
+  agyActiveRefreshSecs: 180,
   showForecast: true,
   showUsageStats: false,
   trayStyle: "number",
@@ -559,26 +561,35 @@ function elapsedPercent(label: string, resetAt: number | null): number | null {
 }
 
 /**
- * Antigravity windows are observations, not live quota: a window past its reset is "pending update"
- * (its old number is not shown as current), and every window of an outdated (stale) account is history.
- * Other providers keep their own rules (undefined).
+ * Any window past its reset time has rolled back to 100%.
+ * On an outdated (>24h) Antigravity account, un-reset windows keep a "history" observation badge.
  */
-type WindowObs = "pending" | "history";
+type WindowObs = "history";
 type ShownWindow = { label: string; remainingPercent: number; resetAt: number | null; obs?: WindowObs };
 
-function antigravityWindowObs(acc: AccountQuota, w: { resetAt: number | null }): WindowObs | undefined {
-  if (acc.provider !== "antigravity") return undefined;
-  if (w.resetAt != null && w.resetAt <= Date.now() / 1000) return "pending";
-  return acc.status === "ok" ? undefined : "history";
+function resolvePassedReset<T extends { remainingPercent: number; resetAt: number | null }>(
+  w: T,
+  now = Date.now() / 1000,
+): T {
+  if (w.resetAt != null && w.resetAt <= now) {
+    return { ...w, remainingPercent: 100, resetAt: null };
+  }
+  return w;
 }
 
-/** Tooltip for an observed window; "" when the window is live. */
+function antigravityWindowObs(acc: AccountQuota, w: { remainingPercent: number; resetAt: number | null }): WindowObs | undefined {
+  if (acc.provider !== "antigravity") return undefined;
+  if (acc.status === "ok") return undefined;
+  // A window that has already reset to 100% is full green, never muted as stale history.
+  if (w.remainingPercent >= 100 && w.resetAt == null) return undefined;
+  return "history";
+}
+
+/** Tooltip for an observed history window; "" when the window is live. */
 function obsTitle(w: ShownWindow, showUsed: boolean, value: number): string {
   if (!w.obs) return "";
   const last = showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value });
-  return w.obs === "pending"
-    ? t("已過重置時間，待更新 · 上次記錄 {v}", { v: last })
-    : t("歷史觀測，非即時額度 · {v}", { v: last });
+  return t("歷史觀測，非即時額度 · {v}", { v: last });
 }
 
 function quotaSourceLabel(src: string | undefined): string {
@@ -589,10 +600,10 @@ function quotaSourceLabel(src: string | undefined): string {
   return "";
 }
 
-/** False when every 0% Antigravity window already passed its reset (pending update, not "used up"). */
+/** False when every 0% window already passed its reset (rolled over to 100%). */
 function depletionStillObserved(acc: AccountQuota): boolean {
-  if (acc.provider !== "antigravity") return true;
-  return acc.primaryWindows.some((w) => w.remainingPercent <= 0 && antigravityWindowObs(acc, w) !== "pending");
+  const now = Date.now() / 1000;
+  return acc.primaryWindows.some((w) => resolvePassedReset(w, now).remainingPercent <= 0);
 }
 
 /** Header tag + tooltip for a stale account (Antigravity: history with source and observation time). */
@@ -619,10 +630,10 @@ function renderWindow(
   const remaining = Math.max(0, Math.min(100, w.remainingPercent));
   const value = showUsed ? 100 - remaining : remaining;
   const tone = w.obs ? "hist" : remaining <= 0 || locked ? "out" : getTone(remaining, accId);
-  const reset = w.obs === "pending" ? t("已過重置") : formatResetAt(w.resetAt);
+  const reset = formatResetAt(w.resetAt);
   const elapsed = w.obs ? null : elapsedPercent(w.label, w.resetAt);
-  const shownVal = w.obs === "pending" ? t("待更新") : `${value}%`;
-  const barWidth = w.obs === "pending" ? 0 : value;
+  const shownVal = `${value}%`;
+  const barWidth = value;
   const obsTip = obsTitle(w, showUsed, value);
   // The tick sits where the fill would be if usage kept pace with time,
   // shown only when usage runs ahead of elapsed time and away from 0/100 extremes.
@@ -861,14 +872,18 @@ function renderLocalUsageBody(
 // ------------------------------------------------------------------ rendering
 
 function pickWindows(acc: AccountQuota, showExtra: boolean): ShownWindow[] {
+  const now = Date.now() / 1000;
   const shown = (w: ShownWindow): ShownWindow => {
-    const obs = antigravityWindowObs(acc, w);
-    return obs ? { ...w, obs } : w;
+    const resolved = resolvePassedReset(w, now);
+    const obs = antigravityWindowObs(acc, resolved);
+    return obs ? { ...resolved, obs } : resolved;
   };
-  let wins: ShownWindow[] = [...acc.primaryWindows, ...(showExtra ? acc.extraWindows : [])];
+  let wins: ShownWindow[] = [...acc.primaryWindows, ...(showExtra ? acc.extraWindows : [])].map((w) =>
+    resolvePassedReset(w, now),
+  );
   if (cfg().compactAccounts) {
     // One tightest limit per account (from 5h/weekly main windows; ties keep the shorter window).
-    const { short, long } = mainWindows(acc);
+    const { short, long } = mainWindows({ ...acc, primaryWindows: wins });
     const main = [short, long].filter((w): w is NonNullable<typeof w> => !!w);
     const candidates = main.length ? main : wins;
     if (candidates.length) {
@@ -965,7 +980,7 @@ function renderDenseWindow(
   // Used up (or locked out by a depleted longer window): grey instead of bright green/amber.
   // Observed Antigravity windows (history / pending update) are muted, never shown as live.
   const tone = w.obs ? "hist" : remaining <= 0 || locked ? "out" : getTone(remaining, accId);
-  const reset = w.obs === "pending" ? t("已過重置") : formatResetShort(w.resetAt);
+  const reset = formatResetShort(w.resetAt);
   const elapsed = w.obs ? null : elapsedPercent(w.label, w.resetAt);
   const ahead = !locked && elapsed != null && remaining > 0 && remaining < 100 && 100 - remaining > elapsed;
   const pacePos = elapsed == null ? -1 : showUsed ? elapsed : 100 - elapsed;
@@ -976,17 +991,14 @@ function renderDenseWindow(
   const valTitle =
     obsTitle(w, showUsed, value) ||
     (showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value })) + (locked ? ` · ${t("每週用完")}` : "");
-  const valHtml =
-    w.obs === "pending"
-      ? escapeHtml(t("待更新"))
-      : `${w.obs === "history" ? `<span class="d-wobs">${escapeHtml(t("歷史"))}</span>` : ""}${value}<span class="d-wunit">%</span>`;
+  const valHtml = `${w.obs === "history" ? `<span class="d-wobs">${escapeHtml(t("歷史"))}</span>` : ""}${value}<span class="d-wunit">%</span>`;
   return `
     <div class="d-cell${w.obs ? ` obs-${w.obs}` : ""}">
       <div class="d-wline">
         <span class="d-wleft"><span class="d-wname">${escapeHtml(windowName(w.label, provider, true))}</span>${reset ? `<span class="d-wreset">· ${escapeHtml(reset)}</span>` : ""}</span>
         <span class="d-wval ${tone === "good" ? "" : tone}" title="${escapeHtml(valTitle)}">${valHtml}</span>
       </div>
-      <div class="bar d-bar"><span class="${tone === "good" ? "" : tone}" style="width:${w.obs === "pending" ? 0 : value}%"></span>${pace}</div>
+      <div class="bar d-bar"><span class="${tone === "good" ? "" : tone}" style="width:${value}%"></span>${pace}</div>
     </div>`;
 }
 
@@ -1072,10 +1084,10 @@ function depletedLongerWindow(
   acc: AccountQuota,
   wins: AccountQuota["primaryWindows"],
 ): AccountQuota["primaryWindows"][number] | null {
-  const pool = wins.length ? wins : acc.primaryWindows;
+  const now = Date.now() / 1000;
+  const pool = (wins.length ? wins : acc.primaryWindows).map((w) => resolvePassedReset(w, now));
   const hit = pool
-    // A depleted Antigravity window that already passed its reset no longer locks anything.
-    .filter((w) => w.remainingPercent <= 0 && windowPriorityRank(w.label) <= 1 && antigravityWindowObs(acc, w) !== "pending")
+    .filter((w) => w.remainingPercent <= 0 && windowPriorityRank(w.label) <= 1)
     .sort((a, b) => windowPriorityRank(a.label) - windowPriorityRank(b.label))[0];
   return hit ?? null;
 }
@@ -1091,8 +1103,9 @@ function isLockedByLonger(
 
 /** Neutral pill naming which quota window hit 0% (prioritizes longer bottleneck: Mo > Wk > 5h). */
 function exhaustedChip(acc: AccountQuota, wins: AccountQuota["primaryWindows"]): string {
-  const pool = wins.length ? wins : acc.primaryWindows;
-  const zeros = pool.filter((w) => w.remainingPercent <= 0 && antigravityWindowObs(acc, w) !== "pending");
+  const now = Date.now() / 1000;
+  const pool = (wins.length ? wins : acc.primaryWindows).map((w) => resolvePassedReset(w, now));
+  const zeros = pool.filter((w) => w.remainingPercent <= 0);
   zeros.sort((a, b) => windowPriorityRank(a.label) - windowPriorityRank(b.label));
   const hit = zeros[0];
   const label = hit
@@ -1188,8 +1201,8 @@ function renderIosRing(
   const vb = large ? 42 : 38;
   const cx = vb / 2;
   const circ = +(2 * Math.PI * r).toFixed(2);
-  const offset = +(circ * (1 - (w.obs === "pending" ? 0 : value) / 100)).toFixed(2);
-  const reset = w.obs === "pending" ? "" : formatResetShort(w.resetAt);
+  const offset = +(circ * (1 - value / 100)).toFixed(2);
+  const reset = formatResetShort(w.resetAt);
   const valTitle = w.obs
     ? `${windowName(w.label, provider, true)} · ${obsTitle(w, showUsed, value)}`
     : `${windowName(w.label, provider, true)} · ${showUsed ? t("用 {p}%", { p: value }) : t("剩 {p}%", { p: value })}${reset ? ` · ${reset}` : ""}${locked ? ` · ${t("每週用完")}` : ""}`;
@@ -1200,7 +1213,7 @@ function renderIosRing(
         <circle class="rv ${tone}" cx="${cx}" cy="${cx}" r="${r}" stroke-dasharray="${circ}" stroke-dashoffset="${offset}" />
       </svg>
       <span class="ios-rtxt">
-        <span class="ios-rnum ${tone === "good" ? "" : tone}">${w.obs === "pending" ? "—" : value}</span>
+        <span class="ios-rnum ${tone === "good" ? "" : tone}">${value}</span>
         <span class="ios-rlbl">${escapeHtml(ringShortLabel(w.label))}</span>
       </span>
     </div>`;
@@ -1243,13 +1256,9 @@ function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNam
   } else if (isCooldown) {
     subHtml = `<span class="ios-sub warn">${escapeHtml(acc.error ?? t("查詢受限，稍後重試"))}</span>`;
   } else {
-    const resetShort = wins[0]?.obs === "pending"
-      ? t("已過重置，待更新")
-      : wins[0]?.resetAt
+    const resetShort = wins[0]?.resetAt
       ? formatResetShort(wins[0].resetAt)
-      : wins[1]?.obs === "pending"
-        ? `${windowName(wins[1].label, acc.provider, true)} · ${t("待更新")}`
-        : wins[1]?.resetAt
+      : wins[1]?.resetAt
         ? `${windowName(wins[1].label, acc.provider, true)} · ${formatResetShort(wins[1].resetAt)}`
         : "";
     const statusParts: string[] = [];
@@ -1371,7 +1380,7 @@ function renderGlassAccountCard(
     const mainRem = Math.max(0, Math.min(100, mainW.remainingPercent));
     const mainVal = showUsed ? 100 - mainRem : mainRem;
     const mainTone = mainW.obs ? "hist" : mainRem <= 0 ? "out" : getTone(mainRem, acc.id);
-    const mainReset = mainW.obs === "pending" ? t("已過重置") : formatResetShort(mainW.resetAt);
+    const mainReset = formatResetShort(mainW.resetAt);
     const mainElapsed = mainW.obs ? null : elapsedPercent(mainW.label, mainW.resetAt);
     const mainAhead = mainElapsed != null && mainRem > 0 && mainRem < 100 && 100 - mainRem > mainElapsed;
     const mainPacePos = mainElapsed == null ? -1 : showUsed ? mainElapsed : 100 - mainElapsed;
@@ -1382,15 +1391,13 @@ function renderGlassAccountCard(
     const mainTitle = obsTitle(mainW, showUsed, mainVal) || (showUsed ? t("用 {p}%", { p: mainVal }) : t("剩 {p}%", { p: mainVal }));
     const mainWinLabel = windowName(mainW.label, acc.provider, true);
     const mainWinText =
-      mainW.obs === "pending"
-        ? t("{win}待更新", { win: mainWinLabel })
-        : mainW.obs === "history"
-          ? t("{win}歷史", { win: mainWinLabel })
-          : mainRem <= 0
-        ? t("{win}用完", { win: mainWinLabel })
-        : showUsed
-          ? t("{win}已用", { win: mainWinLabel })
-          : t("{win}剩餘", { win: mainWinLabel });
+      mainW.obs === "history"
+        ? t("{win}歷史", { win: mainWinLabel })
+        : mainRem <= 0
+          ? t("{win}用完", { win: mainWinLabel })
+          : showUsed
+            ? t("{win}已用", { win: mainWinLabel })
+            : t("{win}剩餘", { win: mainWinLabel });
 
     const subRows = orderedWins
       .slice(1)
@@ -1399,7 +1406,7 @@ function renderGlassAccountCard(
         const val = showUsed ? 100 - rem : rem;
         const locked = isLockedByLonger(w, longerDepleted);
         const tone = w.obs ? "hist" : rem <= 0 || locked ? "out" : getTone(rem, acc.id);
-        const rst = w.obs === "pending" ? t("已過重置") : formatResetShort(w.resetAt);
+        const rst = formatResetShort(w.resetAt);
         const wTitle =
           obsTitle(w, showUsed, val) ||
           (showUsed ? t("用 {p}%", { p: val }) : t("剩 {p}%", { p: val })) + (locked ? ` · ${t("每週用完")}` : "");
@@ -1407,22 +1414,22 @@ function renderGlassAccountCard(
           <div class="g-sub-win">
             <div class="g-sub-line">
               <span class="g-sub-lbl">${escapeHtml(windowName(w.label, acc.provider, true))}${rst ? ` · ${escapeHtml(rst)}` : ""}</span>
-              <span class="g-sub-val ${tone === "good" ? "" : tone}" title="${escapeHtml(wTitle)}">${w.obs === "pending" ? escapeHtml(t("待更新")) : `${w.obs === "history" ? `${escapeHtml(t("歷史"))} ` : ""}${val}%`}</span>
+              <span class="g-sub-val ${tone === "good" ? "" : tone}" title="${escapeHtml(wTitle)}">${w.obs === "history" ? `${escapeHtml(t("歷史"))} ` : ""}${val}%</span>
             </div>
-            <div class="bar g-sub-bar"><span class="${tone === "good" ? "" : tone}" style="width:${w.obs === "pending" ? 0 : val}%"></span></div>
+            <div class="bar g-sub-bar"><span class="${tone === "good" ? "" : tone}" style="width:${val}%"></span></div>
           </div>`;
       })
       .join("");
 
     bodyHtml = `
       <div class="g-main-metric">
-        <span class="g-big-pct ${mainTone}" title="${escapeHtml(mainTitle)}">${mainW.obs === "pending" ? "—" : `${mainVal}<small>%</small>`}</span>
+        <span class="g-big-pct ${mainTone}" title="${escapeHtml(mainTitle)}">${mainVal}<small>%</small></span>
         <span class="g-main-meta">
           <span class="g-main-win">${escapeHtml(mainWinText)}</span>
           ${mainReset ? `<span class="g-main-reset${mainTone === "bad" ? " bad" : ""}">${escapeHtml(mainReset)}</span>` : ""}
         </span>
       </div>
-      <div class="bar g-main-bar"><span class="${mainTone === "good" ? "" : mainTone}" style="width:${mainW.obs === "pending" ? 0 : mainVal}%"></span>${mainPace}</div>
+      <div class="bar g-main-bar"><span class="${mainTone === "good" ? "" : mainTone}" style="width:${mainVal}%"></span>${mainPace}</div>
       ${subRows ? `<div class="g-sub-wins">${subRows}</div>` : ""}`;
   }
 
@@ -1839,6 +1846,17 @@ function syncSettingsForm(s: AppSettings) {
   if (document.activeElement !== selAccountSort) selAccountSort.value = accSort;
   inpAccountGroup.checked = accGrouped;
   accountSortHint.textContent = accountSortHintText(accSort as AccountSortMode, accGrouped);
+  if (document.activeElement !== selAgyRefreshInterval) {
+    const rawInterval = s.agyActiveRefreshSecs ?? 180;
+    const valStr = String(rawInterval);
+    if (!Array.from(selAgyRefreshInterval.options).some((o) => o.value === valStr)) {
+      const opt = document.createElement("option");
+      opt.value = valStr;
+      opt.textContent = rawInterval % 60 === 0 ? `${rawInterval / 60} min` : `${rawInterval}s`;
+      selAgyRefreshInterval.appendChild(opt);
+    }
+    selAgyRefreshInterval.value = valStr;
+  }
   if (currentSnapshot) renderAccountSettings(currentSnapshot.accounts);
   renderIgnoredAccounts();
 
@@ -2115,16 +2133,18 @@ function closeCtxMenu() {
 function openCtxMenu(accId: string, clientX: number, clientY: number) {
   ctxAccId = accId;
   const acc = currentSnapshot?.accounts.find((a) => a.id === accId);
-  const isAg = !isRemote && acc?.provider === "antigravity" && accId.startsWith("ag:");
+  const isAgAccount = acc?.provider === "antigravity" && accId.startsWith("ag:");
+  const isAgDesktop = !isRemote && isAgAccount;
+  const canRefreshAgy = !isTauri && (!isRemote || Boolean(currentSnapshot?.canRefreshOfficialAgy));
   const hasProfile = Boolean(currentSnapshot?.agyProfileSignedIn?.[accId]);
   const loginItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-login"]');
   const viewItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-view"]');
-  viewItem?.classList.toggle("hidden", !(isAg && hasProfile && !isTauri && !acc.t3Disabled));
-  accCtxMenu.querySelector('[data-ctx="agy-refresh"]')?.classList.toggle("hidden", !(isAg && hasProfile && !isTauri && !acc.t3Disabled));
+  viewItem?.classList.toggle("hidden", !(isAgDesktop && hasProfile && !isTauri && !acc.t3Disabled));
+  accCtxMenu.querySelector('[data-ctx="agy-refresh"]')?.classList.toggle("hidden", !(isAgAccount && canRefreshAgy && hasProfile && !acc.t3Disabled));
   const logoutItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-logout"]');
-  loginItem?.classList.toggle("hidden", !isAg || accId === "ag:agy" || hasProfile);
+  loginItem?.classList.toggle("hidden", !isAgDesktop || accId === "ag:agy" || hasProfile);
   if (logoutItem) {
-    logoutItem.classList.toggle("hidden", !(isAg && accId !== "ag:agy" && hasProfile));
+    logoutItem.classList.toggle("hidden", !(isAgDesktop && accId !== "ag:agy" && hasProfile));
   }
   accCtxMenu.classList.remove("hidden");
   const sr = shell.getBoundingClientRect();
@@ -2671,6 +2691,10 @@ selAccountSort.addEventListener("change", () => {
 inpAccountGroup.addEventListener("change", () => {
   lastDisplayOrder = [];
   commitSettings({ accountGroupByProvider: inpAccountGroup.checked }, true);
+});
+selAgyRefreshInterval.addEventListener("change", () => {
+  const secs = Number(selAgyRefreshInterval.value);
+  commitSettings({ agyActiveRefreshSecs: Number.isFinite(secs) ? secs : 180 }, true);
 });
 
 // ---- settings tabs
@@ -3457,6 +3481,11 @@ document.addEventListener("focusout", (ev) => {
 });
 
 async function init() {
+  capturePairingFromHash();
+  window.addEventListener("hashchange", () => {
+    if (!capturePairingFromHash()) return;
+    void invoke<DashboardSnapshot>("get_snapshot").then(renderDashboard).catch(() => {});
+  });
   setLang(null);
   applyI18n();
   document.body.classList.toggle("remote", isRemote);

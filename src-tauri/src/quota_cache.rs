@@ -369,47 +369,43 @@ impl QuotaCache {
         acc.error = note;
         // updated_at stays at the time the cached data was actually fetched.
 
-        // Antigravity numbers are observations: a passed reset means "pending update", not 100%.
-        // Keep values, reset times and observation time; an outdated "ok" view becomes "stale".
-        if acc.provider == ProviderKind::Antigravity {
-            let outdated = now - acc.updated_at > ANTIGRAVITY_MAX_OBSERVATION_AGE_SECS
-                || acc
-                    .primary_windows
-                    .iter()
-                    .chain(&acc.extra_windows)
-                    .any(|w| w.reset_at.is_some_and(|r| r <= now));
-            if outdated && acc.status == "ok" {
-                acc.status = "stale".into();
-                acc.error = Some(crate::tr!("顯示上次記錄的額度"));
-            }
-            return Some(acc);
-        }
+        // Any window whose reset time has passed is full again (all providers, including Antigravity).
+        rollover_passed_resets(&mut acc, now);
 
-        // Any window whose reset time has passed is full again.
-        let mut changed = false;
-        for w in acc.primary_windows.iter_mut().chain(acc.extra_windows.iter_mut()) {
-            if let Some(r) = w.reset_at {
-                if r <= now {
-                    w.remaining_percent = 100;
-                    w.reset_at = None;
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            // Recompute effective_remaining across all providers (excluding model-specific labels).
-            let min = acc
-                .primary_windows
-                .iter()
-                .filter(|w| !w.label.contains(' '))
-                .map(|w| w.remaining_percent)
-                .min()
-                .or_else(|| acc.primary_windows.iter().map(|w| w.remaining_percent).min());
-            if let Some(min) = min {
-                acc.effective_remaining = min;
-            }
+        // Antigravity observations older than a day stay marked as stale history.
+        if acc.provider == ProviderKind::Antigravity
+            && now - acc.updated_at > ANTIGRAVITY_MAX_OBSERVATION_AGE_SECS
+            && acc.status == "ok"
+        {
+            acc.status = "stale".into();
+            acc.error = Some(crate::tr!("顯示上次記錄的額度"));
         }
         Some(acc)
+    }
+}
+
+pub(crate) fn rollover_passed_resets(acc: &mut AccountQuota, now: i64) {
+    let mut changed = false;
+    for w in acc.primary_windows.iter_mut().chain(acc.extra_windows.iter_mut()) {
+        if let Some(r) = w.reset_at {
+            if r <= now {
+                w.remaining_percent = 100;
+                w.reset_at = None;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let min = acc
+            .primary_windows
+            .iter()
+            .filter(|w| !w.label.contains(' '))
+            .map(|w| w.remaining_percent)
+            .min()
+            .or_else(|| acc.primary_windows.iter().map(|w| w.remaining_percent).min());
+        if let Some(min) = min {
+            acc.effective_remaining = min;
+        }
     }
 }
 
@@ -510,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_cached_view_keeps_history_across_reset_never_full() {
+    fn antigravity_cached_view_rolls_over_passed_reset_to_full() {
         let mut c = QuotaCache::default();
         let mut ag = acc("ok", 10, Some(2000));
         ag.id = "ag:a".into();
@@ -521,20 +517,20 @@ mod tests {
         let before = c.skipped("ag:a", ag.clone(), 1500);
         assert_eq!(before.status, "ok");
 
-        // After the reset: recorded value, reset time and observation time stay; status = stale.
+        // After the reset: window rolls over to 100% and reset_at clears; status stays ok.
         let after = c.skipped("ag:a", ag.clone(), 2500);
-        assert_eq!(after.status, "stale");
-        assert_eq!(after.error.as_deref(), Some("顯示上次記錄的額度"));
-        assert_eq!(after.effective_remaining, 10);
-        assert_eq!(after.primary_windows[0].remaining_percent, 10);
-        assert_eq!(after.primary_windows[0].reset_at, Some(2000));
+        assert_eq!(after.status, "ok");
+        assert_eq!(after.error, None);
+        assert_eq!(after.effective_remaining, 100);
+        assert_eq!(after.primary_windows[0].remaining_percent, 100);
+        assert_eq!(after.primary_windows[0].reset_at, None);
         assert_eq!(after.updated_at, 1000);
 
         let mut err = ag.clone();
         err.status = "error".into();
         err.effective_remaining = 0;
         let s = c.reconcile(err, 2500);
-        assert_eq!(s.effective_remaining, 10);
+        assert_eq!(s.effective_remaining, 100);
         assert_eq!(s.status, "stale");
 
         // Older than a day without any reset time is history too.
