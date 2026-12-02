@@ -33,6 +33,8 @@ export interface RelayStatus {
   lastThreadsSeen?: number;
   lastScanAt: string | null;
   lastError: string | null;
+  /** Bumped by every switch; a poll answer with an older rev predates the last switch. */
+  rev?: number;
   recentEvents?: RelayEvent[];
 }
 
@@ -81,7 +83,16 @@ function eventStatus(ev: RelayEvent): { text: string; cls: string } {
     case "resolved":
       return { text: t("已由他處處理"), cls: "muted" };
     case "needs_manual":
-      return { text: ev.reason === "no_target" ? t("沒有可換的帳號") : t("需要手動換號"), cls: "bad" };
+      return {
+        text: ev.reason === "no_target"
+          ? t("沒有可換的帳號")
+          : ev.reason === "switched_not_resumed"
+            ? t("已換號，需手動續跑")
+            : ev.reason === "switched_to_manual"
+              ? t("已切手動，請自行換號")
+              : t("需要手動換號"),
+        cls: "bad",
+      };
     default:
       return { text: ev.status, cls: "muted" };
   }
@@ -164,7 +175,11 @@ export function renderRelay(root: HTMLElement, s: RelayStatus | null, error = ""
 export async function setupRelay(root: HTMLElement) {
   let last: RelayStatus | null = null;
   let busy = false;
+  let rev = -1;
+  // A poll that left before a switch can land after it: its older rev gives it away.
+  const stale = (v: RelayStatus | null) => !!v && typeof v.rev === "number" && v.rev < rev;
   const paint = (v: RelayStatus | null, error = "") => {
+    if (v && typeof v.rev === "number") rev = Math.max(rev, v.rev);
     last = v;
     renderRelay(root, v, error);
   };
@@ -186,9 +201,10 @@ export async function setupRelay(root: HTMLElement) {
     writeCollapsed(!readCollapsed());
     renderRelay(root, last);
   });
-  await subscribe<RelayStatus>("auto-relay", (v) => !busy && paint(v), { cmd: "get_auto_relay_status", everyMs: 20000 });
+  await subscribe<RelayStatus>("auto-relay", (v) => !busy && !stale(v) && paint(v), { cmd: "get_auto_relay_status", everyMs: 20000 });
   try {
-    paint(await invoke<RelayStatus>("get_auto_relay_status"));
+    const first = await invoke<RelayStatus>("get_auto_relay_status");
+    if (!stale(first)) paint(first);
   } catch {
     // Builds without the relay monitor (the Tauri app) have no such command: keep the card hidden.
     paint(null);

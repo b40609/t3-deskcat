@@ -678,5 +678,7 @@
   "收合": "Collapse",
   "執行器（依序接手，任一家沒額度就換下一棒）": "Executors (tried in order; if one runs out of quota the next takes over)",
   "最近接力": "Recent relays",
-  "切換失敗：{e}": "Could not switch: {e}"
+  "切換失敗：{e}": "Could not switch: {e}",
+  "已換號，需手動續跑": "Switched, resume it manually",
+  "已切手動，請自行換號": "Manual mode: switch it yourself"
 }

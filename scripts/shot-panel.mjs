@@ -157,7 +157,11 @@ const RELAY_FIXTURE = {
   ],
 };
 let relayEnabled = true;
-const relayBody = () => ({ ...RELAY_FIXTURE, enabled: relayEnabled });
+let relayRev = 1;
+const relayBody = () => ({ ...RELAY_FIXTURE, enabled: relayEnabled, rev: relayRev });
+// Stale-poll check: the next status poll is held, answered with what it would have said when it left.
+let relayHoldArmed = false;
+let relayHeld = null;
 
 const warroomBody = () => (warroomMode === "fixture" ? WARROOM_FIXTURE : { present: false, stale: false, unsupported_schema: false,
   schema_version: 1, generated_at: null, attention: [], running: [], sick_count: 0, error: null });
@@ -176,8 +180,13 @@ async function open(browserType, contextOpts, path = "/panel.html") {
       const body = cmd === "get_snapshot" ? snapshot : cmd === "get_settings" ? settings
         : cmd === "get_omnikit_warroom" || cmd === "refresh_omnikit_warroom" ? warroomBody()
         : cmd === "get_auto_relay_status" ? relayBody()
-        : cmd === "set_auto_relay_enabled" ? ((relayEnabled = JSON.parse(route.request().postData() || "{}").enabled === true), relayBody())
+        : cmd === "set_auto_relay_enabled" ? ((relayEnabled = JSON.parse(route.request().postData() || "{}").enabled === true), (relayRev += 1), relayBody())
         : {};
+      if (cmd === "get_auto_relay_status" && relayHoldArmed) {
+        relayHoldArmed = false;
+        relayHeld = { route, body };
+        return;
+      }
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
     }
     const file = join(dist, url.pathname === "/" ? "panel.html" : decodeURIComponent(url.pathname));
@@ -239,6 +248,21 @@ async function toggleRelay(page) {
   });
 }
 
+// A poll that left before a switch and lands after it must not paint the old state back.
+async function staleRelayPoll(page) {
+  relayHoldArmed = true;
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  for (let i = 0; i < 40 && !relayHeld; i += 1) await page.waitForTimeout(50);
+  const held = relayHeld;
+  relayHeld = null;
+  relayHoldArmed = false;
+  const toggled = await toggleRelay(page);
+  if (held) await held.route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(held.body) });
+  await page.waitForTimeout(300);
+  const after = await page.evaluate(() => document.querySelector("#sec-relay .rl-switch").checked);
+  return { held: Boolean(held), staleEnabled: held ? held.body.enabled : null, toggledTo: toggled.checked, afterStalePoll: after };
+}
+
 async function rowChecks(page) {
   return page.evaluate(() => {
     const rows = Array.from(document.querySelectorAll("[data-acc-id]")).filter((e) => e.offsetParent !== null);
@@ -280,9 +304,14 @@ let failed = false;
   await page.screenshot({ path: relayOffShot });
   report.shots.push(relayOffShot);
   report.checks.desktopRelayToggleOn = await toggleRelay(page);
+  report.checks.desktopRelayStalePoll = await staleRelayPoll(page);
+  // Back to on for the phone checks.
+  await toggleRelay(page);
   const dr = report.checks.desktopRelay;
+  const sp = report.checks.desktopRelayStalePoll;
   if (!dr.visible || dr.switchChecked !== true || dr.cardOverflowX > 0 || dr.rowHeight < 44 || dr.executorRows !== 2 || dr.eventRows !== 3
-    || report.checks.desktopRelayToggleOff.checked !== false || report.checks.desktopRelayToggleOn.checked !== true) failed = true;
+    || report.checks.desktopRelayToggleOff.checked !== false || report.checks.desktopRelayToggleOn.checked !== true
+    || !sp.held || sp.staleEnabled !== true || sp.toggledTo !== false || sp.afterStalePoll !== false) failed = true;
   const badLocalAlert = rows.some((r) => r.localUsage && (r.cls.includes("is-alert") || r.cls.includes("tone-bad")));
   report.checks.localUsageNoFalseAlert = !badLocalAlert;
   if (
