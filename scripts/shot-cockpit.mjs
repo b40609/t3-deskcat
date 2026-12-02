@@ -188,7 +188,7 @@ const COCKPIT_V21 = {
   patches: [
     { id: "P-2026-11-28-impeccable", target: "AGENTS.md", review_after: "2026-12-11", reason: "工具介面預設試用 impeccable 實驗期" },
   ],
-  legacy_server: { port: 3780, listening: true },
+  legacy_server: { port: 3780, listening: true, watchdog_installed: true, periodic_collector_active: true },
 };
 
 const COCKPIT_DOWNGRADED_V20 = {
@@ -319,7 +319,16 @@ async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=
         body = { ok: true, active: Boolean(payload.active) };
       } else if (cmd === "retire_legacy_cockpit_server") {
         COCKPIT_V21.legacy_server.listening = false;
-        body = { ok: true, stopped: true, listening: false, message: "已停止舊 :3780 常駐伺服器" };
+        COCKPIT_V21.legacy_server.watchdog_installed = false;
+        body = {
+          ok: true,
+          stopped: true,
+          listening: false,
+          watchdog_removed: true,
+          watchdog_installed: false,
+          collector_ok: true,
+          message: "已卸載舊看門狗排程、停止 :3780 伺服器，並由本指揮中心接管定期快照採集",
+        };
       } else if (cmd === "update_settings" || cmd === "open_omnikit_url") {
         body = { ok: true };
       }

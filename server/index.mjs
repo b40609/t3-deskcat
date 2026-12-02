@@ -38,6 +38,7 @@ import {
   getOmniKitDoctor,
   getOmniKitWorkbench,
   launchOmniKitWorktree,
+  maybeCollectCockpitSnapshot,
   refreshOmniKitCockpit,
   retireLegacyCockpitServer,
   searchOmniKitMem,
@@ -2260,6 +2261,7 @@ async function main() {
 
   syncTailscaleListener();
   await runRefresh("startup");
+  void maybeCollectCockpitSnapshot().catch((e) => logLine(`startup cockpit snapshot error: ${e.message}`));
   logLine(`initial refresh complete: ${state.snapshot?.accounts?.length ?? 0} account(s)`);
   autoRelay.start();
 
@@ -2271,6 +2273,7 @@ async function main() {
       syncTailscaleListener();
     }
     void runRefresh("scheduled").catch((e) => logLine(`scheduled refresh error: ${e.message}`));
+    void maybeCollectCockpitSnapshot().catch((e) => logLine(`scheduled cockpit snapshot error: ${e.message}`));
   }, SCHEDULER_TICK_MS);
 }
 

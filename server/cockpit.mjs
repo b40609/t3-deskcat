@@ -4,9 +4,10 @@
 // 2. Enforces §5 W4: missing contract_version or < "2.1" -> b2_ready: false (never fabricates 0).
 // 3. Never touches T3 internal DBs or OAuth tokens.
 // 4. Write / dispatch operations run allowlisted Python / T3 CLIs on loopback only (403 on Tailscale).
+// 5. Read CLI queries enforce single-flight coalescing, 5s negative caching, and mem search concurrency cap (2).
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,6 +16,11 @@ import { defaultSnapshotPath, READ_RETRIES, READ_RETRY_DELAY_MS, runCollector, s
 
 const TRANSIENT_CODES = new Set(["EBUSY", "EPERM", "EACCES", "EAGAIN"]);
 const CLI_TIMEOUT_MS = 20_000;
+const POSITIVE_CACHE_TTL_MS = 15_000;
+const NEGATIVE_CACHE_TTL_MS = 5_000;
+const MEM_CACHE_MAX_ENTRIES = 32;
+const MEM_MAX_CONCURRENCY = 2;
+const PERIODIC_COLLECT_MAX_AGE_MS = 90_000;
 const PROJECT_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const BRANCH_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{1,63}$/;
 
@@ -44,6 +50,14 @@ export function findOmniKitRoot(home = homedir()) {
     }
   }
   return null;
+}
+
+export function defaultWatchdogMarkerPath(home = homedir()) {
+  return join(home, ".omnikit", "cockpit", "watchdog-task.json");
+}
+
+export function isLegacyWatchdogInstalled(markerPath = defaultWatchdogMarkerPath()) {
+  return existsSync(markerPath);
 }
 
 export function isContractAtLeast21(version) {
@@ -268,7 +282,12 @@ export function readPatchesSummary(omnikitRoot = findOmniKitRoot()) {
   }
 }
 
-export async function getOmniKitCockpit({ reader = cockpitReader, omnikitRoot = findOmniKitRoot(), probeLegacy = probeLegacyCockpitPort } = {}) {
+export async function getOmniKitCockpit({
+  reader = cockpitReader,
+  omnikitRoot = findOmniKitRoot(),
+  probeLegacy = probeLegacyCockpitPort,
+  watchdogMarkerPath = defaultWatchdogMarkerPath(),
+} = {}) {
   const [snap, legacyPort3780] = await Promise.all([
     reader.read(),
     probeLegacy().catch(() => false),
@@ -279,6 +298,8 @@ export async function getOmniKitCockpit({ reader = cockpitReader, omnikitRoot = 
     legacy_server: {
       port: 3780,
       listening: Boolean(legacyPort3780),
+      watchdog_installed: isLegacyWatchdogInstalled(watchdogMarkerPath),
+      periodic_collector_active: true,
     },
   };
 }
@@ -289,54 +310,133 @@ export async function refreshOmniKitCockpit({ reader = cockpitReader, collectorO
   return { ...view, refresh };
 }
 
-let doctorCache = { at: 0, value: null };
-let workbenchCache = { at: 0, value: null };
-let dispatchStatsCache = { at: 0, value: null };
+/**
+ * Background periodic snapshot handoff: when legacy :3780 RuntimePoller is not listening
+ * and `snapshot.json` is missing or older than `maxAgeMs` (90s), collect once in single-flight.
+ */
+let periodicCollectInFlight = null;
+
+export async function maybeCollectCockpitSnapshot({
+  snapPath = defaultSnapshotPath(),
+  maxAgeMs = PERIODIC_COLLECT_MAX_AGE_MS,
+  probeLegacy = probeLegacyCockpitPort,
+  collect = runCollector,
+  now = Date.now,
+} = {}) {
+  if (periodicCollectInFlight) return periodicCollectInFlight;
+  periodicCollectInFlight = (async () => {
+    const legacyListening = await probeLegacy().catch(() => false);
+    if (legacyListening) {
+      return { ran: false, reason: "legacy_poller_active" };
+    }
+    try {
+      if (existsSync(snapPath)) {
+        const st = statSync(snapPath);
+        if (now() - st.mtimeMs < maxAgeMs) {
+          return { ran: false, reason: "fresh" };
+        }
+      }
+    } catch {}
+    const res = await collect();
+    return { ran: true, ok: Boolean(res?.ok), message: res?.message ?? "" };
+  })().finally(() => {
+    periodicCollectInFlight = null;
+  });
+  return periodicCollectInFlight;
+}
+
+// ------------------------------------------------------------------ Single-Flight + Positive/Negative Cache
+
+let doctorCache = { expiresAt: 0, value: null };
+let doctorInFlight = null;
+
+let workbenchCache = { expiresAt: 0, value: null };
+let workbenchInFlight = null;
+
+let dispatchStatsCache = { expiresAt: 0, value: null };
+let dispatchStatsInFlight = null;
+
+const memCache = new Map();
+const memInFlight = new Map();
+let memActiveCount = 0;
+
+export function resetCockpitCliCachesForTest() {
+  doctorCache = { expiresAt: 0, value: null };
+  doctorInFlight = null;
+  workbenchCache = { expiresAt: 0, value: null };
+  workbenchInFlight = null;
+  dispatchStatsCache = { expiresAt: 0, value: null };
+  dispatchStatsInFlight = null;
+  memCache.clear();
+  memInFlight.clear();
+  memActiveCount = 0;
+}
+
+function storeEntry(entry, value) {
+  const ttl = value?.ok ? POSITIVE_CACHE_TTL_MS : NEGATIVE_CACHE_TTL_MS;
+  entry.value = value;
+  entry.expiresAt = Date.now() + ttl;
+  return value;
+}
 
 export async function getOmniKitDoctor({ force = false, omnikitRoot = findOmniKitRoot(), run = runProcessJson } = {}) {
-  if (!force && doctorCache.value && Date.now() - doctorCache.at < 15_000) {
+  if (!force && doctorCache.value && Date.now() < doctorCache.expiresAt) {
     return doctorCache.value;
   }
-  if (!omnikitRoot) {
-    return { ok: false, error: "找不到 OmniKit 倉庫目錄", counts: { ok: 0, warn: 0, fail: 0, unknown: 0 }, rows: [], startup_budget: [], self_evolution: [] };
-  }
-  const script = join(omnikitRoot, "engine", "scripts", "doctor.py");
-  const res = await run(findUv(), ["run", script, "--no-lists", "--json"], { cwd: omnikitRoot, timeoutMs: 25_000 });
-  if (!res.ok || !Array.isArray(res.data)) {
-    return {
-      ok: false,
-      error: res.error || "doctor.py 執行失敗",
-      counts: { ok: 0, warn: 0, fail: 0, unknown: 0 },
-      rows: [],
-      startup_budget: [],
-      self_evolution: [],
-    };
-  }
-  const rows = res.data;
-  const counts = { ok: 0, warn: 0, fail: 0, unknown: 0 };
-  for (const r of rows) {
-    const st = r?.status;
-    if (st === "ok" || st === "warn" || st === "fail") counts[st] += 1;
-    else counts.unknown += 1;
-  }
-  const out = {
-    ok: counts.fail === 0,
-    error: null,
-    counts,
-    rows,
-    startup_budget: rows.filter((r) => r?.area === "開局預算審計"),
-    self_evolution: rows.filter((r) => r?.area === "自我迭代"),
-    rules_rows: rows.filter((r) => r?.area === "規則" || r?.area === "專案規則" || r?.area === "記憶核心"),
-  };
-  doctorCache = { at: Date.now(), value: out };
-  return out;
+  if (doctorInFlight) return doctorInFlight;
+  doctorInFlight = (async () => {
+    if (!omnikitRoot) {
+      return storeEntry(doctorCache, {
+        ok: false,
+        error: "找不到 OmniKit 倉庫目錄",
+        counts: { ok: 0, warn: 0, fail: 0, unknown: 0 },
+        rows: [],
+        startup_budget: [],
+        self_evolution: [],
+        rules_rows: [],
+      });
+    }
+    const script = join(omnikitRoot, "engine", "scripts", "doctor.py");
+    const res = await run(findUv(), ["run", script, "--no-lists", "--json"], { cwd: omnikitRoot, timeoutMs: 25_000 });
+    if (!res.ok || !Array.isArray(res.data)) {
+      return storeEntry(doctorCache, {
+        ok: false,
+        error: res.error || "doctor.py 執行失敗",
+        counts: { ok: 0, warn: 0, fail: 0, unknown: 0 },
+        rows: [],
+        startup_budget: [],
+        self_evolution: [],
+        rules_rows: [],
+      });
+    }
+    const rows = res.data;
+    const counts = { ok: 0, warn: 0, fail: 0, unknown: 0 };
+    for (const r of rows) {
+      const st = r?.status;
+      if (st === "ok" || st === "warn" || st === "fail") counts[st] += 1;
+      else counts.unknown += 1;
+    }
+    return storeEntry(doctorCache, {
+      ok: counts.fail === 0,
+      error: null,
+      counts,
+      rows,
+      startup_budget: rows.filter((r) => r?.area === "開局預算審計"),
+      self_evolution: rows.filter((r) => r?.area === "自我迭代"),
+      rules_rows: rows.filter((r) => r?.area === "規則" || r?.area === "專案規則" || r?.area === "記憶核心"),
+    });
+  })().finally(() => {
+    doctorInFlight = null;
+  });
+  return doctorInFlight;
 }
 
 export async function fixOmniKitDoctor({ omnikitRoot = findOmniKitRoot(), run = runProcessJson } = {}) {
   if (!omnikitRoot) return { ok: false, error: "找不到 OmniKit 倉庫目錄" };
   const script = join(omnikitRoot, "engine", "scripts", "sync.py");
   const syncRes = await run(findUv(), ["run", script, "sync"], { cwd: omnikitRoot, timeoutMs: 25_000 });
-  workbenchCache = { at: 0, value: null };
+  workbenchCache = { expiresAt: 0, value: null };
+  doctorCache = { expiresAt: 0, value: null };
   const doctor = await getOmniKitDoctor({ force: true, omnikitRoot, run });
   return {
     ok: syncRes.ok && doctor.ok,
@@ -347,41 +447,66 @@ export async function fixOmniKitDoctor({ omnikitRoot = findOmniKitRoot(), run = 
 }
 
 export async function getOmniKitWorkbench({ force = false, omnikitRoot = findOmniKitRoot(), run = runProcessJson } = {}) {
-  if (!force && workbenchCache.value && Date.now() - workbenchCache.at < 15_000) {
+  if (!force && workbenchCache.value && Date.now() < workbenchCache.expiresAt) {
     return workbenchCache.value;
   }
-  if (!omnikitRoot) return { ok: false, error: "找不到 OmniKit 倉庫目錄" };
-  const script = join(omnikitRoot, "engine", "scripts", "kit.py");
-  const res = await run(findUv(), ["run", script, "show", "--json"], { cwd: omnikitRoot });
-  if (!res.ok || !res.data || typeof res.data !== "object") {
-    return { ok: false, error: res.error || "kit.py show 執行失敗" };
-  }
-  const out = { ok: true, ...res.data };
-  workbenchCache = { at: Date.now(), value: out };
-  return out;
+  if (workbenchInFlight) return workbenchInFlight;
+  workbenchInFlight = (async () => {
+    if (!omnikitRoot) {
+      return storeEntry(workbenchCache, { ok: false, error: "找不到 OmniKit 倉庫目錄" });
+    }
+    const script = join(omnikitRoot, "engine", "scripts", "kit.py");
+    const res = await run(findUv(), ["run", script, "show", "--json"], { cwd: omnikitRoot });
+    if (!res.ok || !res.data || typeof res.data !== "object") {
+      return storeEntry(workbenchCache, { ok: false, error: res.error || "kit.py show 執行失敗" });
+    }
+    return storeEntry(workbenchCache, { ok: true, ...res.data });
+  })().finally(() => {
+    workbenchInFlight = null;
+  });
+  return workbenchInFlight;
 }
 
 export async function getOmniKitDispatchStats({ force = false, omnikitRoot = findOmniKitRoot(), run = runProcessJson } = {}) {
-  if (!force && dispatchStatsCache.value && Date.now() - dispatchStatsCache.at < 15_000) {
+  if (!force && dispatchStatsCache.value && Date.now() < dispatchStatsCache.expiresAt) {
     return dispatchStatsCache.value;
   }
-  if (!omnikitRoot) return { ok: false, error: "找不到 OmniKit 倉庫目錄" };
-  const dispatchScript = join(omnikitRoot, "engine", "scripts", "dispatch.py");
-  const dispScript = join(omnikitRoot, "engine", "scripts", "dispositions.py");
-  const [statsRes, dueRes, pendingRes] = await Promise.all([
-    run(findUv(), ["run", dispatchScript, "stats", "--json"], { cwd: omnikitRoot }),
-    run(findUv(), ["run", "--with", "pyyaml", dispScript, "due", "--json"], { cwd: omnikitRoot }),
-    run(findUv(), ["run", "--with", "pyyaml", dispScript, "pending", "--json"], { cwd: omnikitRoot }),
-  ]);
-  const out = {
-    ok: statsRes.ok && Boolean(statsRes.data),
-    error: statsRes.ok ? null : (statsRes.error || "dispatch.py stats 執行失敗"),
-    stats: statsRes.ok && statsRes.data && typeof statsRes.data === "object" ? statsRes.data : null,
-    due_cards: Array.isArray(dueRes.data) ? dueRes.data : (Array.isArray(dueRes.data?.items) ? dueRes.data.items : []),
-    pending_cards: Array.isArray(pendingRes.data) ? pendingRes.data : (Array.isArray(pendingRes.data?.items) ? pendingRes.data.items : []),
-  };
-  dispatchStatsCache = { at: Date.now(), value: out };
-  return out;
+  if (dispatchStatsInFlight) return dispatchStatsInFlight;
+  dispatchStatsInFlight = (async () => {
+    if (!omnikitRoot) {
+      return storeEntry(dispatchStatsCache, { ok: false, error: "找不到 OmniKit 倉庫目錄", stats: null, due_cards: [], pending_cards: [] });
+    }
+    const dispatchScript = join(omnikitRoot, "engine", "scripts", "dispatch.py");
+    const dispScript = join(omnikitRoot, "engine", "scripts", "dispositions.py");
+    const [statsRes, dueRes, pendingRes] = await Promise.all([
+      run(findUv(), ["run", dispatchScript, "stats", "--json"], { cwd: omnikitRoot }),
+      run(findUv(), ["run", "--with", "pyyaml", dispScript, "due", "--json"], { cwd: omnikitRoot }),
+      run(findUv(), ["run", "--with", "pyyaml", dispScript, "pending", "--json"], { cwd: omnikitRoot }),
+    ]);
+    const ok = statsRes.ok && Boolean(statsRes.data && typeof statsRes.data === "object");
+    return storeEntry(dispatchStatsCache, {
+      ok,
+      error: ok ? null : (statsRes.error || "dispatch.py stats 執行失敗"),
+      stats: ok ? statsRes.data : null,
+      due_cards: Array.isArray(dueRes.data) ? dueRes.data : (Array.isArray(dueRes.data?.items) ? dueRes.data.items : []),
+      pending_cards: Array.isArray(pendingRes.data) ? pendingRes.data : (Array.isArray(pendingRes.data?.items) ? pendingRes.data.items : []),
+    });
+  })().finally(() => {
+    dispatchStatsInFlight = null;
+  });
+  return dispatchStatsInFlight;
+}
+
+function putMemCache(key, value) {
+  const ttl = value?.ok ? POSITIVE_CACHE_TTL_MS : NEGATIVE_CACHE_TTL_MS;
+  if (memCache.has(key)) memCache.delete(key);
+  while (memCache.size >= MEM_CACHE_MAX_ENTRIES) {
+    const oldest = memCache.keys().next().value;
+    if (oldest === undefined) break;
+    memCache.delete(oldest);
+  }
+  memCache.set(key, { expiresAt: Date.now() + ttl, value });
+  return value;
 }
 
 export async function searchOmniKitMem(
@@ -394,44 +519,66 @@ export async function searchOmniKitMem(
     return { ok: false, error: "無效的 project_id", items: [] };
   }
   const cleanQ = String(query ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 120);
-  const memScript = join(omnikitRoot, "engine", "scripts", "mem.py");
   const targetPid = cleanPid || "OmniKit";
-  if (!cleanQ) {
-    const hotRes = await run(findUv(), ["run", memScript, "hot", "--project", targetPid], { cwd: omnikitRoot });
-    if (!hotRes.ok) {
-      return { ok: false, error: hotRes.error || "mem.py hot 查詢失敗", hot: "", items: [] };
+  const cacheKey = `${cleanPid ? targetPid : "*"}\u0000${cleanQ}`;
+
+  const cached = memCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.value;
+  }
+  const existingFlight = memInFlight.get(cacheKey);
+  if (existingFlight) return existingFlight;
+
+  if (memActiveCount >= MEM_MAX_CONCURRENCY) {
+    return { ok: false, error: "記憶檢索忙碌中，請稍候再試", items: [] };
+  }
+
+  memActiveCount += 1;
+  const flight = (async () => {
+    const memScript = join(omnikitRoot, "engine", "scripts", "mem.py");
+    if (!cleanQ) {
+      const hotRes = await run(findUv(), ["run", memScript, "hot", "--project", targetPid], { cwd: omnikitRoot });
+      if (!hotRes.ok) {
+        return putMemCache(cacheKey, { ok: false, error: hotRes.error || "mem.py hot 查詢失敗", hot: "", items: [] });
+      }
+      return putMemCache(cacheKey, {
+        ok: true,
+        error: null,
+        hot: typeof hotRes.data === "string" ? hotRes.data : "",
+        items: [],
+      });
     }
-    return {
-      ok: true,
-      error: null,
-      hot: typeof hotRes.data === "string" ? hotRes.data : "",
-      items: [],
-    };
-  }
-  const args = [
-    "run",
-    memScript,
-    "search",
-    cleanQ,
-    "--project",
-    targetPid,
-    ...(cleanPid ? [] : ["--cross-project"]),
-    "--json",
-  ];
-  const res = await run(findUv(), args, { cwd: omnikitRoot });
-  if (!res.ok) {
-    return { ok: false, error: res.error || "mem.py 查詢失敗", items: [] };
-  }
-  const items = Array.isArray(res.data)
-    ? res.data
-    : Array.isArray(res.data?.results)
-      ? res.data.results
-      : Array.isArray(res.data?.decisions)
-        ? res.data.decisions
-        : Array.isArray(res.data?.items)
-          ? res.data.items
-          : [];
-  return { ok: true, error: null, raw: res.data, items };
+    const args = [
+      "run",
+      memScript,
+      "search",
+      cleanQ,
+      "--project",
+      targetPid,
+      ...(cleanPid ? [] : ["--cross-project"]),
+      "--json",
+    ];
+    const res = await run(findUv(), args, { cwd: omnikitRoot });
+    if (!res.ok) {
+      return putMemCache(cacheKey, { ok: false, error: res.error || "mem.py 查詢失敗", items: [] });
+    }
+    const items = Array.isArray(res.data)
+      ? res.data
+      : Array.isArray(res.data?.results)
+        ? res.data.results
+        : Array.isArray(res.data?.decisions)
+          ? res.data.decisions
+          : Array.isArray(res.data?.items)
+            ? res.data.items
+            : [];
+    return putMemCache(cacheKey, { ok: true, error: null, raw: res.data, items });
+  })().finally(() => {
+    memActiveCount = Math.max(0, memActiveCount - 1);
+    memInFlight.delete(cacheKey);
+  });
+
+  memInFlight.set(cacheKey, flight);
+  return flight;
 }
 
 function sanitizeBranchSlug(raw, fallbackId) {
@@ -541,25 +688,82 @@ export async function launchOmniKitWorktree(
   };
 }
 
-export async function retireLegacyCockpitServer({ omnikitRoot = findOmniKitRoot(), run = runProcessJson, probeLegacy = probeLegacyCockpitPort } = {}) {
-  const before = await probeLegacy().catch(() => false);
-  if (!before) {
-    return { ok: true, stopped: true, listening: false, message: "舊 :3780 伺服器目前已未執行" };
-  }
+/**
+ * Full retirement of legacy :3780 cockpit server:
+ * 1. Runs `cockpit.py autostart --uninstall` to remove Startup shortcut AND `\OmniKit Cockpit Watchdog` scheduled task.
+ * 2. Stops `:3780` HTTP server if still listening (`cockpit.py stop`).
+ * 3. Triggers an immediate `collector.py --write-snapshot` handoff run so `snapshot.json` stays fresh without gap.
+ */
+export async function retireLegacyCockpitServer({
+  omnikitRoot = findOmniKitRoot(),
+  run = runProcessJson,
+  probeLegacy = probeLegacyCockpitPort,
+  collect = runCollector,
+  watchdogMarkerPath = defaultWatchdogMarkerPath(),
+} = {}) {
   if (!omnikitRoot) {
-    return { ok: false, stopped: false, listening: true, message: "找不到 OmniKit scripts/cockpit.py" };
+    const listening = await probeLegacy().catch(() => false);
+    return {
+      ok: false,
+      stopped: !listening,
+      listening,
+      watchdog_removed: false,
+      collector_ok: false,
+      message: "找不到 OmniKit scripts/cockpit.py",
+    };
   }
   const script = join(omnikitRoot, "scripts", "cockpit.py");
   if (!existsSync(script)) {
-    return { ok: false, stopped: false, listening: true, message: "找不到 scripts/cockpit.py" };
+    const listening = await probeLegacy().catch(() => false);
+    return {
+      ok: false,
+      stopped: !listening,
+      listening,
+      watchdog_removed: false,
+      collector_ok: false,
+      message: "找不到 scripts/cockpit.py",
+    };
   }
-  const res = await run(findUv(), ["run", script, "stop"], { cwd: omnikitRoot, timeoutMs: 15_000 });
-  await sleep(300);
+
+  // Step 1: Remove Startup shortcut + Windows Scheduled Task watchdog so :3780 will not respawn in 10 minutes.
+  const uninst = await run(findUv(), ["run", script, "autostart", "--uninstall"], {
+    cwd: omnikitRoot,
+    timeoutMs: 20_000,
+  });
+  const wdInfo = typeof uninst.data === "object" && uninst.data ? uninst.data.watchdog : null;
+  const watchdogStillInstalled =
+    Boolean(wdInfo?.managed && wdInfo?.installed) || isLegacyWatchdogInstalled(watchdogMarkerPath);
+  const watchdogRemoved = uninst.ok && !watchdogStillInstalled;
+
+  // Step 2: Stop running :3780 server if listening.
+  const before = await probeLegacy().catch(() => false);
+  let stopRes = { ok: true, error: null };
+  if (before) {
+    stopRes = await run(findUv(), ["run", script, "stop"], { cwd: omnikitRoot, timeoutMs: 15_000 });
+    await sleep(300);
+  }
   const after = await probeLegacy().catch(() => false);
+  const stopped = !after;
+
+  // Step 3: Immediate collector run so this host takes over snapshot freshness without any stale gap.
+  const colRes = await collect().catch((e) => ({ ok: false, message: e.message }));
+  const collectorOk = Boolean(colRes?.ok);
+
+  const allOk = watchdogRemoved && stopped && collectorOk;
+  const reasons = [];
+  if (!watchdogRemoved) reasons.push(uninst.error || wdInfo?.error || "看門狗排程尚未移除");
+  if (!stopped) reasons.push(stopRes.error || "舊 :3780 伺服器仍在監聽");
+  if (!collectorOk) reasons.push(colRes?.message || "接手首次快照採集失敗");
+
   return {
-    ok: res.ok && !after,
-    stopped: !after,
+    ok: allOk,
+    stopped,
     listening: after,
-    message: !after ? "已停止舊 :3780 常駐伺服器，統一由本桌面指揮中心接管" : (res.error || "舊 :3780 伺服器仍在執行"),
+    watchdog_removed: watchdogRemoved,
+    watchdog_installed: !watchdogRemoved,
+    collector_ok: collectorOk,
+    message: allOk
+      ? "已卸載舊看門狗排程、停止 :3780 伺服器，並由本指揮中心接管定期快照採集"
+      : `退役未完全收斂：${reasons.join("；")}`,
   };
 }

@@ -33,6 +33,7 @@ let hudItems: HudItem[] = [];
 let focus: Focus | null = null;
 let hoveredIdx = 0;
 let privacyShieldActive = false;
+let privacyShieldTimer: number | undefined;
 
 const defaultSettings: AppSettings = {
   petSize: 64,
@@ -502,7 +503,18 @@ async function init() {
 
   await listen<boolean>("pet-privacy-shield", (event) => {
     privacyShieldActive = Boolean(event.payload);
-    if (privacyShieldActive) hideBubble();
+    if (privacyShieldTimer) {
+      window.clearTimeout(privacyShieldTimer);
+      privacyShieldTimer = undefined;
+    }
+    if (privacyShieldActive) {
+      hideBubble();
+      privacyShieldTimer = window.setTimeout(() => {
+        privacyShieldActive = false;
+        lastHudKey = "";
+        renderHudCard();
+      }, 180_000);
+    }
     lastHudKey = "";
     renderHudCard();
   });

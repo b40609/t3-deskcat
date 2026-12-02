@@ -5,20 +5,27 @@
 //! 2. Enforces §5 W4: missing `contract_version` or `< "2.1"` -> `b2_ready: false` (never fabricates 0).
 //! 3. Never touches T3 internal databases or OAuth tokens.
 //! 4. Write / dispatch operations invoke allowlisted Python / T3 CLIs on local desktop only.
+//! 5. Read CLI queries enforce single-flight coalescing, 5s negative caching, and mem search concurrency cap (2).
 
 use crate::warroom::{safe_open_url, snapshot_path};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 const READ_ATTEMPTS: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(40);
 const CLI_TIMEOUT: Duration = Duration::from_secs(20);
-const CACHE_TTL: Duration = Duration::from_secs(15);
+const POSITIVE_CACHE_TTL: Duration = Duration::from_secs(15);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+const MEM_CACHE_MAX_ENTRIES: usize = 32;
+const MEM_MAX_CONCURRENCY: usize = 2;
+const PERIODIC_COLLECT_MAX_AGE: Duration = Duration::from_secs(90);
 
 pub fn is_contract_at_least_21(version: Option<&str>) -> bool {
     let Some(raw) = version else { return false };
@@ -60,6 +67,14 @@ pub fn find_omnikit_root() -> Option<PathBuf> {
         return Some(p);
     }
     valid(home.join("Desktop").join("OmniKit"))
+}
+
+pub fn watchdog_marker_path() -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join(".omnikit").join("cockpit").join("watchdog-task.json"))
+}
+
+pub fn is_legacy_watchdog_installed() -> bool {
+    watchdog_marker_path().is_some_and(|p| p.is_file())
 }
 
 /// Decorate raw `snapshot.json` without filling empty arrays or zeros (§5 W4).
@@ -225,14 +240,48 @@ pub fn load_cockpit_sync() -> Value {
     let root = find_omnikit_root();
     let patches = read_patches_summary(root.as_deref());
     let listening = probe_legacy_cockpit_port(3780);
+    let watchdog_installed = is_legacy_watchdog_installed();
     if let Some(obj) = base.as_object_mut() {
         obj.insert("patches".into(), Value::Array(patches));
         obj.insert(
             "legacy_server".into(),
-            json!({ "port": 3780, "listening": listening }),
+            json!({
+                "port": 3780,
+                "listening": listening,
+                "watchdog_installed": watchdog_installed,
+                "periodic_collector_active": true
+            }),
         );
     }
     base
+}
+
+/// Background periodic snapshot collector when legacy `:3780` RuntimePoller is retired/stopped.
+pub async fn maybe_collect_periodic() -> bool {
+    static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    let mutex = LOCK.get_or_init(|| AsyncMutex::new(()));
+    let Ok(_guard) = mutex.try_lock() else {
+        return false;
+    };
+    let should_run = tokio::task::spawn_blocking(|| {
+        if probe_legacy_cockpit_port(3780) {
+            return false;
+        }
+        let Some(p) = snapshot_path() else { return false };
+        match std::fs::metadata(&p).and_then(|m| m.modified()) {
+            Ok(mtime) => SystemTime::now()
+                .duration_since(mtime)
+                .map(|age| age >= PERIODIC_COLLECT_MAX_AGE)
+                .unwrap_or(true),
+            Err(_) => true,
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if !should_run {
+        return false;
+    }
+    crate::warroom::run_collector().await.ok
 }
 
 fn is_valid_id(s: &str, max_len: usize) -> bool {
@@ -334,11 +383,51 @@ async fn run_process_json(
     Ok(serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(trimmed.to_string())))
 }
 
+#[derive(Clone)]
+struct CacheSlot {
+    expires_at: Instant,
+    value: Value,
+}
+
 #[derive(Default)]
 struct TimedCache {
-    doctor: Option<(Instant, Value)>,
-    workbench: Option<(Instant, Value)>,
-    dispatch_stats: Option<(Instant, Value)>,
+    doctor: Option<CacheSlot>,
+    workbench: Option<CacheSlot>,
+    dispatch_stats: Option<CacheSlot>,
+    mem_entries: VecDeque<(String, CacheSlot)>,
+}
+
+impl TimedCache {
+    fn get_slot(slot: &Option<CacheSlot>) -> Option<Value> {
+        slot.as_ref()
+            .filter(|s| Instant::now() < s.expires_at)
+            .map(|s| s.value.clone())
+    }
+
+    fn make_slot(val: Value) -> CacheSlot {
+        let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let ttl = if ok { POSITIVE_CACHE_TTL } else { NEGATIVE_CACHE_TTL };
+        CacheSlot {
+            expires_at: Instant::now() + ttl,
+            value: val,
+        }
+    }
+
+    fn get_mem(&self, key: &str) -> Option<Value> {
+        let now = Instant::now();
+        self.mem_entries
+            .iter()
+            .find(|(k, s)| k == key && now < s.expires_at)
+            .map(|(_, s)| s.value.clone())
+    }
+
+    fn put_mem(&mut self, key: String, val: Value) {
+        self.mem_entries.retain(|(k, _)| k != &key);
+        while self.mem_entries.len() >= MEM_CACHE_MAX_ENTRIES {
+            self.mem_entries.pop_front();
+        }
+        self.mem_entries.push_back((key, Self::make_slot(val)));
+    }
 }
 
 fn cli_cache() -> &'static Mutex<TimedCache> {
@@ -346,18 +435,45 @@ fn cli_cache() -> &'static Mutex<TimedCache> {
     CACHE.get_or_init(|| Mutex::new(TimedCache::default()))
 }
 
+fn doctor_flight() -> &'static AsyncMutex<()> {
+    static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+fn workbench_flight() -> &'static AsyncMutex<()> {
+    static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+fn dispatch_flight() -> &'static AsyncMutex<()> {
+    static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+fn mem_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(MEM_MAX_CONCURRENCY))
+}
+
 pub async fn get_doctor(force: bool) -> Value {
     if !force {
         if let Ok(g) = cli_cache().lock() {
-            if let Some((at, ref val)) = g.doctor {
-                if at.elapsed() < CACHE_TTL {
-                    return val.clone();
-                }
+            if let Some(v) = TimedCache::get_slot(&g.doctor) {
+                return v;
             }
         }
     }
-    let Some(root) = find_omnikit_root() else {
-        return json!({
+    let _flight = doctor_flight().lock().await;
+    if !force {
+        if let Ok(g) = cli_cache().lock() {
+            if let Some(v) = TimedCache::get_slot(&g.doctor) {
+                return v;
+            }
+        }
+    }
+
+    let out = match find_omnikit_root() {
+        None => json!({
             "ok": false,
             "error": "找不到 OmniKit 倉庫目錄",
             "counts": { "ok": 0, "warn": 0, "fail": 0, "unknown": 0 },
@@ -365,57 +481,63 @@ pub async fn get_doctor(force: bool) -> Value {
             "startup_budget": [],
             "self_evolution": [],
             "rules_rows": []
-        });
-    };
-    let script = root.join("engine").join("scripts").join("doctor.py");
-    let args = vec![
-        "run".into(),
-        script.display().to_string(),
-        "--no-lists".into(),
-        "--json".into(),
-    ];
-    let res = run_process_json(Path::new("uv"), &args, Some(&root), &[], None, Duration::from_secs(25)).await;
-    let Ok(Value::Array(rows)) = res else {
-        let err = res.err().unwrap_or_else(|| "doctor.py 執行失敗".into());
-        return json!({
-            "ok": false,
-            "error": err,
-            "counts": { "ok": 0, "warn": 0, "fail": 0, "unknown": 0 },
-            "rows": [],
-            "startup_budget": [],
-            "self_evolution": [],
-            "rules_rows": []
-        });
-    };
-    let (mut ok_c, mut warn_c, mut fail_c, mut unk_c) = (0usize, 0usize, 0usize, 0usize);
-    let mut startup_budget = Vec::new();
-    let mut self_evolution = Vec::new();
-    let mut rules_rows = Vec::new();
-    for r in &rows {
-        match r.get("status").and_then(Value::as_str) {
-            Some("ok") => ok_c += 1,
-            Some("warn") => warn_c += 1,
-            Some("fail") => fail_c += 1,
-            _ => unk_c += 1,
+        }),
+        Some(root) => {
+            let script = root.join("engine").join("scripts").join("doctor.py");
+            let args = vec![
+                "run".into(),
+                script.display().to_string(),
+                "--no-lists".into(),
+                "--json".into(),
+            ];
+            match run_process_json(Path::new("uv"), &args, Some(&root), &[], None, Duration::from_secs(25)).await {
+                Ok(Value::Array(rows)) => {
+                    let (mut ok_c, mut warn_c, mut fail_c, mut unk_c) = (0usize, 0usize, 0usize, 0usize);
+                    let mut startup_budget = Vec::new();
+                    let mut self_evolution = Vec::new();
+                    let mut rules_rows = Vec::new();
+                    for r in &rows {
+                        match r.get("status").and_then(Value::as_str) {
+                            Some("ok") => ok_c += 1,
+                            Some("warn") => warn_c += 1,
+                            Some("fail") => fail_c += 1,
+                            _ => unk_c += 1,
+                        }
+                        match r.get("area").and_then(Value::as_str) {
+                            Some("開局預算審計") => startup_budget.push(r.clone()),
+                            Some("自我迭代") => self_evolution.push(r.clone()),
+                            Some("規則" | "專案規則" | "記憶核心") => rules_rows.push(r.clone()),
+                            _ => {}
+                        }
+                    }
+                    json!({
+                        "ok": fail_c == 0,
+                        "error": Value::Null,
+                        "counts": { "ok": ok_c, "warn": warn_c, "fail": fail_c, "unknown": unk_c },
+                        "rows": rows,
+                        "startup_budget": startup_budget,
+                        "self_evolution": self_evolution,
+                        "rules_rows": rules_rows
+                    })
+                }
+                res => {
+                    let err = res.err().unwrap_or_else(|| "doctor.py 執行失敗".into());
+                    json!({
+                        "ok": false,
+                        "error": err,
+                        "counts": { "ok": 0, "warn": 0, "fail": 0, "unknown": 0 },
+                        "rows": [],
+                        "startup_budget": [],
+                        "self_evolution": [],
+                        "rules_rows": []
+                    })
+                }
+            }
         }
-        match r.get("area").and_then(Value::as_str) {
-            Some("開局預算審計") => startup_budget.push(r.clone()),
-            Some("自我迭代") => self_evolution.push(r.clone()),
-            Some("規則" | "專案規則" | "記憶核心") => rules_rows.push(r.clone()),
-            _ => {}
-        }
-    }
-    let out = json!({
-        "ok": fail_c == 0,
-        "error": Value::Null,
-        "counts": { "ok": ok_c, "warn": warn_c, "fail": fail_c, "unknown": unk_c },
-        "rows": rows,
-        "startup_budget": startup_budget,
-        "self_evolution": self_evolution,
-        "rules_rows": rules_rows
-    });
+    };
+
     if let Ok(mut g) = cli_cache().lock() {
-        g.doctor = Some((Instant::now(), out.clone()));
+        g.doctor = Some(TimedCache::make_slot(out.clone()));
     }
     out
 }
@@ -429,6 +551,7 @@ pub async fn fix_doctor() -> Value {
     let sync_res = run_process_json(Path::new("uv"), &args, Some(&root), &[], None, Duration::from_secs(25)).await;
     if let Ok(mut g) = cli_cache().lock() {
         g.workbench = None;
+        g.doctor = None;
     }
     let doctor = get_doctor(true).await;
     let doc_ok = doctor.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -451,75 +574,95 @@ pub async fn fix_doctor() -> Value {
 pub async fn get_workbench(force: bool) -> Value {
     if !force {
         if let Ok(g) = cli_cache().lock() {
-            if let Some((at, ref val)) = g.workbench {
-                if at.elapsed() < CACHE_TTL {
-                    return val.clone();
+            if let Some(v) = TimedCache::get_slot(&g.workbench) {
+                return v;
+            }
+        }
+    }
+    let _flight = workbench_flight().lock().await;
+    if !force {
+        if let Ok(g) = cli_cache().lock() {
+            if let Some(v) = TimedCache::get_slot(&g.workbench) {
+                return v;
+            }
+        }
+    }
+
+    let out = match find_omnikit_root() {
+        None => json!({ "ok": false, "error": "找不到 OmniKit 倉庫目錄" }),
+        Some(root) => {
+            let script = root.join("engine").join("scripts").join("kit.py");
+            let args = vec!["run".into(), script.display().to_string(), "show".into(), "--json".into()];
+            match run_process_json(Path::new("uv"), &args, Some(&root), &[], None, CLI_TIMEOUT).await {
+                Ok(Value::Object(mut m)) => {
+                    m.insert("ok".into(), json!(true));
+                    Value::Object(m)
                 }
+                Ok(_) => json!({ "ok": false, "error": "kit.py 回傳格式非物件" }),
+                Err(e) => json!({ "ok": false, "error": e }),
             }
         }
-    }
-    let Some(root) = find_omnikit_root() else {
-        return json!({ "ok": false, "error": "找不到 OmniKit 倉庫目錄" });
     };
-    let script = root.join("engine").join("scripts").join("kit.py");
-    let args = vec!["run".into(), script.display().to_string(), "show".into(), "--json".into()];
-    match run_process_json(Path::new("uv"), &args, Some(&root), &[], None, CLI_TIMEOUT).await {
-        Ok(Value::Object(mut m)) => {
-            m.insert("ok".into(), json!(true));
-            let out = Value::Object(m);
-            if let Ok(mut g) = cli_cache().lock() {
-                g.workbench = Some((Instant::now(), out.clone()));
-            }
-            out
-        }
-        Ok(_) => json!({ "ok": false, "error": "kit.py 回傳格式非物件" }),
-        Err(e) => json!({ "ok": false, "error": e }),
+
+    if let Ok(mut g) = cli_cache().lock() {
+        g.workbench = Some(TimedCache::make_slot(out.clone()));
     }
+    out
 }
 
 pub async fn get_dispatch_stats(force: bool) -> Value {
     if !force {
         if let Ok(g) = cli_cache().lock() {
-            if let Some((at, ref val)) = g.dispatch_stats {
-                if at.elapsed() < CACHE_TTL {
-                    return val.clone();
-                }
+            if let Some(v) = TimedCache::get_slot(&g.dispatch_stats) {
+                return v;
             }
         }
     }
-    let Some(root) = find_omnikit_root() else {
-        return json!({ "ok": false, "error": "找不到 OmniKit 倉庫目錄" });
-    };
-    let d_script = root.join("engine").join("scripts").join("dispatch.py").display().to_string();
-    let p_script = root.join("engine").join("scripts").join("dispositions.py").display().to_string();
-    let stats_args = vec!["run".into(), d_script, "stats".into(), "--json".into()];
-    let due_args = vec!["run".into(), "--with".into(), "pyyaml".into(), p_script.clone(), "due".into(), "--json".into()];
-    let pend_args = vec!["run".into(), "--with".into(), "pyyaml".into(), p_script, "pending".into(), "--json".into()];
-    let (stats_res, due_res, pend_res) = tokio::join!(
-        run_process_json(Path::new("uv"), &stats_args, Some(&root), &[], None, CLI_TIMEOUT),
-        run_process_json(Path::new("uv"), &due_args, Some(&root), &[], None, CLI_TIMEOUT),
-        run_process_json(Path::new("uv"), &pend_args, Some(&root), &[], None, CLI_TIMEOUT),
-    );
-    let extract_arr = |r: Result<Value, String>| -> Vec<Value> {
-        match r {
-            Ok(Value::Array(a)) => a,
-            Ok(Value::Object(mut m)) => m.remove("items").and_then(|v| v.as_array().cloned()).unwrap_or_default(),
-            _ => Vec::new(),
+    let _flight = dispatch_flight().lock().await;
+    if !force {
+        if let Ok(g) = cli_cache().lock() {
+            if let Some(v) = TimedCache::get_slot(&g.dispatch_stats) {
+                return v;
+            }
+        }
+    }
+
+    let out = match find_omnikit_root() {
+        None => json!({ "ok": false, "error": "找不到 OmniKit 倉庫目錄", "stats": Value::Null, "due_cards": [], "pending_cards": [] }),
+        Some(root) => {
+            let d_script = root.join("engine").join("scripts").join("dispatch.py").display().to_string();
+            let p_script = root.join("engine").join("scripts").join("dispositions.py").display().to_string();
+            let stats_args = vec!["run".into(), d_script, "stats".into(), "--json".into()];
+            let due_args = vec!["run".into(), "--with".into(), "pyyaml".into(), p_script.clone(), "due".into(), "--json".into()];
+            let pend_args = vec!["run".into(), "--with".into(), "pyyaml".into(), p_script, "pending".into(), "--json".into()];
+            let (stats_res, due_res, pend_res) = tokio::join!(
+                run_process_json(Path::new("uv"), &stats_args, Some(&root), &[], None, CLI_TIMEOUT),
+                run_process_json(Path::new("uv"), &due_args, Some(&root), &[], None, CLI_TIMEOUT),
+                run_process_json(Path::new("uv"), &pend_args, Some(&root), &[], None, CLI_TIMEOUT),
+            );
+            let extract_arr = |r: Result<Value, String>| -> Vec<Value> {
+                match r {
+                    Ok(Value::Array(a)) => a,
+                    Ok(Value::Object(mut m)) => m.remove("items").and_then(|v| v.as_array().cloned()).unwrap_or_default(),
+                    _ => Vec::new(),
+                }
+            };
+            match stats_res {
+                Ok(stats @ Value::Object(_)) => json!({
+                    "ok": true,
+                    "error": Value::Null,
+                    "stats": stats,
+                    "due_cards": extract_arr(due_res),
+                    "pending_cards": extract_arr(pend_res)
+                }),
+                Ok(_) => json!({ "ok": false, "error": "dispatch.py 回傳格式異常", "stats": Value::Null, "due_cards": [], "pending_cards": [] }),
+                Err(e) => json!({ "ok": false, "error": e, "stats": Value::Null, "due_cards": [], "pending_cards": [] }),
+            }
         }
     };
-    let out = match stats_res {
-        Ok(stats @ Value::Object(_)) => json!({
-            "ok": true,
-            "error": Value::Null,
-            "stats": stats,
-            "due_cards": extract_arr(due_res),
-            "pending_cards": extract_arr(pend_res)
-        }),
-        Ok(_) => json!({ "ok": false, "error": "dispatch.py 回傳格式異常", "stats": Value::Null, "due_cards": [], "pending_cards": [] }),
-        Err(e) => json!({ "ok": false, "error": e, "stats": Value::Null, "due_cards": [], "pending_cards": [] }),
-    };
+
     if let Ok(mut g) = cli_cache().lock() {
-        g.dispatch_stats = Some((Instant::now(), out.clone()));
+        g.dispatch_stats = Some(TimedCache::make_slot(out.clone()));
     }
     out
 }
@@ -541,48 +684,72 @@ pub async fn search_mem(project_id: Option<String>, query: Option<String>) -> Va
         .chars()
         .take(120)
         .collect();
-    let script = root.join("engine").join("scripts").join("mem.py").display().to_string();
     let target_pid = if clean_pid.is_empty() { "OmniKit".to_string() } else { clean_pid.clone() };
-    if clean_q.is_empty() {
+    let cache_key = format!("{}\0{}", if clean_pid.is_empty() { "*" } else { &target_pid }, clean_q);
+
+    if let Ok(g) = cli_cache().lock() {
+        if let Some(hit) = g.get_mem(&cache_key) {
+            return hit;
+        }
+    }
+
+    let Ok(_permit) = mem_semaphore().try_acquire() else {
+        return json!({ "ok": false, "error": "記憶檢索忙碌中，請稍候再試", "items": [] });
+    };
+
+    if let Ok(g) = cli_cache().lock() {
+        if let Some(hit) = g.get_mem(&cache_key) {
+            return hit;
+        }
+    }
+
+    let script = root.join("engine").join("scripts").join("mem.py").display().to_string();
+    let out = if clean_q.is_empty() {
         let hot_args = vec!["run".into(), script, "hot".into(), "--project".into(), target_pid];
-        return match run_process_json(Path::new("uv"), &hot_args, Some(&root), &[], None, CLI_TIMEOUT).await {
+        match run_process_json(Path::new("uv"), &hot_args, Some(&root), &[], None, CLI_TIMEOUT).await {
             Ok(data) => {
                 let text = data.as_str().unwrap_or_default().to_string();
                 json!({ "ok": true, "error": Value::Null, "hot": text, "items": [] })
             }
             Err(e) => json!({ "ok": false, "error": e, "hot": "", "items": [] }),
-        };
-    }
-    let mut args = vec![
-        "run".into(),
-        script,
-        "search".into(),
-        clean_q,
-        "--project".into(),
-        target_pid,
-    ];
-    if clean_pid.is_empty() {
-        args.push("--cross-project".into());
-    }
-    args.push("--json".into());
-    match run_process_json(Path::new("uv"), &args, Some(&root), &[], None, CLI_TIMEOUT).await {
-        Ok(data) => {
-            let items = if let Some(a) = data.as_array() {
-                a.clone()
-            } else if let Some(obj) = data.as_object() {
-                obj.get("results")
-                    .or_else(|| obj.get("decisions"))
-                    .or_else(|| obj.get("items"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            json!({ "ok": true, "error": Value::Null, "raw": data, "items": items })
         }
-        Err(e) => json!({ "ok": false, "error": e, "items": [] }),
+    } else {
+        let mut args = vec![
+            "run".into(),
+            script,
+            "search".into(),
+            clean_q,
+            "--project".into(),
+            target_pid,
+        ];
+        if clean_pid.is_empty() {
+            args.push("--cross-project".into());
+        }
+        args.push("--json".into());
+        match run_process_json(Path::new("uv"), &args, Some(&root), &[], None, CLI_TIMEOUT).await {
+            Ok(data) => {
+                let items = if let Some(a) = data.as_array() {
+                    a.clone()
+                } else if let Some(obj) = data.as_object() {
+                    obj.get("results")
+                        .or_else(|| obj.get("decisions"))
+                        .or_else(|| obj.get("items"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                json!({ "ok": true, "error": Value::Null, "raw": data, "items": items })
+            }
+            Err(e) => json!({ "ok": false, "error": e, "items": [] }),
+        }
+    };
+
+    if let Ok(mut g) = cli_cache().lock() {
+        g.put_mem(cache_key, out.clone());
     }
+    out
 }
 
 struct T3Launcher {
@@ -815,44 +982,102 @@ pub async fn launch_worktree(
     }
 }
 
+/// Full retirement of legacy `:3780` cockpit server:
+/// 1. Uninstalls Startup shortcut + `\OmniKit Cockpit Watchdog` scheduled task (`cockpit.py autostart --uninstall`).
+/// 2. Stops `:3780` HTTP server if listening (`cockpit.py stop`).
+/// 3. Runs an immediate `collector.py --write-snapshot` handoff so snapshot freshness continues without gap.
 pub async fn retire_legacy_server() -> Value {
-    if !probe_legacy_cockpit_port(3780) {
-        return json!({
-            "ok": true,
-            "stopped": true,
-            "listening": false,
-            "message": "舊 :3780 伺服器目前已未執行"
-        });
-    }
     let Some(root) = find_omnikit_root() else {
+        let listening = probe_legacy_cockpit_port(3780);
         return json!({
             "ok": false,
-            "stopped": false,
-            "listening": true,
+            "stopped": !listening,
+            "listening": listening,
+            "watchdog_removed": false,
+            "collector_ok": false,
             "message": "找不到 OmniKit scripts/cockpit.py"
         });
     };
     let script = root.join("scripts").join("cockpit.py");
     if !script.is_file() {
+        let listening = probe_legacy_cockpit_port(3780);
         return json!({
             "ok": false,
-            "stopped": false,
-            "listening": true,
+            "stopped": !listening,
+            "listening": listening,
+            "watchdog_removed": false,
+            "collector_ok": false,
             "message": "找不到 scripts/cockpit.py"
         });
     }
-    let args = vec!["run".into(), script.display().to_string(), "stop".into()];
-    let res = run_process_json(Path::new("uv"), &args, Some(&root), &[], None, Duration::from_secs(15)).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Step 1: Uninstall Startup shortcut + Watchdog scheduled task
+    let uninst_args = vec![
+        "run".into(),
+        script.display().to_string(),
+        "autostart".into(),
+        "--uninstall".into(),
+    ];
+    let uninst_res = run_process_json(
+        Path::new("uv"),
+        &uninst_args,
+        Some(&root),
+        &[],
+        None,
+        Duration::from_secs(20),
+    )
+    .await;
+    let wd_still = uninst_res
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("watchdog"))
+        .is_some_and(|w| {
+            w.get("managed").and_then(Value::as_bool) == Some(true)
+                && w.get("installed").and_then(Value::as_bool) == Some(true)
+        })
+        || is_legacy_watchdog_installed();
+    let watchdog_removed = uninst_res.is_ok() && !wd_still;
+
+    // Step 2: Stop `:3780` if currently listening
+    let before = probe_legacy_cockpit_port(3780);
+    let mut stop_err: Option<String> = None;
+    if before {
+        let stop_args = vec!["run".into(), script.display().to_string(), "stop".into()];
+        if let Err(e) = run_process_json(Path::new("uv"), &stop_args, Some(&root), &[], None, Duration::from_secs(15)).await {
+            stop_err = Some(e);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
     let after = probe_legacy_cockpit_port(3780);
+    let stopped = !after;
+
+    // Step 3: Immediate collector handoff run
+    let col_res = crate::warroom::run_collector().await;
+    let collector_ok = col_res.ok;
+
+    let all_ok = watchdog_removed && stopped && collector_ok;
+    let mut reasons = Vec::new();
+    if !watchdog_removed {
+        reasons.push(uninst_res.err().unwrap_or_else(|| "看門狗排程尚未移除".into()));
+    }
+    if !stopped {
+        reasons.push(stop_err.unwrap_or_else(|| "舊 :3780 伺服器仍在監聽".into()));
+    }
+    if !collector_ok {
+        reasons.push(col_res.message);
+    }
+
     json!({
-        "ok": res.is_ok() && !after,
-        "stopped": !after,
+        "ok": all_ok,
+        "stopped": stopped,
         "listening": after,
-        "message": if !after {
-            "已停止舊 :3780 常駐伺服器，統一由本桌面指揮中心接管".to_string()
+        "watchdog_removed": watchdog_removed,
+        "watchdog_installed": !watchdog_removed,
+        "collector_ok": collector_ok,
+        "message": if all_ok {
+            "已卸載舊看門狗排程、停止 :3780 伺服器，並由本指揮中心接管定期快照採集".to_string()
         } else {
-            res.err().unwrap_or_else(|| "舊 :3780 伺服器仍在執行".into())
+            format!("退役未完全收斂：{}", reasons.join("；"))
         }
     })
 }
@@ -898,5 +1123,20 @@ mod tests {
         assert_eq!(sanitize_branch("feat/wave3-b", "S-1"), "feat/wave3-b");
         assert_eq!(sanitize_branch("../evil", "S-2026-12-02-x"), "feat/s-2026-12-02-x");
         assert_eq!(sanitize_branch("", "OmniKit"), "feat/omnikit");
+    }
+
+    #[test]
+    fn timed_cache_stores_both_positive_and_negative_entries_and_caps_mem_entries() {
+        let mut cache = TimedCache::default();
+        let neg = TimedCache::make_slot(json!({ "ok": false, "error": "timeout" }));
+        cache.workbench = Some(neg);
+        assert_eq!(TimedCache::get_slot(&cache.workbench).unwrap()["ok"], false);
+
+        for i in 0..(MEM_CACHE_MAX_ENTRIES + 5) {
+            cache.put_mem(format!("OmniKit\0q-{i}"), json!({ "ok": true, "items": [i] }));
+        }
+        assert_eq!(cache.mem_entries.len(), MEM_CACHE_MAX_ENTRIES);
+        assert!(cache.get_mem("OmniKit\0q-0").is_none());
+        assert!(cache.get_mem(&format!("OmniKit\0q-{}", MEM_CACHE_MAX_ENTRIES + 4)).is_some());
     }
 }

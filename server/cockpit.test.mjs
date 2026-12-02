@@ -9,9 +9,13 @@ import {
   CockpitSnapshotReader,
   findOmniKitRoot,
   getOmniKitCockpit,
+  getOmniKitDoctor,
+  getOmniKitWorkbench,
   isContractAtLeast21,
   launchOmniKitWorktree,
+  maybeCollectCockpitSnapshot,
   readPatchesSummary,
+  resetCockpitCliCachesForTest,
   retireLegacyCockpitServer,
   searchOmniKitMem,
 } from "./cockpit.mjs";
@@ -200,9 +204,19 @@ test("findOmniKitRoot honors dev_link config and readPatchesSummary parses patch
     const snapPath = join(dir, "snapshot.json");
     writeFileSync(snapPath, JSON.stringify(SNAPSHOT_V21), "utf8");
     const reader = new CockpitSnapshotReader({ path: snapPath });
-    const full = await getOmniKitCockpit({ reader, omnikitRoot: repo, probeLegacy: async () => false });
+    const full = await getOmniKitCockpit({
+      reader,
+      omnikitRoot: repo,
+      probeLegacy: async () => false,
+      watchdogMarkerPath: join(dir, "no-watchdog.json"),
+    });
     assert.equal(full.patches.length, 1);
-    assert.deepEqual(full.legacy_server, { port: 3780, listening: false });
+    assert.deepEqual(full.legacy_server, {
+      port: 3780,
+      listening: false,
+      watchdog_installed: false,
+      periodic_collector_active: true,
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -262,13 +276,16 @@ test("launchOmniKitWorktree enforces snapshot allowlist, local directory existen
   }
 });
 
-test("searchOmniKitMem and retireLegacyCockpitServer validate inputs and invoke allowlisted scripts", async () => {
+test("searchOmniKitMem and retireLegacyCockpitServer validate inputs, uninstall watchdog, and hand off collector", async () => {
   const dir = makeTmpDir();
+  resetCockpitCliCachesForTest();
   try {
     mkdirSync(join(dir, "engine", "scripts"), { recursive: true });
     mkdirSync(join(dir, "scripts"), { recursive: true });
     writeFileSync(join(dir, "engine", "scripts", "mem.py"), "# mem\n", "utf8");
     writeFileSync(join(dir, "scripts", "cockpit.py"), "# legacy\n", "utf8");
+    const markerPath = join(dir, "watchdog-task.json");
+    writeFileSync(markerPath, "{}", "utf8");
 
     const bad = await searchOmniKitMem({ projectId: "bad/id", query: "fts" }, { omnikitRoot: dir });
     assert.equal(bad.ok, false);
@@ -277,6 +294,10 @@ test("searchOmniKitMem and retireLegacyCockpitServer validate inputs and invoke 
     const fakeRun = async (bin, args) => {
       calls.push(args);
       if (args.includes("hot")) return { ok: true, data: "⟦omnikit-mem hv1⟧", error: null };
+      if (args.includes("autostart") && args.includes("--uninstall")) {
+        rmSync(markerPath, { force: true });
+        return { ok: true, data: { action: "uninstall", installed: false, watchdog: { managed: true, installed: false } }, error: null };
+      }
       if (args.includes("stop")) return { ok: true, data: "stopped", error: null };
       return { ok: true, data: { results: [{ doc_id: "D-1", title: "FTS5 Bigram" }] }, error: null };
     };
@@ -291,17 +312,125 @@ test("searchOmniKitMem and retireLegacyCockpitServer validate inputs and invoke 
     assert.ok(calls[1].includes("--cross-project"));
 
     let portOpen = true;
+    let collectorRuns = 0;
     const retired = await retireLegacyCockpitServer({
       omnikitRoot: dir,
       run: fakeRun,
+      watchdogMarkerPath: markerPath,
+      collect: async () => {
+        collectorRuns += 1;
+        return { ok: true, message: "collected" };
+      },
       probeLegacy: async () => {
         const cur = portOpen;
-        portOpen = false;
-        return cur;
+        if (calls.some((a) => a.includes("stop"))) portOpen = false;
+        return portOpen ? cur : false;
       },
     });
     assert.equal(retired.ok, true);
     assert.equal(retired.stopped, true);
+    assert.equal(retired.watchdog_removed, true);
+    assert.equal(retired.collector_ok, true);
+    assert.equal(collectorRuns, 1, "must immediately collect fresh snapshot on handoff");
+    assert.ok(calls.some((a) => a.includes("autostart") && a.includes("--uninstall")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("single-flight coalescing, 5s negative caching, mem concurrency cap, and periodic collector handoff", async () => {
+  const dir = makeTmpDir();
+  resetCockpitCliCachesForTest();
+  try {
+    mkdirSync(join(dir, "engine", "scripts"), { recursive: true });
+    writeFileSync(join(dir, "engine", "scripts", "doctor.py"), "# doc\n", "utf8");
+    writeFileSync(join(dir, "engine", "scripts", "kit.py"), "# kit\n", "utf8");
+    writeFileSync(join(dir, "engine", "scripts", "mem.py"), "# mem\n", "utf8");
+
+    // A) 10 concurrent getOmniKitDoctor at cold cache -> spawns === 1
+    let docSpawns = 0;
+    const slowDocRun = async () => {
+      docSpawns += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      return { ok: true, data: [{ area: "規則", status: "ok", item: "v2026", detail: "ok" }], error: null };
+    };
+    const tenDocs = await Promise.all(
+      Array.from({ length: 10 }, () => getOmniKitDoctor({ force: false, omnikitRoot: dir, run: slowDocRun })),
+    );
+    assert.equal(docSpawns, 1, "single-flight must coalesce 10 concurrent cold requests into 1 spawn");
+    assert.ok(tenDocs.every((d) => d.ok === true));
+
+    // B) 10 sequential getOmniKitWorkbench while kit.py fails -> spawns === 1 (negative cache)
+    let wbSpawns = 0;
+    const failWbRun = async () => {
+      wbSpawns += 1;
+      return { ok: false, data: null, error: "simulated timeout" };
+    };
+    for (let i = 0; i < 10; i++) {
+      const r = await getOmniKitWorkbench({ force: false, omnikitRoot: dir, run: failWbRun });
+      assert.equal(r.ok, false);
+    }
+    assert.equal(wbSpawns, 1, "5s negative cache must prevent repeated spawns on failure");
+
+    // C) 10 concurrent distinct searchOmniKitMem -> max concurrent spawns <= 2; identical query -> 1 spawn
+    let activeMem = 0;
+    let peakMem = 0;
+    let sameQuerySpawns = 0;
+    const memRun = async (_bin, args) => {
+      if (args.includes("same-term")) sameQuerySpawns += 1;
+      activeMem += 1;
+      peakMem = Math.max(peakMem, activeMem);
+      await new Promise((r) => setTimeout(r, 30));
+      activeMem -= 1;
+      return { ok: true, data: { results: [{ doc_id: "D-1", title: "hit" }] }, error: null };
+    };
+    await Promise.all(
+      Array.from({ length: 10 }, () => searchOmniKitMem({ projectId: "OmniKit", query: "same-term" }, { omnikitRoot: dir, run: memRun })),
+    );
+    assert.equal(sameQuerySpawns, 1, "identical concurrent mem search must single-flight");
+
+    const distinctResults = await Promise.all(
+      Array.from({ length: 10 }, (_, idx) =>
+        searchOmniKitMem({ projectId: "OmniKit", query: `term-${idx}` }, { omnikitRoot: dir, run: memRun }),
+      ),
+    );
+    assert.ok(peakMem <= 2, `expected peak concurrency <= 2, got ${peakMem}`);
+    assert.equal(distinctResults.filter((r) => r.ok).length, 2);
+    assert.equal(distinctResults.filter((r) => !r.ok && /忙碌中/.test(r.error)).length, 8);
+
+    // D) Periodic collector handoff runs when legacy :3780 is down and snapshot is stale/missing
+    const snapPath = join(dir, "snapshot.json");
+    let periodicCount = 0;
+    const skippedWhileLegacyUp = await maybeCollectCockpitSnapshot({
+      snapPath,
+      probeLegacy: async () => true,
+      collect: async () => ({ ok: true, message: "ok" }),
+    });
+    assert.equal(skippedWhileLegacyUp.ran, false);
+
+    const ranWhenMissing = await maybeCollectCockpitSnapshot({
+      snapPath,
+      probeLegacy: async () => false,
+      collect: async () => {
+        periodicCount += 1;
+        writeFileSync(snapPath, "{}", "utf8");
+        return { ok: true, message: "collected" };
+      },
+    });
+    assert.equal(ranWhenMissing.ran, true);
+    assert.equal(periodicCount, 1);
+
+    const skippedWhenFresh = await maybeCollectCockpitSnapshot({
+      snapPath,
+      maxAgeMs: 90_000,
+      probeLegacy: async () => false,
+      collect: async () => {
+        periodicCount += 1;
+        return { ok: true, message: "collected" };
+      },
+    });
+    assert.equal(skippedWhenFresh.ran, false);
+    assert.equal(periodicCount, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

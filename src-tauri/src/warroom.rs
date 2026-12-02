@@ -230,7 +230,7 @@ fn extract_pending_specs(doc: &Value, b2_ready: bool) -> Vec<PendingSpecItem> {
             }
             let pct = item
                 .get("pct")
-                .and_then(Value::as_i64)
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.floor() as i64)))
                 .unwrap_or_else(|| (passed * 100) / total);
             out.push(PendingSpecItem {
                 project_id: proj_id.clone(),

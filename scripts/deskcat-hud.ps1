@@ -792,8 +792,13 @@ function Sync-GlobalHotkey([string]$Combo, [string]$DrawerCombo = "Alt+O") {
         $script:registeredDrawerHotkey = $dNorm
         if ($dNorm -and ($dNorm -ine $norm)) {
             $dParsed = Parse-Hotkey $dNorm
-            if ($dParsed) {
-                [void][DeskCatWin32]::RegisterHotKey($script:hudHwnd, $script:HOTKEY_DRAWER_ID, $dParsed.Mods, $dParsed.Vk)
+            if (-not $dParsed) {
+                try { [void](Invoke-DeskCatApi "report_hotkey_status" @{ error = "不支援的戰情抽屜快捷鍵格式：$dNorm" }) } catch {}
+            } else {
+                $dOk = [DeskCatWin32]::RegisterHotKey($script:hudHwnd, $script:HOTKEY_DRAWER_ID, $dParsed.Mods, $dParsed.Vk)
+                if (-not $dOk) {
+                    try { [void](Invoke-DeskCatApi "report_hotkey_status" @{ error = "戰情抽屜快捷鍵 $dNorm 已被其他程式佔用" }) } catch {}
+                }
             }
         }
     }

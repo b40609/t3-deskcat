@@ -670,8 +670,17 @@ fn apply_hotkeys(app: &AppHandle, combo: &str, drawer_combo: &str) -> Option<Str
     }
     let c2 = drawer_combo.trim();
     if !c2.is_empty() && !c2.eq_ignore_ascii_case(c1) {
-        if let Ok(sc2) = c2.parse::<Shortcut>() {
-            let _ = gs.register(sc2);
+        match c2.parse::<Shortcut>() {
+            Ok(sc2) => {
+                if gs.register(sc2).is_err() && primary_err.is_none() {
+                    primary_err = Some(tr!("{combo} 無法註冊，可能已被其他程式佔用", combo = c2));
+                }
+            }
+            Err(_) => {
+                if primary_err.is_none() {
+                    primary_err = Some(tr!("{combo} 不是有效的快捷鍵", combo = c2));
+                }
+            }
         }
     }
     primary_err
@@ -974,7 +983,7 @@ async fn refresh_omnikit_cockpit(app: AppHandle) -> serde_json::Value {
     if let Ok(wr) = tauri::async_runtime::spawn_blocking(warroom::load_current).await {
         let _ = app.emit("omnikit-warroom", &wr);
     }
-    let _ = app.emit("omnikit-cockpit-updated", &view);
+    let _ = app.emit("cockpit-updated", &view);
     view
 }
 
@@ -1174,6 +1183,7 @@ fn open_omnikit_url(url: String) -> Result<(), String> {
 fn spawn_warroom_poll(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
+            let collected = cockpit::maybe_collect_periodic().await;
             let view = tauri::async_runtime::spawn_blocking(|| {
                 let view = warroom::load_current();
                 let fresh = warroom::state()
@@ -1189,6 +1199,11 @@ fn spawn_warroom_poll(app: AppHandle) {
                     let _ = app.notification().builder().title(&title).body(&body).show();
                 }
                 let _ = app.emit("omnikit-warroom", &view);
+            }
+            if collected {
+                if let Ok(cp) = tauri::async_runtime::spawn_blocking(cockpit::load_cockpit_sync).await {
+                    let _ = app.emit("cockpit-updated", &cp);
+                }
             }
             tokio::time::sleep(Duration::from_secs(warroom::POLL_SECS)).await;
         }

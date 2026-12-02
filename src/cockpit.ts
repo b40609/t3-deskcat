@@ -128,7 +128,12 @@ interface CockpitSnapshot {
     };
   } | null;
   patches?: Array<Record<string, string>>;
-  legacy_server?: { port: number; listening: boolean };
+  legacy_server?: {
+    port: number;
+    listening: boolean;
+    watchdog_installed?: boolean;
+    periodic_collector_active?: boolean;
+  };
 }
 
 interface DoctorPayload {
@@ -1189,6 +1194,13 @@ function renderDoctorPane() {
   const drawerHk = appSettings?.drawerHotkey ?? "Alt+O";
   const panelHk = appSettings?.hotkey ?? "Ctrl+T";
   const legacyListening = Boolean(cockpitSnap?.legacy_server?.listening);
+  const legacyWatchdog = Boolean(cockpitSnap?.legacy_server?.watchdog_installed);
+  const legacyActive = legacyListening || legacyWatchdog;
+  const legacyStatusText = legacyListening
+    ? `舊 :3780 伺服器執行中${legacyWatchdog ? "（含看門狗排程）" : ""}`
+    : legacyWatchdog
+      ? "舊看門狗排程仍啟用（可能自動拉起 :3780）"
+      : "已退役收斂（本指揮中心每 90 秒自動採集快照）";
 
   const deskcatSection = `<section class="surface">
     <div class="surface-head">
@@ -1238,16 +1250,14 @@ function renderDoctorPane() {
         <div class="data-row">
           <div class="row-main">
             <div class="row-title-line">
-              <span class="row-title">舊版常駐伺服器收斂（127.0.0.1:3780）</span>
-              <span class="pill ${legacyListening ? "pill-warn" : "pill-good"}">${
-                legacyListening ? "偵測到舊 :3780 仍在執行" : "已收斂（:3780 未佔用）"
-              }</span>
+              <span class="row-title">舊版常駐伺服器與看門狗收斂（127.0.0.1:3780）</span>
+              <span class="pill ${legacyActive ? "pill-warn" : "pill-good"}">${esc(legacyStatusText)}</span>
             </div>
-            <span class="row-sub">Wave 3 將呈現層統一整併至本指揮中心與按需唯讀檢視，無需雙開兩個本地常駐伺服器</span>
+            <span class="row-sub">一鍵卸載舊 Startup 自啟與看門狗排程、停止 :3780，並由本單一宿主接管定期快照採集與按需 Tailscale 唯讀檢視</span>
           </div>
           ${
-            legacyListening
-              ? `<button type="button" class="btn btn-subtle btn-sm" id="btn-retire-3780">停用舊 :3780 常駐伺服器</button>`
+            legacyActive
+              ? `<button type="button" class="btn btn-subtle btn-sm" id="btn-retire-3780">退役舊 :3780 與看門狗</button>`
               : ""
           }
         </div>
@@ -1552,20 +1562,29 @@ function bindEvents() {
     const retireBtn = target.closest<HTMLButtonElement>("#btn-retire-3780");
     if (retireBtn) {
       retireBtn.disabled = true;
-      retireBtn.textContent = "正在停用…";
+      retireBtn.textContent = "正在退役…";
       try {
-        const res = await call<{ ok: boolean; stopped: boolean; listening: boolean; message: string }>(
-          "retire_legacy_cockpit_server",
-        );
+        const res = await call<{
+          ok: boolean;
+          stopped: boolean;
+          listening: boolean;
+          watchdog_installed?: boolean;
+          message: string;
+        }>("retire_legacy_cockpit_server");
         if (cockpitSnap) {
-          cockpitSnap.legacy_server = { port: 3780, listening: Boolean(res.listening) };
+          cockpitSnap.legacy_server = {
+            port: 3780,
+            listening: Boolean(res.listening),
+            watchdog_installed: Boolean(res.watchdog_installed),
+            periodic_collector_active: true,
+          };
         }
         renderDoctorPane();
-        showToast(res.message || "已更新 :3780 狀態");
+        showToast(res.message || "已更新 :3780 退役狀態");
       } catch (err) {
-        showToast(`停用失敗：${(err as Error).message}`);
+        showToast(`退役失敗：${(err as Error).message}`);
         retireBtn.disabled = false;
-        retireBtn.textContent = "停用舊 :3780 常駐伺服器";
+        retireBtn.textContent = "退役舊 :3780 與看門狗";
       }
     }
   });
