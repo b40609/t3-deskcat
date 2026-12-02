@@ -21,3 +21,10 @@
    - 沒附截圖與檢查輸出，只能寫「已實作，未驗證」，不能寫「完成」，也不能把畫面驗證標成「卡在使用者」：同一份 bundle 在本機就能截。使用者要拍板的只有「喜不喜歡」，不是「有沒有照規格出現」。
    - 截圖的限制要寫明：headless 沒有 Windows 的 DWM Acrylic 毛玻璃，背景是純色；系統匣圖示不在截圖範圍，改動要靠 `cargo test` 的 `tray_icon` 測試。
    - 部署：`npm run deploy:local` 任何一步失敗都會印 `DEPLOY FAILED` 並 exit 1；只有看到 `Deployed and verified successfully` 而且 exit 0 才能回報已部署。
+
+4. **交付即落地：自動重建、雙端生效驗證與推送 GitHub（不需等使用者提醒）**
+   - 凡改動前端（`src/`、`*.html`）或 Web 版服務（`server/`），宣布完成前一律主動完成以下全套收尾：
+     1. 執行 `npm run build` 更新 `dist/`，跑完 `npm test`（若有改 `src-tauri/` 同步跑 `cargo test --manifest-path src-tauri/Cargo.toml --lib`）與第 3 條實際設定截圖檢查（`npm run shot`）。
+     2. 立即讓**電腦端與手機端**生效：若本機正在執行 `node server/index.mjs` 且 `scripts/deskcat-hud.ps1` 保活中，停止舊 `node` 進程讓 HUD 的 `Ensure-WebServer` 自動拉起獨立新進程（維持不中斷 HUD、不啟動無簽章 exe）。
+     3. 實測電腦端（`http://127.0.0.1:8765/panel.html`）與手機端（Tailscale `http://<tailscale-ip>:8765/panel.html`）實際伺服的 `panel-*.js` 與最新 `dist/panel.html` 一致，且 `POST /api/invoke/get_snapshot` 已有新 `buildId`（讓開著的電腦／手機頁自動熱重載）。
+     4. 確認 repo git 身分後直接 `git commit` 並 `git push` 至 GitHub，完工回報附上 commit SHA、測試輸出、截圖路徑與電腦／手機雙端實測結果。
