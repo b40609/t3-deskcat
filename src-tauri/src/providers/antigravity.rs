@@ -65,6 +65,39 @@ pub(crate) fn cache_has_fresh_limits(cache_path: &Path, now: i64) -> bool {
     !primary.is_empty() || !extra.is_empty()
 }
 
+/// Read the local snapshot emitted by the official interactive CLI status line only.
+pub(crate) fn read_observation(id: &str, name: &str, now: i64) -> Option<AccountQuota> {
+    let slug = id.strip_prefix("ag:")?;
+    if slug.is_empty() || slug.len() > 120 ||
+        !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return None;
+    }
+    let path = dirs::config_dir()?.join("t3-deskcat").join("agy-observations").join(format!("agy-{slug}.json"));
+    read_t3_observation(&path, id, name, now)
+}
+
+pub(crate) fn read_t3_observation(path: &Path, id: &str, name: &str, now: i64) -> Option<AccountQuota> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let limits = extract_usage_limits(&raw)?;
+    let updated_at = limits.get("checkedAt")?.as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())?.timestamp();
+    if updated_at > now + 60 {
+        return None;
+    }
+    // This is an observation, so preserve the recorded value across window resets.
+    let (primary, extra) = parse_t3_windows(&limits, 0);
+    let basis = if primary.is_empty() { &extra } else { &primary };
+    let effective_remaining = basis.iter().map(|w| w.remaining_percent).min()?;
+    let stale = now - updated_at > MAX_CACHE_AGE_SECS ||
+        primary.iter().chain(&extra).any(|w| w.reset_at.is_some_and(|reset| reset <= now));
+    Some(AccountQuota {
+        id: id.into(), name: name.into(), provider: ProviderKind::Antigravity, plan: None,
+        effective_remaining, primary_windows: primary, extra_windows: extra,
+        status: if stale { "stale" } else { "ok" }.into(),
+        error: stale.then(|| crate::tr!("顯示上次記錄的額度")), updated_at,
+    })
+}
+
 pub(crate) fn quota_from_cache_text(
     id: String,
     name: String,

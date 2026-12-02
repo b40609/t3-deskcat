@@ -650,7 +650,8 @@
 
       <!-- Quick account context menu (right-click or ⋯ button) -->
       <div id="acc-ctx-menu" class="ctx-menu hidden" role="menu">
-        <button type="button" class="ctx-item hidden" data-ctx="agy-login" data-i18n>以官方 agy 登入…</button>
+        <button type="button" class="ctx-item hidden" data-ctx="agy-login" data-i18n>連結 Google</button>
+        <button type="button" class="ctx-item hidden" data-ctx="agy-view" data-i18n>查看官方額度</button>
         <button type="button" class="ctx-item danger hidden" data-ctx="agy-logout" data-i18n>移除 agy 獨立登入</button>
         <button type="button" class="ctx-item" data-ctx="rename" data-i18n>重新命名…</button>
         <button type="button" class="ctx-item" data-ctx="top" data-i18n>移到最上方</button>
@@ -669,6 +670,23 @@
           </div>
         </form>
       </div>
+
+      <dialog id="agy-connect" class="modal-card agy-connect">
+        <form id="agy-connect-form">
+          <h2 class="modal-title" id="agy-connect-title" data-i18n>連結 Google</h2>
+          <p id="agy-connect-account"></p>
+          <p id="agy-connect-status" role="status" aria-live="polite"></p>
+          <a id="agy-connect-browser" class="btn hidden" target="_blank" rel="noopener noreferrer" data-i18n>在瀏覽器開啟 Google</a>
+          <label id="agy-connect-code-label" class="hidden">
+            <span data-i18n>貼上 Google 授權碼</span>
+            <input id="agy-connect-code" class="text-input modal-input" type="password" maxlength="2048" autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="modal-actions">
+            <button type="button" id="agy-connect-close" class="btn" data-i18n>關閉</button>
+            <button type="submit" id="agy-connect-submit" class="btn btn-primary" data-i18n>連結 Google</button>
+          </div>
+        </form>
+      </dialog>
 
       <!-- Frameless desktop resize handles -->
       <div class="resize-handles desktop-only" aria-hidden="true">

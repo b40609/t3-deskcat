@@ -10,15 +10,16 @@ import { dirname, extname, join, resolve } from "node:path";
 import QRCode from "qrcode";
 
 import {
+  buildIsolatedEnv,
   clearAgyProfileLogin,
-  fetchAntigravityCliQuota,
+  findAgy,
   hasProfileSignin,
   launchAgyProfileLogin,
   profileHomeForAccount,
 } from "./antigravity-cli.mjs";
 import { credStamp, discoverAccounts, recentActivityTs, t3DisabledInstanceIds } from "./discovery.mjs";
 import { validateInvokeRequest } from "./http-guard.mjs";
-import { effectiveCredChanged, minIntervalFor, probeGate } from "./probe-policy.mjs";
+import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
 import {
   fetchAntigravityQuota,
   fetchClaudeQuota,
@@ -27,6 +28,8 @@ import {
   readLocalCodexQuota,
 } from "./providers.mjs";
 import { setPriceOverrides, UsageLedger } from "./usage.mjs";
+import { readAntigravityObservation, historicalAntigravityQuota } from "./agy-observation.mjs";
+import { createAgyConnect } from "./agy-connect.mjs";
 import { getWarRoom, refreshWarRoom, safeOpenUrl } from "./warroom.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -55,6 +58,7 @@ const PID_PATH = join(CONFIG_DIR, "web-server.pid");
 const MAX_BODY = 12 * 1024 * 1024;
 const SCHEDULER_TICK_MS = 30_000;
 const ACTIVE_WINDOW_SECS = 15 * 60;
+const agyConnect = createAgyConnect();
 const RATELIMIT_BASE_SECS = 120;
 const RATELIMIT_MAX_SECS = 1800;
 const ERROR_BASE_SECS = 60;
@@ -889,6 +893,10 @@ function writeQuotaContract(accounts, discoveredById, cache, now) {
       provider: acc.provider,
       displayName: acc.name,
       sourceKind: meta?.sourceKind ?? "unknown",
+      ...(acc.provider === "antigravity" ? {
+        ...(windows.length ? { quotaSource: acc.quotaSource ?? "t3_cache" } : {}),
+        agyConnected: Boolean(state.agyProfileSignedIn[acc.id]),
+      } : {}),
       bindings: meta
         ? {
             ...(meta.t3InstanceId ? { t3InstanceId: meta.t3InstanceId } : {}),
@@ -1027,8 +1035,6 @@ const state = {
   usageToday: {},
   usageSummary: {},
   agyProfileSignedIn: {},
-  prevProfileSignedIn: new Set(),
-  profileSigninInitialized: false,
   lastUsageScan: 0,
   refreshPromise: null,
   loggedIds: "",
@@ -1462,31 +1468,11 @@ async function _doRefresh(reason) {
 
   const results = new Map();
   const claudeDue = [];
-  const otherDue = [];
+  const codexDue = [];
   // Read once per refresh; read/parse failure = nothing disabled (never blocks refreshing).
   const t3Disabled = t3DisabledInstanceIds();
-  const anyAgActive = discovered.some(
-    (a) => a.provider === "antigravity" && now - recentActivityTs(a) <= ACTIVE_WINDOW_SECS,
-  );
-  const nextProfileSignedIn = {};
-  const newlySignedInProfiles = new Set();
-  for (const acc of discovered) {
-    if (acc.kind !== "antigravity") continue;
-    const signed = hasProfileSignin(acc.id);
-    nextProfileSignedIn[acc.id] = signed;
-    // First refresh only records baseline sign-ins; never treat pre-existing logins on restart
-    // as freshly signed-in.
-    if (state.profileSigninInitialized && signed && !state.prevProfileSignedIn.has(acc.id)) {
-      newlySignedInProfiles.add(acc.id);
-      state.cache.clearExpired(acc.id);
-    }
-  }
-  state.profileSigninInitialized = true;
-  state.agyProfileSignedIn = nextProfileSignedIn;
-  state.prevProfileSignedIn = new Set(
-    Object.entries(nextProfileSignedIn)
-      .filter(([, v]) => v)
-      .map(([k]) => k),
+  state.agyProfileSignedIn = Object.fromEntries(
+    discovered.filter((acc) => acc.kind === "antigravity").map((acc) => [acc.id, hasProfileSignin(acc.id)]),
   );
 
   for (const acc of discovered) {
@@ -1521,67 +1507,40 @@ async function _doRefresh(reason) {
         results.set(acc.id, state.cache.reconcile(localQ, null, now));
         continue;
       }
-    } else if (acc.kind === "antigravity") {
-      // 1. Always check T3's zero-network local cache first (auto-resumes if T3 ACP adds limits).
-      const isDisabled = Boolean(acc.t3InstanceId && t3Disabled.has(acc.t3InstanceId));
-      if (isDisabled) {
-        state.cache.clearLastGood(acc.id);
-        results.set(
-          acc.id,
-          state.cache.reconcile(
-            { ...placeholder, status: "idle", error: "T3 已停用這個實例，不查詢額度" },
-            null,
-            now,
-          ),
-        );
+    } else if (acc.provider === "antigravity") {
+      if (acc.t3InstanceId && t3Disabled.has(acc.t3InstanceId)) {
+        results.set(acc.id, { ...placeholder, status: "idle", error: "T3 已停用這個實例，不查詢額度" });
         continue;
       }
-      const out = await fetchAntigravityQuota(acc);
-      if (out.quota.status === "ok") {
-        results.set(acc.id, state.cache.reconcile(out.quota, null, now));
-        continue;
+      const t3 = acc.kind === "antigravity" ? (await fetchAntigravityQuota(acc, { preserveObservation: true })).quota : null;
+      const observed = readAntigravityObservation(CONFIG_DIR, acc.id, acc.name, now);
+      const t3WithWindows = t3 && (t3.primaryWindows.length || t3.extraWindows.length) ? { ...t3, quotaSource: "t3_cache" } : null;
+      const chosen = observed && (!t3WithWindows || observed.updatedAt >= t3WithWindows.updatedAt)
+        ? observed
+        : t3WithWindows;
+      const retained = historicalAntigravityQuota(state.cache.last_good[acc.id], acc.name);
+      if (chosen?.status === "ok" && (!retained || chosen.updatedAt >= retained.updatedAt)) {
+        results.set(acc.id, state.cache.reconcile(chosen, null, now));
+      } else {
+        results.set(acc.id, chosen && (!retained || chosen.updatedAt >= retained.updatedAt)
+          ? chosen
+          : retained ?? t3 ?? { ...placeholder, status: "idle" });
       }
-      // 2. If the user has signed into a dedicated DeskCat `agy` profile home for this account,
-      //    fall through to the gentle sequential `agy -p /usage` scheduler (zero T3 token reads).
-      if (!state.agyProfileSignedIn[acc.id]) {
-        state.cache.clearLastGood(acc.id);
-        results.set(acc.id, state.cache.reconcile(out.quota, null, now));
-        continue;
-      }
+      continue;
     }
 
-    const standaloneCli = acc.kind === "antigravity_cli";
-    const profileCli = acc.kind === "antigravity" && Boolean(state.agyProfileSignedIn[acc.id]);
-    const justSignedIn = newlySignedInProfiles.has(acc.id);
-
-    // Antigravity ignores credential rewrites as a probe trigger (see effectiveCredChanged).
     const isChanged = effectiveCredChanged(acc.provider, credChanged.has(acc.id));
-    if (reason === "discover" && !isChanged && !justSignedIn && (state.cache.last_good[acc.id] || state.cache.isKnownExpired(acc.id))) {
+    if (reason === "discover" && !isChanged && (state.cache.last_good[acc.id] || state.cache.isKnownExpired(acc.id))) {
       results.set(acc.id, state.cache.skipped(acc.id, placeholder, now));
       continue;
     }
 
-    if (state.cache.isKnownExpired(acc.id) && !isChanged && !justSignedIn && reason !== "manual" && reason !== "startup") {
+    if (state.cache.isKnownExpired(acc.id) && !isChanged && reason !== "manual" && reason !== "startup") {
       results.set(acc.id, state.cache.skipped(acc.id, placeholder, now));
       continue;
     }
 
-    const active = standaloneCli ? anyAgActive : now - recentActivityTs(acc) <= ACTIVE_WINDOW_SECS;
-    const gate = probeGate({
-      provider: acc.provider,
-      active,
-      t3Disabled: Boolean(acc.t3InstanceId && t3Disabled.has(acc.t3InstanceId)),
-      standaloneCli,
-      profileCli,
-    });
-    if (gate !== "proceed") {
-      // No network: keep showing the last cached numbers with their own updatedAt.
-      // Without any cache the card reads "idle, updates on next use".
-      const note = gate === "skip-t3-disabled" ? "T3 已停用這個實例，不查詢額度" : null;
-      const shown = state.cache.skipped(acc.id, { ...placeholder, status: "idle", error: note }, now);
-      results.set(acc.id, shown.error == null && note ? { ...shown, error: note } : shown);
-      continue;
-    }
+    const active = now - recentActivityTs(acc) <= ACTIVE_WINDOW_SECS;
     const resetPassed = state.cache.hasPassedReset(acc.id, now);
     const minInterval = minIntervalFor({
       provider: acc.provider,
@@ -1590,13 +1549,9 @@ async function _doRefresh(reason) {
       credChanged: isChanged,
       resetPassed,
       claudeMinIntervalSecs: state.settings.claudeMinIntervalSecs,
-      standaloneCli,
-      profileCli,
     });
-    // Always route through mayFetch so rate-limit/error backoff is strictly honored
-    // even when a profile just signed in (`justSignedIn` only zeroes minInterval, never 429 cooldown).
-    const allowRetryErrors = reason === "manual" || reason === "startup" || isChanged || justSignedIn;
-    const shouldFetch = state.cache.mayFetch(acc.id, now, justSignedIn ? 0 : minInterval, allowRetryErrors);
+    const allowRetryErrors = reason === "manual" || reason === "startup" || isChanged;
+    const shouldFetch = state.cache.mayFetch(acc.id, now, minInterval, allowRetryErrors);
 
     if (!shouldFetch) {
       results.set(acc.id, state.cache.skipped(acc.id, placeholder, now));
@@ -1604,7 +1559,7 @@ async function _doRefresh(reason) {
     }
 
     if (acc.provider === "claude") claudeDue.push(acc);
-    else otherDue.push(acc);
+    else codexDue.push(acc);
   }
 
   // Run Claude sequentially (gentle spacing to avoid 429).
@@ -1619,79 +1574,6 @@ async function _doRefresh(reason) {
     }
     results.set(acc.id, state.cache.reconcile(out.quota, out.retryAfterSecs, ts));
   }
-
-  // Official `agy -p /usage` accounts (standalone native CLI + user-signed-in profile homes):
-  // strictly sequential with 1.2-2.5s jitter after real CLI hits and 2x-429 circuit breaker.
-  const agCliDue = otherDue.filter((a) => a.provider === "antigravity");
-  const codexDue = otherDue.filter((a) => a.provider !== "antigravity");
-
-  const runAgCli = async () => {
-    let prevNetworkHit = false;
-    let consecutive429 = 0;
-    for (let idx = 0; idx < agCliDue.length; idx++) {
-      const acc = agCliDue[idx];
-      const ts = nowSec();
-      if (consecutive429 >= 2) {
-        results.set(
-          acc.id,
-          state.cache.skipped(
-            acc.id,
-            {
-              id: acc.id,
-              provider: acc.provider,
-              name: acc.name,
-              plan: null,
-              effectiveRemaining: 0,
-              primaryWindows: [],
-              extraWindows: [],
-              status: "idle",
-              error: null,
-              updatedAt: ts,
-            },
-            ts,
-          ),
-        );
-        continue;
-      }
-      if (prevNetworkHit) {
-        const jitterMs = 1200 + Math.floor(Math.random() * 1301);
-        await new Promise((r) => setTimeout(r, jitterMs));
-      }
-      const probeTs = nowSec();
-      try {
-        const opts = acc.kind === "antigravity" ? { profileHome: profileHomeForAccount(acc.id) } : {};
-        const out = await fetchAntigravityCliQuota(acc, opts);
-        if (out.networkHit) state.cache.noteAttempt(acc.id, probeTs);
-        prevNetworkHit = Boolean(out.networkHit);
-        if (out.quota.status === "cooldown") consecutive429 += 1;
-        else if (out.networkHit) consecutive429 = 0;
-        results.set(acc.id, state.cache.reconcile(out.quota, out.retryAfterSecs, probeTs));
-      } catch (err) {
-        logLine(`agy cli probe error (${acc.id}): ${err?.message ?? err}`);
-        state.cache.noteAttempt(acc.id, probeTs);
-        prevNetworkHit = true;
-        results.set(
-          acc.id,
-          state.cache.reconcile(
-            {
-              id: acc.id,
-              provider: "antigravity",
-              name: acc.name,
-              plan: null,
-              effectiveRemaining: 0,
-              primaryWindows: [],
-              extraWindows: [],
-              status: "error",
-              error: `agy 查詢失敗：${err?.message ?? err}`,
-              updatedAt: probeTs,
-            },
-            null,
-            probeTs,
-          ),
-        );
-      }
-    }
-  };
 
   const runCodexPool = async () => {
     let nextIdx = 0;
@@ -1710,7 +1592,7 @@ async function _doRefresh(reason) {
     );
   };
 
-  await Promise.all([runAgCli(), runCodexPool()]);
+  await runCodexPool();
 
   const accounts = discovered.map((acc) => results.get(acc.id)).filter(Boolean);
   const doneTs = nowSec();
@@ -1955,6 +1837,48 @@ async function handleInvoke(cmd, args, ctx = {}) {
     requireLoopback();
     return { activeAccountId: state.activeAccountId };
   }
+  if (cmd === "agy_connect_start") {
+    requireLoopback();
+    const accountId = String(args?.accountId ?? "");
+    if (!state.allDiscovered.some((account) => account.id === accountId && account.kind === "antigravity")) {
+      throw Object.assign(new Error("找不到這個 Antigravity 帳號"), { code: 400 });
+    }
+    return agyConnect.start(accountId, args?.force === true);
+  }
+  if (cmd === "agy_connect_update") {
+    requireLoopback();
+    const action = args?.action;
+    const view = agyConnect.update(args?.flowId, action, args?.code);
+    if (view.phase === "connected" && action === "status") {
+      await runRefresh("discover").catch(() => {});
+    }
+    return view;
+  }
+  if (cmd === "view_official_agy_quota") {
+    requireLoopback();
+    const accountId = String(args?.accountId ?? "");
+    const found = state.allDiscovered.find((account) => account.id === accountId && account.kind === "antigravity");
+    const home = found && hasProfileSignin(accountId) && profileHomeForAccount(accountId);
+    const exe = home && findAgy();
+    if (!home || !exe || process.platform !== "win32") {
+      throw Object.assign(new Error("請先連結這個 Google 帳號"), { code: 400 });
+    }
+    const env = {
+      ...buildIsolatedEnv(home),
+      DESKCAT_LOGIN_EXE: exe,
+      DESKCAT_AGY_NODE: process.execPath,
+      DESKCAT_AGY_STATUSLINE: join(REPO_ROOT, "scripts", "agy-quota-statusline.mjs"),
+      DESKCAT_AGY_OBSERVATION_DIR: CONFIG_DIR,
+      DESKCAT_AGY_OBSERVATION_ID: accountId,
+    };
+    await new Promise((resolveSpawn, reject) => {
+      const child = spawn("cmd.exe", ["/c", "start", "Antigravity Models and Quota", "powershell.exe", "-NoProfile", "-File",
+        join(REPO_ROOT, "scripts", "agy-view-quota.ps1")], { env, cwd: home, stdio: "ignore" });
+      child.once("error", reject);
+      child.once("close", (code) => code === 0 ? resolveSpawn() : reject(new Error("無法開啟官方額度畫面")));
+    });
+    return null;
+  }
   if (cmd === "launch_agy_profile_login") {
     requireLoopback();
     const accountId = String(args?.accountId ?? "").trim();
@@ -2126,6 +2050,11 @@ async function handleRequest(req, res) {
   }
 
   if (pathname === "/" || pathname === "/index.html" || pathname === "/panel.html") {
+    const cockpitPort = validPort(process.env.OMNIKIT_COCKPIT_PORT || 3780, 3780);
+    res.setHeader("Content-Security-Policy",
+      new URLSearchParams((req.url ?? "").split("?")[1]).has("embed-agy") && isLoopbackIp(peer)
+        ? `frame-ancestors 'self' http://127.0.0.1:${cockpitPort} http://localhost:${cockpitPort}`
+        : "frame-ancestors 'self'");
     const panelFile = join(DIST_DIR, "panel.html");
     if (existsSync(panelFile)) return send(res, 200, "text/html; charset=utf-8", readFileSync(panelFile));
     if (existsSync(FALLBACK_MOBILE_HTML)) return send(res, 200, "text/html; charset=utf-8", readFileSync(FALLBACK_MOBILE_HTML));

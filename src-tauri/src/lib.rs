@@ -17,6 +17,7 @@ mod notify_state;
 mod providers;
 mod quota_cache;
 mod quota_contract;
+mod agy_connect;
 mod ranking;
 mod settings;
 mod support;
@@ -85,10 +86,6 @@ const AG_CLI_IDLE_SECS: i64 = 900;
 const AG_CLI_TRIGGERED_SECS: i64 = 180;
 const AG_CLI_MANUAL_SECS: i64 = 60;
 
-const AG_PROFILE_ACTIVE_SECS: i64 = 300;
-const AG_PROFILE_IDLE_SECS: i64 = 1800;
-const AG_PROFILE_TRIGGERED_SECS: i64 = 180;
-const AG_PROFILE_MANUAL_SECS: i64 = 60;
 
 const CODEX_ACTIVE_SECS: i64 = 120;
 const CODEX_IDLE_SECS: i64 = 600;
@@ -173,10 +170,6 @@ struct InnerState {
     last_usage_today: HashMap<String, usage_stats::UsageToday>,
     /// Cached rolling 5h / today / 7d local usage summary per account.
     last_usage_summary: HashMap<String, usage_stats::UsageSummary>,
-    /// Tracks which Antigravity accounts had signed-in DeskCat `agy` profiles on the previous pass.
-    prev_agy_profile_signed_in: HashSet<String>,
-    /// False until the first refresh records baseline profile sign-ins (so restarts never bypass cooldowns).
-    profile_signin_initialized: bool,
 }
 
 #[derive(Clone, Default, serde::Serialize)]
@@ -932,6 +925,26 @@ async fn refresh_omnikit_warroom(app: AppHandle) -> warroom::WarRoomView {
     view
 }
 
+#[tauri::command]
+async fn agy_connect_start(
+    state: tauri::State<'_, SharedState>,
+    account_id: String,
+    force: Option<bool>,
+) -> Result<agy_connect::View, String> {
+    let known = state.0.lock().ok().and_then(|guard| {
+        guard.snapshot.as_ref().map(|snapshot| snapshot.agy_profile_signed_in.contains_key(&account_id))
+    }).unwrap_or(false);
+    if !known {
+        return Err(tr!("找不到這個 Antigravity 帳號"));
+    }
+    agy_connect::start(account_id, force == Some(true))
+}
+
+#[tauri::command]
+fn agy_connect_update(flow_id: String, action: String, code: Option<String>) -> Result<agy_connect::View, String> {
+    agy_connect::update(&flow_id, &action, code)
+}
+
 /// Opens an interactive terminal running official `agy` in the account's isolated DeskCat profile home.
 #[tauri::command]
 async fn launch_agy_profile_login(
@@ -981,7 +994,6 @@ async fn clear_agy_profile_login(
     if let Ok(mut g) = state.0.lock() {
         g.cache.clear_last_good(&id);
         g.cache.clear_expired(&id);
-        g.prev_agy_profile_signed_in.remove(&id);
         g.cache.save();
     }
     Ok(run_refresh(&app, &state, RefreshReason::Manual).await)
@@ -1545,11 +1557,6 @@ async fn run_refresh(
     // Standalone `agy` CLI reflects whichever account is signed into `agy`, even when the
     // user works in T3 Code; treat any active Antigravity account as CLI activity so it polls
     // gently every 5 min while active and drops to 15 min when idle.
-    let any_ag_active = discovered.iter().any(|a| {
-        discovered_provider(a) == ProviderKind::Antigravity
-            && activity::is_account_active(a.id(), now_start, ACTIVE_WINDOW_SECS)
-    });
-    // Scan profile sign-in filenames outside the state Mutex (zero lock contention on FS I/O).
     let mut agy_profile_signed_in: HashMap<String, bool> = HashMap::new();
     for acc in &discovered {
         if matches!(acc, DiscoveredAccount::Antigravity { .. }) {
@@ -1557,22 +1564,6 @@ async fn run_refresh(
             let signed = providers::antigravity_cli::has_profile_signin(&id);
             agy_profile_signed_in.insert(id, signed);
         }
-    }
-    let mut newly_signed_in_profiles: HashSet<String> = HashSet::new();
-    if let Ok(mut guard) = state.0.lock() {
-        if guard.profile_signin_initialized {
-            for (id, &signed) in &agy_profile_signed_in {
-                if signed && !guard.prev_agy_profile_signed_in.contains(id) {
-                    newly_signed_in_profiles.insert(id.clone());
-                    guard.cache.clear_expired(id);
-                }
-            }
-        }
-        guard.profile_signin_initialized = true;
-        guard.prev_agy_profile_signed_in = agy_profile_signed_in
-            .iter()
-            .filter_map(|(k, &v)| v.then_some(k.clone()))
-            .collect();
     }
 
     for acc in discovered {
@@ -1647,61 +1638,45 @@ async fn run_refresh(
             }
         }
 
-        // T3 Antigravity:
-        // 1. Zero-network local cache read (`~/.t3/caches/<instance>.json`, top-level `usageLimits` only).
-        // 2. If T3 cache has no fresh limits and the user signed into a dedicated DeskCat `agy` profile home
-        //    for this account, fall through to the gentle sequential `agy -p /usage` scheduler.
-        // 3. Otherwise clear any legacy pre-M1 `last_good` snapshot and show the offline local-usage card.
-        let mut profile_cli = false;
-        if let DiscoveredAccount::Antigravity { ref cache_path, .. } = acc {
-            let t3_disabled = acc
-                .origin()
-                .t3_instance_id
-                .as_ref()
+        if provider == ProviderKind::Antigravity {
+            let disabled = acc.origin().t3_instance_id.as_ref()
                 .is_some_and(|iid| t3_disabled_ids.contains(iid));
-            if t3_disabled {
-                if let Ok(mut g) = state.0.lock() {
-                    g.cache.clear_last_good(&id);
-                }
-                let mut disabled_q = placeholder.clone();
-                disabled_q.status = "idle".to_string();
-                disabled_q.error = Some(tr!("T3 已停用這個實例，不查詢額度"));
-                local_fresh_results.push(AccountResult {
-                    outcome: FetchOutcome::local(disabled_q),
-                    freshly_observed: true,
-                });
+            if disabled {
+                let mut quota = placeholder;
+                quota.status = "idle".into();
+                quota.error = Some(tr!("T3 已停用這個實例，不查詢額度"));
+                skipped_results.push(AccountResult { outcome: FetchOutcome::local(quota), freshly_observed: false });
                 continue;
             }
-            let outcome =
-                providers::antigravity::fetch_antigravity_quota(id.clone(), name.clone(), cache_path).await;
-            if outcome.quota.status == "ok" {
-                local_fresh_results.push(AccountResult {
-                    outcome,
-                    freshly_observed: true,
-                });
-                continue;
-            }
-            if agy_profile_signed_in.get(&id).copied().unwrap_or(false) {
-                profile_cli = true;
-            } else {
-                if let Ok(mut g) = state.0.lock() {
-                    g.cache.clear_last_good(&id);
-                }
-                local_fresh_results.push(AccountResult {
-                    outcome,
-                    freshly_observed: true,
-                });
-                continue;
-            }
+            let t3 = if let DiscoveredAccount::Antigravity { ref cache_path, .. } = acc {
+                providers::antigravity::read_t3_observation(cache_path, &id, &name, now_start)
+            } else { None };
+            let observed = providers::antigravity::read_observation(&id, &name, now_start);
+            let candidate = t3.into_iter().chain(observed).max_by_key(|q| q.updated_at);
+            let retained = state.0.lock().ok().and_then(|g| {
+                g.cache.last_good.get(&id).filter(|q| !q.primary_windows.is_empty() || !q.extra_windows.is_empty()).cloned()
+            });
+            let historical = retained.map(|mut quota| {
+                quota.name = name;
+                quota.status = "stale".into();
+                quota.error = Some(tr!("顯示上次記錄的額度"));
+                quota
+            });
+            let quota = match (candidate, historical) {
+                (Some(q), Some(old)) if old.updated_at > q.updated_at => old,
+                (Some(q), _) | (None, Some(q)) => q,
+                (None, None) => AccountQuota { status: "idle".into(), ..placeholder },
+            };
+            let result = AccountResult { freshly_observed: quota.status == "ok", outcome: FetchOutcome::local(quota) };
+            if result.freshly_observed { local_fresh_results.push(result); } else { skipped_results.push(result); }
+            continue;
         }
-
-        let just_signed_in = newly_signed_in_profiles.contains(&id);
 
         // Antigravity ignores credential rewrites as a probe trigger (see `effective_cred_changed`).
         let cred_changed = effective_cred_changed(provider, cred_changed_ids.contains(&id));
 
         // `DiscoverOnly` (add-account watcher / rescan): only fetch accounts never seen before.
-        if reason == RefreshReason::DiscoverOnly && !cred_changed && !just_signed_in {
+        if reason == RefreshReason::DiscoverOnly && !cred_changed {
             let already_known = state
                 .0
                 .lock()
@@ -1727,7 +1702,7 @@ async fn run_refresh(
 
         // Unchanged expired credentials don't need repeated polling until refreshed or manually forced.
         let skip_unchanged_expired = !cred_changed
-            && !just_signed_in
+
             && !matches!(reason, RefreshReason::Manual | RefreshReason::Startup)
             && state
                 .0
@@ -1747,81 +1722,18 @@ async fn run_refresh(
             continue;
         }
 
-        let active = if is_ag_cli(&acc) {
-            any_ag_active
-        } else {
-            activity::is_account_active(&id, now_start, ACTIVE_WINDOW_SECS)
-        };
-        let t3_disabled = acc
-            .origin()
-            .t3_instance_id
-            .as_ref()
-            .is_some_and(|iid| t3_disabled_ids.contains(iid));
-        let gate = if (is_t3_cache_account(&acc) || is_ag_cli(&acc)) && !t3_disabled {
-            ProbeGate::Proceed
-        } else {
-            probe_gate(provider, &reason, active, t3_disabled)
-        };
-        if gate != ProbeGate::Proceed {
-            // No network: keep showing the last cached numbers with their own `updated_at`.
-            // Without any cache the card reads "idle, updates on next use".
-            let note = (gate == ProbeGate::SkipT3Disabled).then(|| tr!("T3 已停用這個實例，不查詢額度"));
-            let mut fallback = placeholder;
-            fallback.status = "idle".to_string();
-            fallback.error = note.clone();
-            let mut shown = state
-                .0
-                .lock()
-                .map(|g| g.cache.skipped(&id, fallback.clone(), now_start))
-                .unwrap_or(fallback);
-            if shown.error.is_none() {
-                shown.error = note;
-            }
-            skipped_results.push(AccountResult {
-                outcome: FetchOutcome::local(shown),
-                freshly_observed: false,
-            });
-            continue;
-        }
+        let active = activity::is_account_active(&id, now_start, ACTIVE_WINDOW_SECS);
         let reset_passed = state
             .0
             .lock()
             .map(|g| g.cache.has_passed_reset(&id, now_start))
             .unwrap_or(false);
-        let min_interval = if profile_cli {
-            match reason {
-                RefreshReason::Manual => AG_PROFILE_MANUAL_SECS,
-                RefreshReason::ActivityDone(_) => AG_PROFILE_TRIGGERED_SECS,
-                RefreshReason::OnDemand => {
-                    if active || reset_passed { AG_PROFILE_TRIGGERED_SECS } else { AG_PROFILE_IDLE_SECS }
-                }
-                RefreshReason::Startup | RefreshReason::Scheduled | RefreshReason::DiscoverOnly => {
-                    if reset_passed {
-                        AG_PROFILE_TRIGGERED_SECS
-                    } else if active {
-                        AG_PROFILE_ACTIVE_SECS
-                    } else {
-                        AG_PROFILE_IDLE_SECS
-                    }
-                }
-            }
-        } else {
-            account_min_interval(
-                provider,
-                is_ag_cli(&acc),
-                &reason,
-                active,
-                cred_changed,
-                reset_passed,
-            )
-        };
-        let allow_retry_errors =
-            matches!(reason, RefreshReason::Manual | RefreshReason::Startup) || cred_changed || just_signed_in;
-        let effective_interval = if just_signed_in { 0 } else { min_interval };
+        let min_interval = account_min_interval(provider, false, &reason, active, cred_changed, reset_passed);
+        let allow_retry_errors = matches!(reason, RefreshReason::Manual | RefreshReason::Startup) || cred_changed;
         let allowed = state
             .0
             .lock()
-            .map(|g| g.cache.may_fetch(&id, now_start, effective_interval, allow_retry_errors))
+            .map(|g| g.cache.may_fetch(&id, now_start, min_interval, allow_retry_errors))
             .unwrap_or(true);
 
         if !allowed {
@@ -1845,85 +1757,8 @@ async fn run_refresh(
 
     let client = state.1.client.clone();
 
-    // Split non-Claude into Antigravity (cold-start CLI probes: strictly sequential with
-    // 1.2-2.5s jitter only after real CLI hits to prevent simultaneous bursts) and Codex
-    // (lightweight HTTP: max 2 concurrent).
-    let (ag_due, codex_due): (Vec<_>, Vec<_>) = non_claude_due.into_iter().partition(|a| {
-        matches!(
-            a,
-            DiscoveredAccount::Antigravity { .. } | DiscoveredAccount::AntigravityCli { .. }
-        )
-    });
-
+    let codex_due = non_claude_due;
     let mut handles: Vec<tokio::task::JoinHandle<Vec<AccountResult>>> = Vec::new();
-
-    if !ag_due.is_empty() {
-        let state_for_ag = state.0.clone();
-        handles.push(tokio::spawn(async move {
-            let mut out_list = Vec::with_capacity(ag_due.len());
-            let mut prev_network_hit = false;
-            let mut consecutive_429 = 0u32;
-            let agy_exe = providers::antigravity_cli::find_agy();
-            for (idx, acc) in ag_due.into_iter().enumerate() {
-                if consecutive_429 >= 2 {
-                    let id = acc.id().to_string();
-                    let placeholder = placeholder_account(&acc, now_start);
-                    let shown = state_for_ag
-                        .lock()
-                        .map(|g| g.cache.skipped(&id, placeholder.clone(), now_start))
-                        .unwrap_or(placeholder);
-                    out_list.push(AccountResult {
-                        outcome: FetchOutcome::local(shown),
-                        freshly_observed: false,
-                    });
-                    continue;
-                }
-                if prev_network_hit {
-                    // Deterministic pseudo-random jitter in [1200, 2500] ms (zero extra crates).
-                    let nanos = std::time::SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.subsec_nanos() as u64)
-                        .unwrap_or(0);
-                    let jitter_ms = 1200 + ((nanos ^ ((idx as u64).wrapping_mul(397))) % 1301);
-                    tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
-                }
-                let outcome = match acc {
-                    DiscoveredAccount::Antigravity { id, name, cache_path, .. } => {
-                        if let (Some(ref exe), Some(profile_home)) = (
-                            agy_exe.as_ref(),
-                            providers::antigravity_cli::profile_home_for_account(&id),
-                        ) {
-                            providers::antigravity_cli::fetch_antigravity_profile_quota(
-                                id,
-                                name,
-                                exe,
-                                &profile_home,
-                            )
-                            .await
-                        } else {
-                            fetch_antigravity_quota(id, name, &cache_path).await
-                        }
-                    }
-                    DiscoveredAccount::AntigravityCli { id, name, exe, .. } => {
-                        providers::antigravity_cli::fetch_antigravity_cli_quota(id, name, &exe)
-                            .await
-                    }
-                    _ => unreachable!(),
-                };
-                prev_network_hit = outcome.network_hit;
-                if outcome.quota.status == "cooldown" {
-                    consecutive_429 += 1;
-                } else if outcome.network_hit {
-                    consecutive_429 = 0;
-                }
-                out_list.push(AccountResult {
-                    outcome,
-                    freshly_observed: true,
-                });
-            }
-            out_list
-        }));
-    }
 
     if !codex_due.is_empty() {
         let sem = Arc::new(tokio::sync::Semaphore::new(2));
@@ -2093,7 +1928,10 @@ async fn run_refresh(
             accounts.push(reconciled);
         }
         guard.cache.save();
-        let contract = quota_contract::build_contract(&accounts, &binding_meta, &guard.cache, now);
+        let mut contract = quota_contract::build_contract(&accounts, &binding_meta, &guard.cache, now);
+        for account in &mut contract.accounts {
+            account.agy_connected = agy_profile_signed_in.get(&account.account_id).copied();
+        }
         quota_contract::write_contract(&contract);
         guard.history.prune(now);
         guard.history.save();
@@ -2879,8 +2717,6 @@ pub fn run() {
             last_usage_scan: 0,
             last_usage_today: HashMap::new(),
             last_usage_summary: HashMap::new(),
-            prev_agy_profile_signed_in: HashSet::new(),
-            profile_signin_initialized: false,
         })),
         Arc::new(RefreshRuntime::new()),
     );
@@ -2980,6 +2816,8 @@ pub fn run() {
             refresh_omnikit_warroom,
             open_omnikit_url,
             launch_agy_profile_login,
+            agy_connect_start,
+            agy_connect_update,
             clear_agy_profile_login,
         ])
         .setup(move |app| {

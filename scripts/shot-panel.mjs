@@ -152,7 +152,11 @@ async function open(browserType, contextOpts, path = "/panel.html") {
     const url = new URL(route.request().url());
     if (url.pathname.startsWith("/api/invoke/")) {
       const cmd = url.pathname.slice("/api/invoke/".length);
-      const body = cmd === "get_snapshot" ? snapshot : cmd === "get_settings" ? settings
+      const step = route.request().postDataJSON()?.action;
+      const connect = { id: "shot-flow", phase: "waiting", url: "https://accounts.google.com/", method: "code" };
+      const body = cmd === "get_snapshot" || cmd === "rescan_accounts" ? snapshot : cmd === "get_settings" ? settings
+        : cmd === "agy_connect_start" ? connect
+        : cmd === "agy_connect_update" ? (step === "complete" ? { ...connect, phase: "connected", url: null, method: null } : connect)
         : cmd === "get_omnikit_warroom" || cmd === "refresh_omnikit_warroom" ? warroomBody() : {};
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
     }
@@ -231,6 +235,22 @@ let failed = false;
   const localShot = join(outDir, "desktop-panel-local.png");
   await page.screenshot({ path: localShot, fullPage: true });
   report.shots.push(localShot);
+  const agyLogin = page.locator("[data-agy-login]").first();
+  await agyLogin.click();
+  const code = page.locator("#agy-connect-code");
+  await code.waitFor({ state: "visible" });
+  report.checks.desktopConnectInputFontPx = await code.evaluate((input) => Number.parseFloat(getComputedStyle(input).fontSize));
+  const connectShot = join(outDir, "desktop-agy-connect.png");
+  await page.screenshot({ path: connectShot });
+  report.shots.push(connectShot);
+  await code.fill("one-time-fixture");
+  await code.press("Enter");
+  await page.waitForFunction(() => document.querySelector("#agy-connect-status")?.textContent === "Google 帳號已連結");
+  const connectedShot = join(outDir, "desktop-agy-connected.png");
+  await page.screenshot({ path: connectedShot });
+  report.shots.push(connectedShot);
+  report.checks.desktopConnectCompleted = true;
+  await page.click("#agy-connect-close");
   await page.evaluate(() => {
     const sc = document.querySelector(".scroll");
     if (sc) sc.scrollTop = 0;

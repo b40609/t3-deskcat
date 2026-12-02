@@ -559,5 +559,22 @@
   "無法開啟官方 agy 登入視窗：{err}": "Failed to open official agy sign-in window: {err}",
   "無法移除獨立設定目錄：{err}": "Failed to remove isolated profile directory: {err}",
   "agy 隔離自檢失敗：可能讀到系統金鑰圈，已停用隔離探測": "agy isolation self-check failed: may read the shared OS keyring; isolated probing disabled",
-  "agy 隔離自檢未確認拒絕（可能逾時或無回應），稍後重試": "agy isolation self-check did not confirm sign-out (timed out or no response); try again later"
+  "agy 隔離自檢未確認拒絕（可能逾時或無回應），稍後重試": "agy isolation self-check did not confirm sign-out (timed out or no response); try again later",
+  "連結 Google": "Connect Google",
+  "重新連結 Google": "Reconnect Google",
+  "查看官方額度": "View official quota",
+  "已連結": "Connected",
+  "在瀏覽器開啟 Google": "Open Google in browser",
+  "貼上 Google 授權碼": "Paste the Google authorization code",
+  "完成連結": "Complete connection",
+  "重試": "Retry",
+  "請在瀏覽器選擇對應的 Google 帳號": "Select the matching Google account in your browser",
+  "正在準備 Google 登入": "Preparing Google sign-in",
+  "正在確認授權": "Confirming authorization",
+  "Google 帳號已連結": "Google account connected",
+  "連結未完成，請重試": "Connection incomplete. Try again.",
+  "這次連結已逾時，請重試": "This connection timed out. Try again.",
+  "這次連結已取消": "This connection was canceled.",
+  "已開啟官方額度，兩邊會更新同一份快照": "Official quota is open. Both apps use the same snapshot.",
+  "顯示上次記錄的額度": "Showing the last observed quota"
 }
