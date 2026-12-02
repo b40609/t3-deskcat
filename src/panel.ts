@@ -5,6 +5,7 @@ import { createAnalyticsView } from "./analyticsView";
 import { providerBadgeLabel } from "./modelFormat";
 import { normalizePetTheme } from "./themeRenderer";
 import { setupWarRoom } from "./warroom";
+import { setupRelay } from "./relay";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
@@ -3212,6 +3213,8 @@ async function init() {
 
   const warroomRoot = document.getElementById("sec-warroom");
   if (warroomRoot) setupWarRoom(warroomRoot).catch(() => {});
+  const relayRoot = document.getElementById("sec-relay");
+  if (relayRoot) setupRelay(relayRoot).catch(() => {});
 
   const existing = await invoke<DashboardSnapshot | null>("get_snapshot");
   if (existing) {
