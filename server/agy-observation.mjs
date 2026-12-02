@@ -12,14 +12,21 @@ export function statusLineObservation(payload, expectedEmail, now = new Date()) 
   if (payload?.product !== "antigravity" || typeof payload.email !== "string" ||
       payload.email.trim().toLowerCase() !== expectedEmail.trim().toLowerCase()) return null;
   const windows = [];
+  let incomplete = false;
   for (const [id, window] of Object.entries(payload.quota ?? {})) {
     if (!/^(?:gemini(?:-[a-z0-9]+)*|3p)-(?:5h|weekly)$/.test(id)) continue;
     const remaining = window?.remaining_fraction;
-    if (window?.disabled || typeof remaining !== "number" || !(remaining >= 0 && remaining <= 1)) continue;
+    if (window?.disabled) continue;
+    if (typeof remaining !== "number" || !(remaining >= 0 && remaining <= 1)) {
+      // Some CLI payloads omit a numeric percentage. Keep it unknown, including at reset.
+      incomplete = true;
+      continue;
+    }
     const reset = typeof window.reset_time === "string" ? Date.parse(window.reset_time) : NaN;
     windows.push({ id, usedPercent: 100 * (1 - remaining), ...(Number.isFinite(reset) ? { resetsAt: new Date(reset).toISOString() } : {}) });
   }
-  return windows.length ? { usageLimits: { checkedAt: now.toISOString(), windows } } : null;
+  if (!windows.length && !incomplete) return null;
+  return { usageLimits: { checkedAt: now.toISOString(), windows, ...(incomplete ? { incomplete } : {}) } };
 }
 
 export function readAntigravityObservation(configDir, id, name, now) {
@@ -32,7 +39,7 @@ export function readAntigravityObservation(configDir, id, name, now) {
     const { primary, extras } = parseT3UsageWindows(usageLimits.windows, now, { assumeReset: false });
     const windows = [...primary, ...extras];
     if (!windows.length) return null;
-    const stale = now - updatedAt > AG_MAX_CACHE_AGE_SECS ||
+    const stale = usageLimits.incomplete === true || now - updatedAt > AG_MAX_CACHE_AGE_SECS ||
       windows.some((window) => window.resetAt != null && window.resetAt <= now);
     return {
       id, name, provider: "antigravity", plan: null,

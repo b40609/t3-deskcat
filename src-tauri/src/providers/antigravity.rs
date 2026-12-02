@@ -88,7 +88,8 @@ pub(crate) fn read_t3_observation(path: &Path, id: &str, name: &str, now: i64) -
     let (primary, extra) = parse_t3_windows(&limits, 0);
     let basis = if primary.is_empty() { &extra } else { &primary };
     let effective_remaining = basis.iter().map(|w| w.remaining_percent).min()?;
-    let stale = now - updated_at > MAX_CACHE_AGE_SECS ||
+    let stale = limits.get("incomplete").and_then(Value::as_bool) == Some(true)
+        || now - updated_at > MAX_CACHE_AGE_SECS ||
         primary.iter().chain(&extra).any(|w| w.reset_at.is_some_and(|reset| reset <= now));
     Some(AccountQuota {
         id: id.into(), name: name.into(), provider: ProviderKind::Antigravity, plan: None,
@@ -554,6 +555,17 @@ mod tests {
         let out = fetch_antigravity_quota("ag:x".into(), "X".into(), &path).await;
         assert!(!out.network_hit);
         assert_eq!(out.quota.primary_windows[0].remaining_percent, 75);
+        let now = ts("2026-12-01T00:00:00Z");
+        let incomplete = json!({ "usageLimits": {
+            "checkedAt": "2026-12-01T00:00:00Z",
+            "incomplete": true,
+            "windows": [{ "id": "gemini-5h", "usedPercent": 100 }]
+        } });
+        std::fs::write(&path, incomplete.to_string()).unwrap();
+        let observed = read_t3_observation(&path, "ag:x", "X", now).unwrap();
+        assert_eq!(observed.status, "stale");
+        assert_eq!(observed.effective_remaining, 0);
+        assert_eq!(observed.updated_at, now);
         let missing = fetch_antigravity_quota("ag:y".into(), "Y".into(), &dir.join("nope.json")).await;
         assert_eq!(missing.quota.status, "idle");
         let _ = std::fs::remove_dir_all(&dir);

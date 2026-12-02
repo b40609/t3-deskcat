@@ -1990,10 +1990,7 @@ function openCtxMenu(accId: string, clientX: number, clientY: number) {
   const viewItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-view"]');
   viewItem?.classList.toggle("hidden", !(isAg && hasProfile && !isTauri));
   const logoutItem = accCtxMenu.querySelector<HTMLButtonElement>('[data-ctx="agy-logout"]');
-  if (loginItem) {
-    loginItem.classList.toggle("hidden", !isAg || accId === "ag:agy");
-    loginItem.textContent = t(hasProfile ? "重新連結 Google" : "連結 Google");
-  }
+  loginItem?.classList.toggle("hidden", !isAg || accId === "ag:agy" || hasProfile);
   if (logoutItem) {
     logoutItem.classList.toggle("hidden", !(isAg && accId !== "ag:agy" && hasProfile));
   }
@@ -2050,7 +2047,6 @@ const agyCodeLabel = document.querySelector<HTMLElement>("#agy-connect-code-labe
 const agySubmit = document.querySelector<HTMLButtonElement>("#agy-connect-submit")!;
 let agyAccountId = "";
 let agyFlowId: string | null = null;
-let agyForce = false;
 let agyViewingQuota = false;
 let agyBrowserOpened = false;
 let agyPoll: number | undefined;
@@ -2125,7 +2121,7 @@ async function runAgyConnect(action: "start" | "status" | "complete") {
   agySubmit.disabled = true;
   try {
     const promise = action === "start"
-      ? invoke<AgyConnectView>("agy_connect_start", { accountId: agyAccountId, force: agyForce })
+      ? invoke<AgyConnectView>("agy_connect_start", { accountId: agyAccountId })
       : invoke<AgyConnectView>("agy_connect_update", { flowId: agyFlowId, action, ...(action === "complete" ? { code: agyCode.value } : {}) });
     if (action === "complete") agyCode.value = "";
     const view = await promise;
@@ -2144,7 +2140,7 @@ async function runOfficialAgyQuota() {
   agySubmit.disabled = true;
   try {
     await invoke("view_official_agy_quota", { accountId: agyAccountId });
-    agyStatus.textContent = t("已開啟官方額度，兩邊會更新同一份快照");
+    agyStatus.textContent = t("已開啟官方額度");
     agySubmit.hidden = true;
   } catch (err) {
     agyStatus.textContent = t(String(err));
@@ -2153,11 +2149,10 @@ async function runOfficialAgyQuota() {
   }
 }
 
-function triggerAgyProfileLogin(accountId: string, _triggerBtn?: HTMLButtonElement | null, start = true, force = false) {
+function triggerAgyProfileLogin(accountId: string, start = true) {
   const account = currentSnapshot?.accounts.find((row) => row.id === accountId && row.provider === "antigravity");
   if (isRemote || !account || accountId === "ag:agy") return;
   agyAccountId = account.id;
-  agyForce = force;
   agyViewingQuota = !start && new URLSearchParams(location.search).has("view-agy");
   document.querySelector("#agy-connect-title")!.textContent = t(agyViewingQuota ? "查看官方額度" : "連結 Google");
   agyAccount.textContent = displayName(account);
@@ -2201,7 +2196,7 @@ dashQuota.addEventListener("click", (e) => {
   const agyBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-agy-login]");
   if (agyBtn?.dataset.agyLogin) {
     e.stopPropagation();
-    void triggerAgyProfileLogin(agyBtn.dataset.agyLogin, agyBtn);
+    void triggerAgyProfileLogin(agyBtn.dataset.agyLogin);
     return;
   }
   const more = (e.target as HTMLElement).closest<HTMLElement>("[data-acc-more]");
@@ -2219,7 +2214,7 @@ accCtxMenu.addEventListener("click", (e) => {
   const act = btn.dataset.ctx;
   closeCtxMenu();
   if (act === "agy-login") {
-    triggerAgyProfileLogin(id, null, true, Boolean(currentSnapshot?.agyProfileSignedIn?.[id]));
+    triggerAgyProfileLogin(id);
   } else if (act === "agy-view") {
     void invoke("view_official_agy_quota", { accountId: id }).catch((err) => window.alert(t(String(err))));
   } else if (act === "agy-logout") {
@@ -3314,7 +3309,7 @@ async function init() {
     const accountId = new URLSearchParams(location.search).get("connect-agy");
     if (accountId && !isRemote) {
       document.documentElement.classList.toggle("agy-connect-embed", agyEmbed);
-      triggerAgyProfileLogin(accountId, null, false);
+      triggerAgyProfileLogin(accountId, false);
       if (agyDialog.open && agyEmbed && window.parent !== window) window.parent.postMessage({ type: "deskcat-agy-ready" }, "*");
     }
   } else {

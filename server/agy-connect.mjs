@@ -21,41 +21,47 @@ export function googleLoginLink(value) {
 
 export function createAgyConnect({
   executable = findAgy, alreadyConnected = hasProfileSignin, profile = profileHomeForAccount,
-  spawnLogin = spawn, timeoutMs = 120_000,
+  spawnLogin = spawn, timeoutMs = 120_000, signinPollMs = 1_000,
 } = {}) {
   let active = null;
-  const finish = (flow, phase) => {
+  const finish = (flow, phase, exited = false) => {
     if (flow.phase !== "waiting" && flow.phase !== "submitting") return;
     clearTimeout(flow.timeout);
+    clearInterval(flow.signinPoll);
     flow.phase = phase;
     flow.link = null;
-    if (phase === "cancelled" || phase === "expired") flow.child.kill();
+    flow.child.stdin.destroy();
+    if (!exited) flow.child.kill();
   };
   const view = (flow) => ({
     id: flow.id, phase: flow.phase, url: flow.link?.url ?? null, method: flow.link?.method ?? null,
   });
 
   return {
-    start(accountId, force = false) {
+    start(accountId) {
       if (active?.accountId === accountId && ["waiting", "submitting"].includes(active.phase)) return view(active);
       if (active && ["waiting", "submitting"].includes(active.phase)) throw new Error("請先完成目前的 Google 連結");
-      if (!force && alreadyConnected(accountId)) return { id: null, phase: "connected", url: null, method: null };
+      if (alreadyConnected(accountId)) return { id: null, phase: "connected", url: null, method: null };
       const home = profile(accountId);
       const exe = executable();
       if (!home || !exe) throw new Error("請先安裝官方 Antigravity CLI");
       const env = buildIsolatedEnv(home);
       // ACP and the normal CLI must stay inside this dedicated DeskCat profile.
-      env.AGY_ACP_FORCE_FILE_STORAGE = "1";
       env.NO_BROWSER = "true";
       delete env.DISPLAY;
       delete env.WAYLAND_DISPLAY;
       mkdirSync(join(home, "AppData", "Roaming"), { recursive: true });
       mkdirSync(join(home, "AppData", "Local"), { recursive: true });
       const child = spawnLogin(exe, ["acp", "--login"], { cwd: home, env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
-      const flow = { id: randomUUID(), accountId, phase: "waiting", link: null, child, timeout: null };
+      const flow = { id: randomUUID(), accountId, phase: "waiting", link: null, child, timeout: null, signinPoll: null };
       active = flow;
-      flow.timeout = setTimeout(() => finish(flow, "expired"), timeoutMs);
+      const signinPhase = (fallback) => alreadyConnected(accountId) ? "connected" : fallback;
+      flow.timeout = setTimeout(() => finish(flow, signinPhase("expired")), timeoutMs);
       flow.timeout.unref();
+      flow.signinPoll = setInterval(() => {
+        if (alreadyConnected(accountId)) finish(flow, "connected");
+      }, signinPollMs);
+      flow.signinPoll.unref();
       for (const output of [child.stdout, child.stderr]) {
         let buffer = "";
         output.setEncoding("utf8");
@@ -71,10 +77,10 @@ export function createAgyConnect({
           }
         });
       }
-      child.stdin.on("error", () => finish(flow, "failed"));
-      child.on("error", () => finish(flow, "failed"));
-      child.on("close", (code) => {
-        finish(flow, code === 0 && flow.link && alreadyConnected(accountId) ? "connected" : "failed");
+      child.stdin.on("error", () => finish(flow, signinPhase("failed")));
+      child.on("error", () => finish(flow, signinPhase("failed")));
+      child.on("close", () => {
+        finish(flow, signinPhase("failed"), true);
       });
       return view(flow);
     },

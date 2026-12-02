@@ -1843,7 +1843,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
     if (!state.allDiscovered.some((account) => account.id === accountId && account.kind === "antigravity")) {
       throw Object.assign(new Error("找不到這個 Antigravity 帳號"), { code: 400 });
     }
-    return agyConnect.start(accountId, args?.force === true);
+    return agyConnect.start(accountId);
   }
   if (cmd === "agy_connect_update") {
     requireLoopback();
@@ -2051,9 +2051,12 @@ async function handleRequest(req, res) {
 
   if (pathname === "/" || pathname === "/index.html" || pathname === "/panel.html") {
     const cockpitPort = validPort(process.env.OMNIKIT_COCKPIT_PORT || 3780, 3780);
+    const cockpitOrigins = Array.from({ length: Math.min(10, 65536 - cockpitPort) }, (_, offset) => (
+      `http://127.0.0.1:${cockpitPort + offset} http://localhost:${cockpitPort + offset}`
+    )).join(" ");
     res.setHeader("Content-Security-Policy",
       new URLSearchParams((req.url ?? "").split("?")[1]).has("embed-agy") && isLoopbackIp(peer)
-        ? `frame-ancestors 'self' http://127.0.0.1:${cockpitPort} http://localhost:${cockpitPort}`
+        ? `frame-ancestors 'self' ${cockpitOrigins}`
         : "frame-ancestors 'self'");
     const panelFile = join(DIST_DIR, "panel.html");
     if (existsSync(panelFile)) return send(res, 200, "text/html; charset=utf-8", readFileSync(panelFile));

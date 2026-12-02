@@ -4,6 +4,7 @@ import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { PassThrough } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createAgyConnect, googleLoginLink } from "./agy-connect.mjs";
 
@@ -37,7 +38,7 @@ test("an existing sign-in creates no child; a new flow completes once with the o
       return child;
     },
   });
-  assert.equal(service.start("existing").phase, "connected");
+  assert.equal(service.start("existing", true).phase, "connected");
   assert.equal(calls, 0);
   const flow = service.start("new");
   assert.equal(service.start("new").id, flow.id);
@@ -51,4 +52,30 @@ test("an existing sign-in creates no child; a new flow completes once with the o
   child.emit("close", 0);
   assert.equal(service.update(flow.id, "status").phase, "connected");
   assert.equal(service.update(flow.id, "status").url, null);
+});
+
+test("a newly signed-in profile completes without waiting for the CLI to exit", async () => {
+  const root = await mkdtemp(join(tmpdir(), "deskcat-connect-auto-"));
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  let kills = 0;
+  child.kill = () => { kills += 1; };
+  let connected = false;
+  const service = createAgyConnect({
+    executable: () => "agy",
+    alreadyConnected: () => connected,
+    profile: () => root,
+    spawnLogin: () => child,
+    signinPollMs: 5,
+  });
+  const flow = service.start("new");
+  connected = true;
+  for (let attempt = 0; attempt < 50 && service.update(flow.id, "status").phase === "waiting"; attempt++) {
+    await delay(5);
+  }
+  assert.equal(service.update(flow.id, "status").phase, "connected");
+  assert.equal(kills, 1);
+  assert.equal(child.stdin.destroyed, true);
 });

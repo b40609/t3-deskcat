@@ -97,7 +97,7 @@ async fn capture_link(id: String, output: impl AsyncRead + Unpin) {
     }
 }
 
-pub(crate) fn start(account_id: String, force: bool) -> Result<View, String> {
+pub(crate) fn start(account_id: String) -> Result<View, String> {
     let mut guard = FLOW.lock().map_err(|_| crate::tr!("連結未完成，請重試"))?;
     if let Some(flow) = guard
         .as_ref()
@@ -108,7 +108,7 @@ pub(crate) fn start(account_id: String, force: bool) -> Result<View, String> {
         }
         return Err(crate::tr!("請先完成目前的 Google 連結"));
     }
-    if !force && has_profile_signin(&account_id) {
+    if has_profile_signin(&account_id) {
         return Ok(View {
             id: None,
             phase: "connected",
@@ -127,7 +127,6 @@ pub(crate) fn start(account_id: String, force: bool) -> Result<View, String> {
         .current_dir(&home)
         .env_clear()
         .envs(build_isolated_env(std::env::vars_os(), &home))
-        .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
         .env("NO_BROWSER", "true")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
@@ -164,12 +163,17 @@ pub(crate) fn start(account_id: String, force: bool) -> Result<View, String> {
     tokio::spawn(async move {
         let deadline = tokio::time::sleep(Duration::from_secs(120));
         tokio::pin!(deadline);
-        let phase = loop {
+        let mut signin_poll = tokio::time::interval(Duration::from_secs(1));
+        signin_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let result = loop {
             tokio::select! {
                 _ = &mut deadline => break "expired",
-                result = child.wait() => break if result.is_ok_and(|s| s.success()) && has_profile_signin(&account_id) {
-                    "connected"
-                } else { "failed" },
+                _ = signin_poll.tick() => {
+                    if has_profile_signin(&account_id) {
+                        break "connected";
+                    }
+                }
+                _ = child.wait() => break "failed",
                 action = receive.recv() => match action {
                     Some(Action::Complete(code)) => {
                         if stdin.write_all(code.as_bytes()).await.is_err()
@@ -182,6 +186,13 @@ pub(crate) fn start(account_id: String, force: bool) -> Result<View, String> {
                 }
             }
         };
+        let phase = if result != "cancelled" && has_profile_signin(&account_id) {
+            "connected"
+        } else {
+            result
+        };
+        drop(stdin);
+        let _ = child.start_kill();
         if let Ok(mut guard) = FLOW.lock() {
             if let Some(flow) = guard.as_mut().filter(|f| f.view.id.as_deref() == Some(&id)) {
                 flow.view.phase = phase;

@@ -929,7 +929,6 @@ async fn refresh_omnikit_warroom(app: AppHandle) -> warroom::WarRoomView {
 async fn agy_connect_start(
     state: tauri::State<'_, SharedState>,
     account_id: String,
-    force: Option<bool>,
 ) -> Result<agy_connect::View, String> {
     let known = state.0.lock().ok().and_then(|guard| {
         guard.snapshot.as_ref().map(|snapshot| snapshot.agy_profile_signed_in.contains_key(&account_id))
@@ -937,7 +936,7 @@ async fn agy_connect_start(
     if !known {
         return Err(tr!("找不到這個 Antigravity 帳號"));
     }
-    agy_connect::start(account_id, force == Some(true))
+    agy_connect::start(account_id)
 }
 
 #[tauri::command]
