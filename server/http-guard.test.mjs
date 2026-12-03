@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { validateInvokeRequest } from "./http-guard.mjs";
+import { decodeInvokeCommand, validateInvokeRequest, wrapSafeRequestHandler } from "./http-guard.mjs";
 
 test("validateInvokeRequest accepts same-origin loopback and Tailscale invokes", () => {
   assert.deepEqual(
@@ -91,4 +91,66 @@ test("validateInvokeRequest blocks CSRF, missing custom header, cross-origin, an
   );
   assert.equal(wrongPort.ok, false);
   assert.equal(wrongPort.status, 403);
+});
+
+test("decodeInvokeCommand handles valid commands and returns 400 on malformed URL encoding (P1-1)", () => {
+  assert.deepEqual(decodeInvokeCommand("/api/invoke/get_snapshot"), { ok: true, cmd: "get_snapshot" });
+  assert.deepEqual(decodeInvokeCommand("/api/invoke/update_settings"), { ok: true, cmd: "update_settings" });
+  assert.deepEqual(decodeInvokeCommand("/api/invoke/foo%20bar"), { ok: true, cmd: "foo bar" });
+
+  // Malformed percent-encoding from audit repro (`%E0%A4%A` and `%ZZ`) must not throw URIError
+  const malformed1 = decodeInvokeCommand("/api/invoke/%E0%A4%A");
+  assert.equal(malformed1.ok, false);
+  assert.equal(malformed1.status, 400);
+
+  const malformed2 = decodeInvokeCommand("/api/invoke/%ZZ");
+  assert.equal(malformed2.ok, false);
+  assert.equal(malformed2.status, 400);
+
+  const empty = decodeInvokeCommand("/api/invoke/");
+  assert.equal(empty.ok, false);
+  assert.equal(empty.status, 400);
+
+  const wrongPath = decodeInvokeCommand("/other");
+  assert.equal(wrongPath.ok, false);
+  assert.equal(wrongPath.status, 404);
+});
+
+test("wrapSafeRequestHandler catches async rejections and sync throws with HTTP 500 instead of crashing (P1-1)", async () => {
+  const mkRes = () => {
+    const out = { status: null, headers: null, body: "", headersSent: false, writableEnded: false };
+    return {
+      get headersSent() { return out.headersSent; },
+      get writableEnded() { return out.writableEnded; },
+      writeHead(status, headers) { out.status = status; out.headers = headers; out.headersSent = true; },
+      end(chunk) { if (chunk) out.body += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk); out.writableEnded = true; },
+      _out: out,
+    };
+  };
+
+  let logged = 0;
+  const wrappedAsync = wrapSafeRequestHandler(
+    async () => {
+      throw new URIError("URI malformed");
+    },
+    { onError: () => { logged += 1; } },
+  );
+  const res1 = mkRes();
+  wrappedAsync({ method: "POST", url: "/api/invoke/%E0%A4%A" }, res1);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(res1._out.status, 500);
+  assert.equal(res1._out.body, "internal error");
+  assert.equal(logged, 1);
+
+  const wrappedSync = wrapSafeRequestHandler(
+    () => {
+      throw new TypeError("boom");
+    },
+    { onError: () => { logged += 1; } },
+  );
+  const res2 = mkRes();
+  wrappedSync({ method: "GET", url: "/api/snapshot" }, res2);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(res2._out.status, 500);
+  assert.equal(logged, 2);
 });

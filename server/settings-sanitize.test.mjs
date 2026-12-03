@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  DEFAULT_SETTINGS,
+  mergeSettingsUpdate,
+  sanitizeAccountPrefs,
+  sanitizeSettings,
+  sanitizeStringArray,
+} from "./settings-sanitize.mjs";
+
+test("P1-2: remote update_settings rejects non-object payload and refuses corrupt array/object/numeric types", () => {
+  const base = {
+    ...DEFAULT_SETTINGS,
+    accountOrder: ["c:kai", "ag:km0529"],
+    picksPinnedIds: ["c:kai"],
+    hudPinnedIds: ["ag:km0529"],
+    accountPrefs: { "c:kai": { alias: "Kai", hidden: false } },
+  };
+
+  assert.throws(() => mergeSettingsUpdate(base, null, { isLoopback: false }), { code: 400 });
+  assert.throws(() => mergeSettingsUpdate(base, ["bad"], { isLoopback: false }), { code: 400 });
+  assert.throws(() => mergeSettingsUpdate(base, "bad", { isLoopback: false }), { code: 400 });
+
+  // Audit repro: remote sends accountOrder: { x: 1 } and corrupt types for other fields
+  const merged = mergeSettingsUpdate(
+    base,
+    {
+      accountOrder: { x: 1 },
+      picksPinnedIds: "not-an-array",
+      hudPinnedIds: { bad: true },
+      accountPrefs: ["not-an-object"],
+      modelPrices: "broken",
+      workingThreshold: "999",
+      sleepingThreshold: null,
+      appearance: "neon-rainbow",
+      accountSort: 12345,
+      showForecast: "yes",
+      __proto__: { polluted: true },
+      unknownInjectedKey: { evil: 1 },
+    },
+    { isLoopback: false },
+  );
+
+  // Valid prior arrays/objects/values are preserved rather than corrupted
+  assert.deepEqual(merged.accountOrder, ["c:kai", "ag:km0529"]);
+  assert.deepEqual(merged.picksPinnedIds, ["c:kai"]);
+  assert.deepEqual(merged.hudPinnedIds, ["ag:km0529"]);
+  assert.deepEqual(merged.accountPrefs, { "c:kai": { alias: "Kai" } });
+  assert.deepEqual(merged.modelPrices, {});
+  assert.equal(merged.workingThreshold, 70);
+  assert.equal(merged.sleepingThreshold, 20);
+  assert.equal(merged.appearance, "dark");
+  assert.equal(merged.accountSort, "smart");
+  assert.equal(merged.showForecast, true);
+  assert.equal("unknownInjectedKey" in merged, false);
+  assert.equal({}.polluted, undefined);
+});
+
+test("P1-2: sanitizeSettings auto-repairs pre-existing corrupted settings.json while preserving valid fields", () => {
+  const corruptOnDisk = {
+    accountOrder: { x: 1 },
+    hudPinnedIds: 42,
+    picksPinnedIds: null,
+    ignoredAccounts: "ag:foo",
+    extraAccountDirs: { a: "/tmp" },
+    accountPrefs: "corrupt",
+    language: "en",
+    panelTheme: "default",
+    panelLayout: "dense",
+    panelOpacity: 150,
+    sleepingThreshold: 80,
+    workingThreshold: 50, // must clamp above sleepingThreshold
+  };
+
+  const { settings, repaired } = sanitizeSettings(corruptOnDisk, DEFAULT_SETTINGS);
+  assert.equal(repaired, true);
+  assert.deepEqual(settings.accountOrder, []);
+  assert.deepEqual(settings.hudPinnedIds, []);
+  assert.deepEqual(settings.picksPinnedIds, []);
+  assert.deepEqual(settings.ignoredAccounts, []);
+  assert.deepEqual(settings.extraAccountDirs, []);
+  assert.deepEqual(settings.accountPrefs, {});
+  assert.equal(settings.language, "en");
+  assert.equal(settings.panelTheme, "default");
+  assert.equal(settings.panelLayout, "dense");
+  assert.equal(settings.panelOpacity, 100);
+  assert.equal(settings.sleepingThreshold, 80);
+  assert.equal(settings.workingThreshold, 81);
+
+  // Re-sanitizing already-clean settings reports repaired=false
+  const second = sanitizeSettings(settings, DEFAULT_SETTINGS);
+  assert.equal(second.repaired, false);
+});
+
+test("P1-2: remote update_settings drops DESKTOP_ONLY_KEYS even when absent from current settings", () => {
+  const merged = mergeSettingsUpdate(
+    DEFAULT_SETTINGS,
+    {
+      language: "en",
+      hotkey: "Ctrl+Alt+X",
+      panelX: 5,
+      customImageWorking: "data:image/png;base64,AAAA",
+      mobilePort: 9999,
+      agyActiveRefreshSecs: 60,
+      hudPinnedIds: ["c:x"],
+    },
+    { isLoopback: false },
+  );
+  assert.equal(merged.language, "en");
+  assert.equal("hotkey" in merged, false);
+  assert.equal("panelX" in merged, false);
+  assert.equal("customImageWorking" in merged, false);
+  assert.equal(merged.mobilePort, 8765);
+  assert.equal(merged.agyActiveRefreshSecs, 180);
+  assert.deepEqual(merged.hudPinnedIds, []);
+
+  // Loopback IS allowed to update desktop-only keys (with type validation)
+  const local = mergeSettingsUpdate(
+    DEFAULT_SETTINGS,
+    {
+      hotkey: " Ctrl+Alt+X ",
+      panelX: 120,
+      agyActiveRefreshSecs: 300,
+      hudPinnedIds: ["c:kai", "c:kai", " ", 123, "ag:km"],
+    },
+    { isLoopback: true },
+  );
+  assert.equal(local.hotkey, "Ctrl+Alt+X");
+  assert.equal(local.panelX, 120);
+  assert.equal(local.agyActiveRefreshSecs, 300);
+  assert.deepEqual(local.hudPinnedIds, ["c:kai", "ag:km"]);
+});
+
+test("sanitizeStringArray and sanitizeAccountPrefs dedupe, trim, clamp, and reject invalid entries", () => {
+  assert.deepEqual(sanitizeStringArray([" a ", "b", "a", "", 99, null]), ["a", "b"]);
+  assert.deepEqual(sanitizeStringArray({ x: 1 }, ["keep"]), ["keep"]);
+
+  const prefs = sanitizeAccountPrefs({
+    "c:1": { alias: "  Ryan  ", hidden: true, notifyThreshold: 120, avatar: "javascript:alert(1)" },
+    "c:2": { alias: "   ", hidden: false, excludeScore: false },
+    "c:3": "not-an-object",
+    "c:4": { avatar: "data:image/png;base64,iVBORw0KGgo=" },
+  });
+  assert.deepEqual(prefs, {
+    "c:1": { alias: "Ryan", hidden: true, notifyThreshold: 90 },
+    "c:4": { avatar: "data:image/png;base64,iVBORw0KGgo=" },
+  });
+});
+
+test("R1 regression: >2M-char customImage* data URLs are preserved on load and loopback update while non-image URIs are rejected", () => {
+  const bigImg = "data:image/png;base64," + "A".repeat(2_200_000);
+  const loaded = sanitizeSettings({ ...DEFAULT_SETTINGS, customImageWorking: bigImg }, DEFAULT_SETTINGS);
+  assert.equal(loaded.repaired, false);
+  assert.equal(loaded.settings.customImageWorking, bigImg);
+
+  const updated = mergeSettingsUpdate(
+    DEFAULT_SETTINGS,
+    { customImageWorking: bigImg, customImageSweating: "javascript:alert(1)" },
+    { isLoopback: true },
+  );
+  assert.equal(updated.customImageWorking, bigImg);
+  assert.equal(updated.customImageSweating, null);
+
+  // Partial modelPrices entries missing required Rust fields are dropped, complete ones kept
+  const withPrices = sanitizeSettings(
+    {
+      ...DEFAULT_SETTINGS,
+      modelPrices: {
+        broken: { input: 3 },
+        valid: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, cacheWrite1h: 6 },
+      },
+    },
+    DEFAULT_SETTINGS,
+  );
+  assert.deepEqual(withPrices.settings.modelPrices, {
+    valid: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, cacheWrite1h: 6 },
+  });
+});

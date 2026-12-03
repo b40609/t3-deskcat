@@ -208,7 +208,8 @@ const fallbackSettings: AppSettings = {
 const cfg = () => currentSettings ?? fallbackSettings;
 
 function prefOf(id: string): AccountPref {
-  return cfg().accountPrefs?.[id] ?? {};
+  const prefs = cfg().accountPrefs;
+  return (prefs && typeof prefs === "object" && !Array.isArray(prefs) ? prefs[id] : undefined) ?? {};
 }
 
 function displayName(acc: AccountQuota): string {
@@ -217,7 +218,8 @@ function displayName(acc: AccountQuota): string {
 
 /** Accounts in the user's chosen order (unknown ids keep discovery order, at the end). */
 function orderedAccounts(accounts: AccountQuota[]): AccountQuota[] {
-  const order = cfg().accountOrder ?? [];
+  const rawOrder = cfg().accountOrder;
+  const order = Array.isArray(rawOrder) ? rawOrder : [];
   const rank = (a: AccountQuota, i: number) => {
     const r = order.indexOf(a.id);
     return r < 0 ? order.length + i : r;

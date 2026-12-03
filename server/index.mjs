@@ -20,8 +20,9 @@ import {
   profileHomeForAccount,
 } from "./antigravity-cli.mjs";
 import { credStamp, discoverAccounts, recentActivityTs, t3DisabledInstanceIds } from "./discovery.mjs";
-import { validateInvokeRequest } from "./http-guard.mjs";
+import { decodeInvokeCommand, validateInvokeRequest, wrapSafeRequestHandler } from "./http-guard.mjs";
 import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
+import { DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
 import {
   fetchAntigravityQuota,
   fetchClaudeQuota,
@@ -181,76 +182,20 @@ function getTailscaleIp() {
 // Settings
 // ============================================================================
 
-const DEFAULT_SETTINGS = {
-  petSize: 96,
-  workingThreshold: 70,
-  sleepingThreshold: 20,
-  scoreMode: "all_avg",
-  refreshIntervalSecs: 60,
-  notifyEnabled: true,
-  showAntigravityExtra: false,
-  launchAtStartup: false,
-  showPet: true,
-  petX: null,
-  petY: null,
-  petTheme: "hud_gauge",
-  uiScale: 100,
-  appearance: "dark",
-  usageDisplay: "remaining",
-  resetFormat: "relative",
-  paceTick: "off",
-  language: "zh-TW",
-  modelPrices: {},
-  showPicks: true,
-  picksStrategy: "use_before_reset_weekly",
-  picksScope: "per_provider",
-  picksProvider: "all",
-  picksCount: 1,
-  picksPinActive: false,
-  picksPinnedIds: [],
-  hudCount: 2,
-  hudLayout: "vertical",
-  hudStrategy: "use_before_reset_weekly",
-  hudScope: "per_provider",
-  hudPinActive: true,
-  hudPinnedIds: [],
-  accountPrefs: {},
-  accountOrder: [],
-  accountSort: "smart",
-  accountGroupByProvider: true,
-  ignoredAccounts: [],
-  panelLayout: "classic",
-  panelTheme: "glass",
-  panelOpacity: 100,
-  compactAccounts: false,
-  claudeMinIntervalSecs: 60,
-  agyActiveRefreshSecs: DEFAULT_AGY_ACTIVE_REFRESH_SECS,
-  showForecast: true,
-  showUsageStats: false,
-  trayStyle: "icon",
-  mobileEnabled: true,
-  mobilePort: 8765,
-  extraAccountDirs: [],
-  drawerHotkey: "Alt+O",
-  petPrivacyMask: true,
-};
-
-const DESKTOP_ONLY_KEYS = [
-  "launchAtStartup", "showPet", "hotkey", "drawerHotkey", "petPrivacyMask", "panelPosition", "panelPinned",
-  "panelX", "panelY", "panelWidth", "panelHeight", "petX", "petY",
-  "hudCount", "hudLayout", "hudStrategy", "hudScope", "hudPinActive", "hudPinnedIds",
-  "extraAccountDirs", "ignoredAccounts", "mobileEnabled", "mobilePort",
-  "agyActiveRefreshSecs",
-  "customImageWorking", "customImageSweating", "customImageSleeping",
-];
-
 function loadSettings() {
+  if (!existsSync(SETTINGS_PATH)) {
+    return { ...DEFAULT_SETTINGS };
+  }
   try {
     const parsed = JSON.parse(readFileSync(SETTINGS_PATH, "utf8"));
-    const merged = { ...DEFAULT_SETTINGS, ...parsed };
-    merged.agyActiveRefreshSecs = normalizeAgyActiveRefreshSecs(merged.agyActiveRefreshSecs);
-    return merged;
-  } catch {
+    const { settings, repaired } = sanitizeSettings(parsed, DEFAULT_SETTINGS);
+    if (repaired) {
+      logLine("settings.json contained invalid or non-schema fields; auto-repaired");
+      writeJsonAtomic(SETTINGS_PATH, settings, true);
+    }
+    return settings;
+  } catch (err) {
+    logLine(`settings.json unreadable (${err?.message || err}); falling back to defaults`);
     return { ...DEFAULT_SETTINGS };
   }
 }
@@ -1715,8 +1660,8 @@ async function _doRefresh(reason) {
 // ============================================================================
 
 function legacyMobileView(snap) {
-  const s = snap.settings;
-  const order = s.accountOrder ?? [];
+  const s = snap.settings ?? {};
+  const order = Array.isArray(s.accountOrder) ? s.accountOrder : [];
   const visible = snap.accounts
     .map((a, i) => ({ a, r: order.includes(a.id) ? order.indexOf(a.id) : order.length + i }))
     .filter(({ a }) => !isHidden(s, a.id))
@@ -1736,7 +1681,8 @@ function legacyMobileView(snap) {
     usage: s.showUsageStats ? (snap.usageToday?.[a.id] ?? null) : null,
   }));
   const avatars = {};
-  for (const [id, pref] of Object.entries(s.accountPrefs ?? {})) {
+  const prefs = isPlainObject(s.accountPrefs) ? s.accountPrefs : {};
+  for (const [id, pref] of Object.entries(prefs)) {
     if (!isHidden(s, id) && pref?.avatar) avatars[id] = pref.avatar;
   }
   return {
@@ -2164,31 +2110,15 @@ async function handleInvoke(cmd, args, ctx = {}) {
   }
   if (cmd === "update_settings") {
     const next = args?.newSettings;
-    if (!next || typeof next !== "object") {
-      throw Object.assign(new Error("missing newSettings"), { code: 400 });
+    if (!isPlainObject(next)) {
+      throw Object.assign(new Error("missing or invalid newSettings"), { code: 400 });
     }
     const prevAutostart = Boolean(state.settings.launchAtStartup);
     const prevMobile = state.settings.mobileEnabled !== false;
     const prevPort = validPort(state.settings.mobilePort, currentPort);
     const prevAgyRefreshSecs = normalizeAgyActiveRefreshSecs(state.settings.agyActiveRefreshSecs);
     const prevIgnored = new Set(Array.isArray(state.settings.ignoredAccounts) ? state.settings.ignoredAccounts : []);
-    const merged = { ...state.settings, ...next };
-    if (!isLoopback) {
-      for (const k of DESKTOP_ONLY_KEYS) {
-        if (Object.prototype.hasOwnProperty.call(state.settings, k)) {
-          merged[k] = state.settings[k];
-        }
-      }
-    }
-    if (Array.isArray(merged.ignoredAccounts)) {
-      merged.ignoredAccounts = Array.from(new Set(merged.ignoredAccounts.map((x) => String(x ?? "").trim()).filter(Boolean)));
-    } else {
-      merged.ignoredAccounts = [];
-    }
-    if (Object.prototype.hasOwnProperty.call(merged, "mobilePort")) {
-      merged.mobilePort = validPort(merged.mobilePort, prevPort);
-    }
-    merged.agyActiveRefreshSecs = normalizeAgyActiveRefreshSecs(merged.agyActiveRefreshSecs);
+    const merged = mergeSettingsUpdate(state.settings, next, { isLoopback, defaultPort: prevPort });
     state.settings = merged;
     setPriceOverrides(merged.modelPrices);
     writeJsonAtomic(SETTINGS_PATH, merged, true);
@@ -2257,7 +2187,11 @@ async function handleRequest(req, res) {
     if (!guard.ok) {
       return send(res, guard.status, "text/plain; charset=utf-8", guard.error);
     }
-    const cmd = decodeURIComponent(pathname.slice("/api/invoke/".length));
+    const decoded = decodeInvokeCommand(pathname);
+    if (!decoded.ok) {
+      return send(res, decoded.status, "text/plain; charset=utf-8", decoded.error);
+    }
+    const cmd = decoded.cmd;
     let raw;
     try {
       raw = await readBody(req);
@@ -2344,9 +2278,15 @@ let boundTsIp = null;
 let boundTsPort = null;
 let rebinding = false;
 
+const safeHandleRequest = wrapSafeRequestHandler(handleRequest, {
+  onError: (err, req) => {
+    logLine(`unhandled request error ${req?.method ?? ""} ${req?.url ?? ""}: ${err?.stack || err?.message || err}`);
+  },
+});
+
 function listenOn(host, targetPort) {
   return new Promise((resolveListen, rejectListen) => {
-    const srv = createServer(handleRequest);
+    const srv = createServer(safeHandleRequest);
     const onErr = (err) => {
       try { srv.close(); } catch {}
       rejectListen(err);
@@ -2370,7 +2310,7 @@ function syncTailscaleListener() {
   }
   if (!wantIp) return;
   const targetPort = currentPort;
-  const srv = createServer(handleRequest);
+  const srv = createServer(safeHandleRequest);
   srv.on("error", (err) => {
     logLine(`tailscale listener (${wantIp}:${targetPort}) error: ${err.message}`);
     if (tsServer === srv) { tsServer = null; boundTsIp = null; boundTsPort = null; }
@@ -2437,6 +2377,10 @@ async function main() {
     void maybeCollectCockpitSnapshot().catch((e) => logLine(`scheduled cockpit snapshot error: ${e.message}`));
   }, SCHEDULER_TICK_MS);
 }
+
+process.on("unhandledRejection", (reason) => {
+  logLine(`unhandledRejection: ${reason?.stack || reason?.message || reason}`);
+});
 
 main().catch((err) => {
   logLine(`fatal startup error: ${err.message}`);

@@ -58,3 +58,55 @@ export function validateInvokeRequest(headers, { port, tailscaleIp = null }) {
 
   return { ok: true };
 }
+
+/**
+ * Safely decodes the command segment of `/api/invoke/<cmd>` without throwing `URIError`
+ * on malformed percent-encoding (e.g. `%E0%A4%A`).
+ */
+export function decodeInvokeCommand(pathname) {
+  const prefix = "/api/invoke/";
+  if (typeof pathname !== "string" || !pathname.startsWith(prefix)) {
+    return { ok: false, status: 404, error: "not found" };
+  }
+  const raw = pathname.slice(prefix.length);
+  let cmd;
+  try {
+    cmd = decodeURIComponent(raw);
+  } catch {
+    return { ok: false, status: 400, error: "bad request: malformed URL encoding" };
+  }
+  if (!cmd) {
+    return { ok: false, status: 400, error: "bad request: missing invoke command" };
+  }
+  return { ok: true, cmd };
+}
+
+/**
+ * Wraps an async HTTP request handler so any unhandled sync throw or rejected promise
+ * returns HTTP 500 cleanly instead of crashing the Node.js process.
+ */
+export function wrapSafeRequestHandler(handler, { onError } = {}) {
+  return (req, res) => {
+    Promise.resolve()
+      .then(() => handler(req, res))
+      .catch((err) => {
+        try {
+          onError?.(err, req);
+        } catch {}
+        try {
+          if (!res.headersSent) {
+            const body = Buffer.from("internal error", "utf8");
+            res.writeHead(500, {
+              "Content-Type": "text/plain; charset=utf-8",
+              "Content-Length": body.length,
+              "Cache-Control": "no-store",
+              "X-Content-Type-Options": "nosniff",
+            });
+            res.end(body);
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        } catch {}
+      });
+  };
+}
