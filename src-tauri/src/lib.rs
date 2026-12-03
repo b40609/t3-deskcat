@@ -1551,7 +1551,7 @@ fn seed_initial_snapshot(state: &SharedState) {
     }
     let freshest = accounts
         .iter()
-        .filter(|a| !cfg.is_hidden(&a.id) && a.updated_at > 0 && is_usable(a))
+        .filter(|a| !cfg.is_hidden(&a.id) && a.updated_at > 0 && ranking::is_usable(a))
         .map(|a| a.updated_at)
         .max()
         .unwrap_or(now);
@@ -2123,7 +2123,7 @@ async fn run_refresh(
         // Honest header timestamp: latest actual successful fetch time among visible usable accounts.
         let freshest_ts = accounts
             .iter()
-            .filter(|a| !cfg.is_hidden(&a.id) && a.updated_at > 0 && is_usable(a))
+            .filter(|a| !cfg.is_hidden(&a.id) && a.updated_at > 0 && ranking::is_usable(a))
             .map(|a| a.updated_at)
             .max()
             .unwrap_or(now);
@@ -2154,7 +2154,7 @@ async fn run_refresh(
 
                 // Remember windows that are mostly used, so their reset can be announced
                 // even when the reset happens between fetches (or while rate-limited).
-                if cfg.notify_on_reset && is_usable(acc) {
+                if cfg.notify_on_reset && ranking::is_usable(acc) {
                     for w in &acc.primary_windows {
                         if let (Some(r), true) = (w.reset_at, w.remaining_percent < 50) {
                             n.pending_resets.insert(format!("{}|{}", acc.id, w.label), (r, acc.id.clone(), w.label.clone()));
@@ -2314,15 +2314,6 @@ fn recompute_snapshot_metrics(snap: &mut DashboardSnapshot, settings: &AppSettin
     snap.settings = settings.clone();
 }
 
-/// Has numbers to show: fresh, cached after a failure, or last-known before the
-/// token expired (an idle account's quota only changes when its windows reset,
-/// which the cache already accounts for).
-fn is_usable(a: &AccountQuota) -> bool {
-    a.status == "ok"
-        || a.status == "stale"
-        || ((a.status == "expired" || a.status == "idle") && !a.primary_windows.is_empty())
-}
-
 /// Fresh this round, or deliberately not re-fetched yet (min interval, no error).
 /// Idle accounts count too: they are skipped on purpose, not failing.
 fn is_live(a: &AccountQuota) -> bool {
@@ -2357,7 +2348,7 @@ fn format_tooltip(picks: &[SmartPick], accounts: &[AccountQuota]) -> String {
     if parts.is_empty() {
         if let Some(codex) = accounts
             .iter()
-            .find(|a| a.provider == ProviderKind::Codex && is_usable(a))
+            .find(|a| a.provider == ProviderKind::Codex && ranking::is_usable(a))
         {
             parts.push(format!("ChatGPT: {}%", codex.effective_remaining));
         } else {
@@ -2370,7 +2361,7 @@ fn format_tooltip(picks: &[SmartPick], accounts: &[AccountQuota]) -> String {
 /// None when no account has numbers (nothing found / all failing).
 fn compute_overall_score(accounts: &[AccountQuota], mode: ScoreMode) -> Option<i32> {
     let ok_accounts: Vec<&AccountQuota> =
-        accounts.iter().filter(|a| is_usable(a)).collect();
+        accounts.iter().filter(|a| ranking::is_usable(a)).collect();
     if ok_accounts.is_empty() {
         return None;
     }
@@ -3494,7 +3485,7 @@ mod tests {
         let mut empty = mock_acc("c3", ProviderKind::Claude, "Gone", 0);
         empty.status = "expired".into();
         empty.primary_windows.clear();
-        assert!(!is_usable(&empty));
+        assert!(!ranking::is_usable(&empty));
     }
 
     #[test]

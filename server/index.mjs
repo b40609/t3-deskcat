@@ -9,6 +9,7 @@ import { arch, homedir, networkInterfaces, platform } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
 import QRCode from "qrcode";
 
+import { compareRiskDesc, isUsableAccount } from "../shared/account-health.mjs";
 import {
   buildIsolatedEnv,
   clearAgyProfileLogin,
@@ -583,10 +584,6 @@ function computeBurnRate(acc, history, now) {
   return rate != null ? Math.round(rate * 3600 * 10) / 10 : null;
 }
 
-function isUsable(a) {
-  return a.status === "ok" || a.status === "stale" || ((a.status === "expired" || a.status === "idle") && (a.primaryWindows?.length ?? 0) > 0);
-}
-
 function bindingWindow(acc) {
   const plain = (acc.primaryWindows ?? []).filter((w) => !w.label.includes(" "));
   const pool = plain.length ? plain : (acc.primaryWindows ?? []);
@@ -750,7 +747,7 @@ function computeRankedPicks(accounts, settings, forecasts, now, opts) {
 
   if (pinActive && activeId) {
     const activeAcc = visible.find((a) => a.id === activeId);
-    if (activeAcc && isUsable(activeAcc)) {
+    if (activeAcc && isUsableAccount(activeAcc)) {
       const pk = buildPick({ ...activeAcc, name: displayName(settings, activeAcc) }, strategy, forecasts, now, true);
       out.push(pk);
       taken.add(activeAcc.id);
@@ -777,13 +774,13 @@ function computeRankedPicks(accounts, settings, forecasts, now, opts) {
         return minR(a) - minR(b) || cmpMostLeft(a, b);
       }
       if (s === "risk_first") {
-        return a.effectiveRemaining - b.effectiveRemaining;
+        return compareRiskDesc(a, b, forecasts, now);
       }
       return cmpMostLeft(a, b);
     });
   };
 
-  const eligible = (a) => strategy === "risk_first" ? true : (isUsable(a) && a.effectiveRemaining > 0);
+  const eligible = (a) => strategy === "risk_first" ? true : (isUsableAccount(a) && a.effectiveRemaining > 0);
   const pickFrom = (pool, cap) => {
     const nonExp = pool.filter((a) => a.status !== "expired");
     const chosen = rankList(nonExp.length ? nonExp : pool).slice(0, cap);
@@ -859,7 +856,7 @@ function computeHudPicks(accounts, settings, forecasts, now) {
 
 function computeOverallScore(accounts, settings) {
   const included = accounts.filter(
-    (a) => !isHidden(settings, a.id) && !settings?.accountPrefs?.[a.id]?.excludeScore && isUsable(a),
+    (a) => !isHidden(settings, a.id) && !settings?.accountPrefs?.[a.id]?.excludeScore && isUsableAccount(a),
   );
   if (!included.length) return 0;
   if (settings.scoreMode === "max_avg") {

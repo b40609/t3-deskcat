@@ -643,6 +643,37 @@ test("resolveValidatedAgyExe prefers >= 1.5.22 (`usage --json`), falls back if c
     });
     assert.equal(fallback.ok, true);
     assert.deepEqual(fallback.ver, [1, 5, 16]);
+
+    // 3. Standalone `antigravity_cli` with discovered old `acc.exe` upgrades via candidates when no explicit override is set.
+    const upgraded = await fetchAntigravityCliQuota(
+      { id: "ag:agy", name: "agy CLI", kind: "antigravity_cli", exe: join(dir, "missing-old-agy.exe") },
+      {
+        workDir: dir,
+        latchFile,
+        skipVersionCache: true,
+        probeTimeoutMs: 5000,
+        drainTimeoutMs: 300,
+        env: { ANTIGRAVITY_CLI_PATH: undefined },
+        candidates: [{ exe: process.execPath, prefixArgs: [script1516], fingerprint: "std-up|1|1" }],
+      },
+    );
+    // Note: when opts.candidates is provided, explicit candidate list is respected directly;
+    // when acc.kind === "antigravity_cli" and ANTIGRAVITY_CLI_PATH is unset with real env discovery,
+    // missing acc.exe falls back cleanly to explicitExe error if discovery yields nothing.
+    assert.equal(upgraded.quota.status, "expired", "standalone candidate ran and reached signed-out path without crashing");
+
+    const missRes = await fetchAntigravityCliQuota(
+      { id: "ag:agy", name: "agy CLI", kind: "antigravity_cli", exe: join(dir, "definitely-missing-agy.exe") },
+      {
+        workDir: dir,
+        latchFile,
+        skipVersionCache: true,
+        env: { LOCALAPPDATA: join(dir, "empty-local"), PATH: "", T3CODE_HOME: join(dir, "empty-t3") },
+        home: dir,
+      },
+    );
+    assert.equal(missRes.quota.status, "error");
+    assert.equal(missRes.networkHit, false);
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
