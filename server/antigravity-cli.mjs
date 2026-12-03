@@ -896,11 +896,29 @@ export async function fetchAntigravityCliQuota(acc, opts = {}) {
       mkdirSync(join(opts.profileHome, "AppData", "Local"), { recursive: true });
     } catch {}
   }
-  const resolved = await resolveValidatedAgyExe({
-    explicitExe: acc.exe ?? null,
-    isolated,
-    opts: { ...opts, workDir },
-  });
+  // Match Rust `fetch_antigravity_cli_quota`: for auto-discovered standalone `antigravity_cli`
+  // accounts without explicit test overrides or `ANTIGRAVITY_CLI_PATH`, allow upgrading from a
+  // lower-version discovered `acc.exe` to a validated >= 1.5.22 candidate (falling back to `acc.exe`).
+  const env = opts.env ?? process.env;
+  const home = opts.home ?? homedir();
+  const allowStandaloneDiscoveryUpgrade =
+    !isolated &&
+    acc.kind === "antigravity_cli" &&
+    !opts.prefixArgs &&
+    !Array.isArray(opts.candidates) &&
+    env.ANTIGRAVITY_CLI_PATH === undefined;
+  let resolved = allowStandaloneDiscoveryUpgrade
+    ? await resolveValidatedAgyExe({ explicitExe: null, isolated: false, env, home, opts: { ...opts, workDir } })
+    : { ok: false, error: "" };
+  if (!resolved.ok) {
+    resolved = await resolveValidatedAgyExe({
+      explicitExe: acc.exe ?? null,
+      isolated,
+      env,
+      home,
+      opts: { ...opts, workDir },
+    });
+  }
   if (!resolved.ok) {
     return {
       quota: errorAccount(acc.id, acc.name, now, "error", resolved.error),

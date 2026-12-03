@@ -1,4 +1,6 @@
 export type ProviderKind = "claude" | "antigravity" | "codex";
+export type AccountStatus = "ok" | "stale" | "cooldown" | "expired" | "idle" | "error";
+export type AccountHealth = "usable" | "low" | "local" | "exhausted" | "error";
 export type ScoreMode = "max_avg" | "all_avg";
 export type CatMood = "working" | "sweating" | "sleeping";
 
@@ -16,7 +18,7 @@ export interface AccountQuota {
   effectiveRemaining: number;
   primaryWindows: QuotaWindow[];
   extraWindows: QuotaWindow[];
-  status: "ok" | "error" | "expired" | "idle" | string;
+  status: AccountStatus;
   error: string | null;
   updatedAt: number;
   /** Antigravity only (web server): where the observation came from (`agy_statusline`, `t3_cache`, ...). */

@@ -1,3 +1,4 @@
+import { isUsableAccount, riskKey } from "../shared/account-health.mjs";
 import { locale, t, weekday } from "./i18n";
 import type {
   AccountQuota,
@@ -72,14 +73,6 @@ export function toneOf(pct: number, s: AppSettings, accId?: string): Tone {
   return "good";
 }
 
-function usable(a: AccountQuota) {
-  return (
-    a.status === "ok" ||
-    a.status === "stale" ||
-    ((a.status === "expired" || a.status === "idle") && a.primaryWindows.length > 0)
-  );
-}
-
 /** Session and weekly windows. Model- or pool-specific windows ("Wk Sonnet",
  * "Argon 5h") count only when the account has no plain one of that length; then
  * the lowest of them is used. */
@@ -152,18 +145,6 @@ function soonestResetTs(acc: AccountQuota, nowSec: number): number | null {
   return times.length ? Math.min(...times) : null;
 }
 
-function riskTuple(acc: AccountQuota, forecasts: Record<string, Forecast> | undefined, nowSec: number): [number, number, number] {
-  let tier = 0;
-  if (acc.status === "cooldown" || acc.status === "error" || acc.effectiveRemaining === 0) tier = 4;
-  else if (acc.status === "expired") tier = 3;
-  else if (forecasts?.[acc.id]) tier = 2;
-  else if (acc.status === "stale") tier = 1;
-  const fc = forecasts?.[acc.id];
-  const urgency = fc ? 1e12 - Math.max(0, fc.exhaustAt - nowSec) : 0;
-  const low = 100 - Math.max(0, Math.min(100, acc.effectiveRemaining));
-  return [tier, urgency, low];
-}
-
 function compareMostLeftDesc(a: AccountQuota, b: AccountQuota, nowSec: number): number {
   const aTight = mainWindows(a);
   const bTight = mainWindows(b);
@@ -196,8 +177,8 @@ function sortByStrategy(
     });
   } else if (strategy === "risk_first") {
     list.sort((a, b) => {
-      const ra = riskTuple(a, forecasts, nowSec);
-      const rb = riskTuple(b, forecasts, nowSec);
+      const ra = riskKey(a, forecasts, nowSec);
+      const rb = riskKey(b, forecasts, nowSec);
       if (rb[0] !== ra[0]) return rb[0] - ra[0];
       if (rb[1] !== ra[1]) return rb[1] - ra[1];
       if (rb[2] !== ra[2]) return rb[2] - ra[2];
@@ -347,8 +328,8 @@ export function selectHudItems(snap: DashboardSnapshot | null, activeId: string 
   const eligible = (a: AccountQuota) => {
     if (taken.has(a.id)) return false;
     if (effStrategy === "risk_first") return true;
-    if (effStrategy === "soonest_reset") return usable(a) || a.status === "cooldown";
-    return usable(a) && a.effectiveRemaining > 0;
+    if (effStrategy === "soonest_reset") return isUsableAccount(a) || a.status === "cooldown";
+    return isUsableAccount(a) && a.effectiveRemaining > 0;
   };
 
   const preferLive = (list: AccountQuota[]) => {

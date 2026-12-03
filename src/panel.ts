@@ -1,3 +1,4 @@
+import { isBrokenAccount, orderAccounts } from "../shared/account-health.mjs";
 import { mainWindows, normalizeStrategy } from "./focus";
 import { applyI18n, LANGUAGES, locale, setLang, t, weekday } from "./i18n";
 import { call as invoke, capturePairingFromHash, hasWebViewHost, isDesktop, isRemote, isTauri, postHostMessage, subscribe } from "./bridge";
@@ -29,8 +30,14 @@ const shell = $("app");
 const picksSection = $("picks-section");
 const accountsSection = $("accounts-section");
 // Freeze the list order while the pointer is over it (see displayOrder).
+// Always unfreeze on cancel / blur / hidden so hover-freeze can never get stuck (DC-08).
 accountsSection.addEventListener("pointerenter", () => (accountListHovered = true));
 accountsSection.addEventListener("pointerleave", () => (accountListHovered = false));
+accountsSection.addEventListener("pointercancel", () => (accountListHovered = false));
+window.addEventListener("blur", () => (accountListHovered = false));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) accountListHovered = false;
+});
 const accountsAlert = $("accounts-alert");
 const dashTabs = $("dash-tabs");
 const dashQuota = $("dash-quota");
@@ -238,29 +245,6 @@ function visibleAccounts(accounts: AccountQuota[]): AccountQuota[] {
 let lastDisplayOrder: string[] = [];
 let accountListHovered = false;
 
-function isLocalUsageOnly(a: AccountQuota): boolean {
-  return a.status === "idle" && a.primaryWindows.length === 0;
-}
-
-function accountTier(a: AccountQuota, snap: DashboardSnapshot): number {
-  if (a.status === "error" || a.status === "expired") return 4;
-  if (isLocalUsageOnly(a)) return 2;
-  if (a.status === "cooldown" || a.effectiveRemaining <= 0) return 3;
-  const s = cfg();
-  const danger = s.accountPrefs?.[a.id]?.notifyThreshold || s.sleepingThreshold;
-  const fc = snap.forecasts?.[a.id];
-  const runsOutSoon = !!fc && fc.exhaustAt - Date.now() / 1000 < 2 * 3600;
-  if (a.effectiveRemaining < danger || runsOutSoon) return 1;
-  return 0;
-}
-
-function recoverAt(a: AccountQuota): number {
-  const empty = a.primaryWindows.filter((w) => w.remainingPercent <= 0 && w.resetAt);
-  if (empty.length) return Math.max(...empty.map((w) => w.resetAt as number));
-  const resets = a.primaryWindows.map((w) => w.resetAt).filter((r): r is number => !!r);
-  return resets.length ? Math.min(...resets) : Number.MAX_SAFE_INTEGER;
-}
-
 function accountSortMode(): AccountSortMode {
   const m = cfg().accountSort;
   if (
@@ -293,94 +277,23 @@ function accountSortHintText(mode: AccountSortMode, grouped: boolean): string {
   }
 }
 
-function soonestResetAt(a: AccountQuota): number {
-  const now = Math.floor(Date.now() / 1000);
-  const resets = a.primaryWindows
-    .filter((w) => !w.label.includes(" ") && w.resetAt != null && w.resetAt > now)
-    .map((w) => w.resetAt as number);
-  return resets.length ? Math.min(...resets) : Number.MAX_SAFE_INTEGER;
-}
-
 function displayOrder(list: AccountQuota[], snap: DashboardSnapshot): AccountQuota[] {
-  if (accountListHovered && lastDisplayOrder.length) {
-    const pos = new Map(lastDisplayOrder.map((id, i) => [id, i]));
-    return [...list].sort((x, y) => (pos.get(x.id) ?? 1e9) - (pos.get(y.id) ?? 1e9));
-  }
-  const mode = accountSortMode();
-  const groupByProv = cfg().accountGroupByProvider !== false;
-  const manual = new Map(list.map((a, i) => [a.id, i]));
-  const provRank = new Map<string, number>();
-  if (groupByProv) {
-    list.forEach((a) => {
-      if (!provRank.has(a.provider)) provRank.set(a.provider, provRank.size);
-    });
-  }
-  const isBroken = (a: AccountQuota) => a.status === "error" || a.status === "expired";
-
-  const sorted = [...list].sort((x, y) => {
-    if (groupByProv) {
-      const p = (provRank.get(x.provider) ?? 0) - (provRank.get(y.provider) ?? 0);
-      if (p) return p;
-    }
-    if (mode === "manual") {
-      return (manual.get(x.id) ?? 0) - (manual.get(y.id) ?? 0);
-    }
-    if (mode === "name") {
-      const n = displayName(x).localeCompare(displayName(y), locale(), { numeric: true, sensitivity: "base" });
-      if (n) return n;
-      return (manual.get(x.id) ?? 0) - (manual.get(y.id) ?? 0);
-    }
-    if (mode === "remaining_desc" || mode === "remaining_asc") {
-      const rx = isBroken(x) ? 2 : isLocalUsageOnly(x) ? 1 : 0;
-      const ry = isBroken(y) ? 2 : isLocalUsageOnly(y) ? 1 : 0;
-      if (rx !== ry) return rx - ry;
-      if (rx === 1) {
-        const wx = snap.usageSummary?.[x.id]?.tokensWeek ?? 0;
-        const wy = snap.usageSummary?.[y.id]?.tokensWeek ?? 0;
-        const diff = mode === "remaining_desc" ? wx - wy : wy - wx;
-        if (diff) return diff;
-        return (manual.get(x.id) ?? 0) - (manual.get(y.id) ?? 0);
-      }
-      const diff =
-        mode === "remaining_desc"
-          ? y.effectiveRemaining - x.effectiveRemaining
-          : x.effectiveRemaining - y.effectiveRemaining;
-      if (diff) return diff;
-      return (manual.get(x.id) ?? 0) - (manual.get(y.id) ?? 0);
-    }
-    if (mode === "soonest_reset") {
-      const bx = isBroken(x) ? 1 : 0;
-      const by = isBroken(y) ? 1 : 0;
-      if (bx !== by) return bx - by;
-      const r = soonestResetAt(x) - soonestResetAt(y);
-      if (r) return r;
-      return (manual.get(x.id) ?? 0) - (manual.get(y.id) ?? 0);
-    }
-    // smart (default)
-    const tx = accountTier(x, snap);
-    const ty = accountTier(y, snap);
-    if (tx !== ty) return tx - ty;
-    if (tx === 2) {
-      // Local-usage-only accounts (no official %): lighter 7-day usage first (25M buckets prevent jitter),
-      // then quiet 5h window first, then manual order.
-      const sx = snap.usageSummary?.[x.id];
-      const sy = snap.usageSummary?.[y.id];
-      const bx = Math.floor((sx?.tokensWeek ?? 0) / 25_000_000);
-      const by = Math.floor((sy?.tokensWeek ?? 0) / 25_000_000);
-      if (bx !== by) return bx - by;
-      const hx = (sx?.tokens5h ?? 0) > 0 ? 1 : 0;
-      const hy = (sy?.tokens5h ?? 0) > 0 ? 1 : 0;
-      if (hx !== hy) return hx - hy;
-    } else if (tx === 3) {
-      const r = recoverAt(x) - recoverAt(y);
-      if (r) return r;
-    } else if (tx < 2) {
-      const b = Math.floor(y.effectiveRemaining / 10) - Math.floor(x.effectiveRemaining / 10);
-      if (b) return b;
-    }
-    return (manual.get(x.id) ?? 0) - (manual.get(y.id) ?? 0);
+  const s = cfg();
+  const sorted = orderAccounts(list, {
+    mode: accountSortMode(),
+    groupByProvider: s.accountGroupByProvider !== false,
+    forecasts: snap.forecasts,
+    usageSummary: snap.usageSummary,
+    accountPrefs: s.accountPrefs,
+    sleepingThreshold: s.sleepingThreshold,
+    nowSec: Date.now() / 1000,
+    frozenOrder: accountListHovered && lastDisplayOrder.length ? lastDisplayOrder : null,
+    getDisplayName: displayName,
+    locale: locale(),
   });
-  lastDisplayOrder = sorted.map((a) => a.id);
+  if (!accountListHovered || !lastDisplayOrder.length) {
+    lastDisplayOrder = sorted.map((a) => a.id);
+  }
   return sorted;
 }
 
@@ -1515,10 +1428,11 @@ function renderAccounts(snap: DashboardSnapshot) {
   }
 
   const th = panelTheme();
+  const isUnusableExpired = (a: AccountQuota) => a.status === "expired" && isBrokenAccount(a);
   if (th === "glass") {
     const filtered = providerFilter === "all" ? visible : visible.filter((a) => a.provider === providerFilter);
-    const healthy = filtered.filter((a) => a.status !== "expired");
-    const expired = filtered.filter((a) => a.status === "expired");
+    const healthy = filtered.filter((a) => !isUnusableExpired(a));
+    const expired = filtered.filter(isUnusableExpired);
     secAccounts.classList.toggle("hidden", healthy.length === 0 && expired.length > 0);
     accountsSection.className = "glass-grid";
     accountsSection.innerHTML = healthy
@@ -1532,8 +1446,8 @@ function renderAccounts(snap: DashboardSnapshot) {
       .join("");
   } else if (th === "ios") {
     const filtered = providerFilter === "all" ? visible : visible.filter((a) => a.provider === providerFilter);
-    const healthy = filtered.filter((a) => a.status !== "expired");
-    const expired = filtered.filter((a) => a.status === "expired");
+    const healthy = filtered.filter((a) => !isUnusableExpired(a));
+    const expired = filtered.filter(isUnusableExpired);
     secAccounts.classList.toggle("hidden", healthy.length === 0 && expired.length > 0);
     accountsSection.className = "list ios-list";
     accountsSection.innerHTML = healthy.map((acc) => renderIosAccountRow(acc, snap, dupNames)).join("");
@@ -1543,8 +1457,8 @@ function renderAccounts(snap: DashboardSnapshot) {
     expiredSection.innerHTML = expired.map((acc) => renderIosAccountRow(acc, snap, dupNames)).join("");
   } else if (panelLayout() === "dense") {
     const filtered = providerFilter === "all" ? visible : visible.filter((a) => a.provider === providerFilter);
-    const healthy = filtered.filter((a) => a.status !== "expired");
-    const expired = filtered.filter((a) => a.status === "expired");
+    const healthy = filtered.filter((a) => !isUnusableExpired(a));
+    const expired = filtered.filter(isUnusableExpired);
     secAccounts.classList.toggle("hidden", healthy.length === 0 && expired.length > 0);
     accountsSection.className = "list";
     accountsSection.innerHTML = healthy.map((acc) => renderDenseAccountRow(acc, snap, dupNames)).join("");

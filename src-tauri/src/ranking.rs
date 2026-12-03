@@ -57,10 +57,62 @@ fn parse_provider_filter(raw: Option<&str>) -> Option<ProviderKind> {
     }
 }
 
+/// Unified account health classification (strict parity with `shared/account-health.mjs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountHealth {
+    Usable,
+    Low,
+    Local,
+    Exhausted,
+    Error,
+}
+
+impl AccountHealth {
+    pub fn tier(self) -> u8 {
+        match self {
+            AccountHealth::Usable => 0,
+            AccountHealth::Low => 1,
+            AccountHealth::Local => 2,
+            AccountHealth::Exhausted => 3,
+            AccountHealth::Error => 4,
+        }
+    }
+}
+
+pub fn is_local_usage_only(a: &AccountQuota) -> bool {
+    a.status == "idle" && a.primary_windows.is_empty()
+}
+
+pub fn is_broken(a: &AccountQuota) -> bool {
+    a.status == "error" || (a.status == "expired" && a.primary_windows.is_empty())
+}
+
 pub fn is_usable(a: &AccountQuota) -> bool {
     a.status == "ok"
         || a.status == "stale"
         || ((a.status == "expired" || a.status == "idle") && !a.primary_windows.is_empty())
+}
+
+pub fn classify_account_health(
+    a: &AccountQuota,
+    forecast: Option<&Forecast>,
+    danger_threshold: i32,
+    now: i64,
+) -> AccountHealth {
+    if is_broken(a) {
+        return AccountHealth::Error;
+    }
+    if is_local_usage_only(a) {
+        return AccountHealth::Local;
+    }
+    if a.status == "cooldown" || a.effective_remaining <= 0 {
+        return AccountHealth::Exhausted;
+    }
+    let runs_out_soon = forecast.is_some_and(|fc| fc.exhaust_at - now < 2 * 3600);
+    if a.effective_remaining < danger_threshold || runs_out_soon {
+        return AccountHealth::Low;
+    }
+    AccountHealth::Usable
 }
 
 pub fn binding_window(acc: &AccountQuota) -> Option<&QuotaWindow> {
@@ -213,11 +265,13 @@ fn compare_reset_strategy(a: &AccountQuota, b: &AccountQuota, is_weekly: bool, n
 
 /// Risk severity tuple (higher = needs attention sooner):
 /// (exhausted_or_error_tier, forecast_imminent, inverted_remaining).
-fn risk_key(acc: &AccountQuota, forecasts: &HashMap<String, Forecast>, now: i64) -> (u8, i64, i32) {
+/// Strictly mirrors `shared/account-health.mjs::riskKey`: local-usage-only (`idle` with no
+/// official windows) is NOT treated as 0% exhausted.
+pub fn risk_key(acc: &AccountQuota, forecasts: &HashMap<String, Forecast>, now: i64) -> (u8, i64, i32) {
     let status_tier = match acc.status.as_str() {
         "cooldown" | "error" => 4,
+        _ if !is_local_usage_only(acc) && acc.effective_remaining <= 0 => 4,
         "expired" => 3,
-        _ if acc.effective_remaining == 0 => 4,
         _ if forecasts.contains_key(&acc.id) => 2,
         _ if acc.status == "stale" => 1,
         _ => 0,
@@ -756,5 +810,53 @@ mod tests {
         assert!(picks.iter().all(|p| p.provider == ProviderKind::Antigravity));
         let names: Vec<&str> = picks.iter().map(|p| p.account_name.as_str()).collect();
         assert_eq!(names, vec!["km0529", "kanny163", "ava"]);
+    }
+
+    #[test]
+    fn unified_health_classification_and_risk_key_align_dc07_and_local_idle() {
+        let now = 1_000_000;
+        let mut expired_with_data = mk("c:exp_ok", ProviderKind::Claude, "ExpOk", 90, Some(now + 3600), 85, Some(now + 86400));
+        expired_with_data.status = "expired".into();
+
+        let mut expired_empty = mk("c:exp_empty", ProviderKind::Claude, "ExpEmpty", 0, None, 0, None);
+        expired_empty.status = "expired".into();
+        expired_empty.primary_windows.clear();
+        expired_empty.effective_remaining = 0;
+
+        let mut idle_local = mk("ag:local", ProviderKind::Antigravity, "Local", 0, None, 0, None);
+        idle_local.status = "idle".into();
+        idle_local.primary_windows.clear();
+        idle_local.effective_remaining = 0;
+
+        let mut ok_low = mk("c:low", ProviderKind::Claude, "Low", 15, Some(now + 3600), 50, Some(now + 86400));
+        ok_low.effective_remaining = 15;
+
+        let ok_urgent = mk("c:urg", ProviderKind::Claude, "Urg", 50, Some(now + 7200), 60, Some(now + 86400));
+        let fc_soon = Forecast {
+            label: "5h".into(),
+            exhaust_at: now + 3600,
+            reset_at: Some(now + 7200),
+            rate_per_hour: 40.0,
+        };
+
+        assert!(is_usable(&expired_with_data));
+        assert!(!is_broken(&expired_with_data));
+        assert_eq!(classify_account_health(&expired_with_data, None, 20, now), AccountHealth::Usable);
+        assert_eq!(AccountHealth::Usable.tier(), 0);
+        assert_eq!(AccountHealth::Low.tier(), 1);
+        assert_eq!(AccountHealth::Local.tier(), 2);
+        assert_eq!(AccountHealth::Exhausted.tier(), 3);
+        assert_eq!(AccountHealth::Error.tier(), 4);
+
+        assert!(!is_usable(&expired_empty));
+        assert!(is_broken(&expired_empty));
+        assert_eq!(classify_account_health(&expired_empty, None, 20, now), AccountHealth::Error);
+
+        assert!(is_local_usage_only(&idle_local));
+        assert_eq!(classify_account_health(&idle_local, None, 20, now), AccountHealth::Local);
+        assert_eq!(risk_key(&idle_local, &HashMap::new(), now).0, 0, "idle local-only must not be tier-4 exhausted");
+
+        assert_eq!(classify_account_health(&ok_low, None, 20, now), AccountHealth::Low);
+        assert_eq!(classify_account_health(&ok_urgent, Some(&fc_soon), 20, now), AccountHealth::Low);
     }
 }

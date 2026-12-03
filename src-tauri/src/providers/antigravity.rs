@@ -9,12 +9,11 @@
 //!   and never logged, copied, decoded or returned;
 //! - DeskCat never opens, copies or rewrites any Antigravity OAuth credential file.
 //!
-//! Since T3 Code PR #43026 (merged 2026-11-25) T3 no longer reads Antigravity limits at all
-//! (Google said calling its internal APIs can get an account flagged; limits may return
-//! once Antigravity exposes them over ACP). So an instance without `usageLimits.windows` is
-//! reported as `idle` with that note, never as 0% or 100%. Any window whose reset time has
-//! passed automatically rolls over to 100%; observations older than `MAX_CACHE_AGE_SECS` stay
-//! as `stale` history with their observation time. The parser stays so limits show up again if T3 resumes.
+//! T3 Code paused Antigravity limits on 2026-11-25 (PR #43026) and restored them on
+//! 2026-12-03 via the official `agy usage --json` subcommand (agy >= 1.5.22). An instance
+//! without `usageLimits.windows` is reported as `idle`, never as 0% or 100%. Any window
+//! whose reset time has passed automatically rolls over to 100%; observations older than
+//! `MAX_CACHE_AGE_SECS` stay as `stale` history with their observation time.
 
 use crate::models::{AccountQuota, ProviderKind, QuotaWindow};
 use crate::providers::FetchOutcome;
@@ -44,26 +43,29 @@ pub(crate) fn extract_usage_limits(raw: &str) -> Option<Value> {
     limits.is_object().then_some(limits)
 }
 
-/// True when a T3 provider cache file contains fresh (`<= MAX_CACHE_AGE_SECS`) non-empty
-/// `usageLimits.windows`. Used by discovery to decide whether T3 currently supplies live
-/// Antigravity quotas or standalone `agy` CLI should coexist automatically.
-pub(crate) fn cache_has_fresh_limits(cache_path: &Path, now: i64) -> bool {
-    let Ok(raw) = std::fs::read_to_string(cache_path) else {
-        return false;
-    };
-    let Some(limits) = extract_usage_limits(&raw) else {
-        return false;
-    };
+/// Returns the Unix-seconds `checkedAt` timestamp of a valid T3 Antigravity cache file
+/// containing at least one usable quota window, or `None` when missing, undated, future
+/// (`> now + 60`), or empty. Local file read only (strict parity with Node `readT3CacheUpdatedAt`).
+pub(crate) fn read_t3_cache_updated_at(cache_path: &Path, now: i64) -> Option<i64> {
+    let raw = std::fs::read_to_string(cache_path).ok()?;
+    let limits = extract_usage_limits(&raw)?;
     let checked_at = limits
         .get("checkedAt")
         .and_then(Value::as_str)
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.timestamp());
-    if checked_at.is_some_and(|ts| now - ts > MAX_CACHE_AGE_SECS) {
-        return false;
+        .map(|d| d.timestamp())?;
+    if checked_at <= 0 || checked_at > now + 60 {
+        return None;
     }
     let (primary, extra) = parse_t3_windows(&limits, now);
-    !primary.is_empty() || !extra.is_empty()
+    (!primary.is_empty() || !extra.is_empty()).then_some(checked_at)
+}
+
+/// True when a T3 provider cache file contains fresh (`<= MAX_CACHE_AGE_SECS`) non-empty
+/// `usageLimits.windows` with a valid non-future `checkedAt`. Used by discovery to decide
+/// whether T3 currently supplies live Antigravity quotas or standalone `agy` CLI should coexist.
+pub(crate) fn cache_has_fresh_limits(cache_path: &Path, now: i64) -> bool {
+    read_t3_cache_updated_at(cache_path, now).is_some_and(|ts| now - ts <= MAX_CACHE_AGE_SECS)
 }
 
 /// Read the local snapshot emitted by the official interactive CLI status line only.
@@ -621,6 +623,62 @@ mod tests {
         assert_eq!(observed.updated_at, now);
         let missing = fetch_antigravity_quota("ag:y".into(), "Y".into(), &dir.join("nope.json")).await;
         assert_eq!(missing.quota.status, "idle");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_has_fresh_limits_rejects_missing_stale_undated_and_future_caches() {
+        let now = ts("2026-12-01T00:00:00Z");
+        let dir = std::env::temp_dir().join(format!("deskcat-t3fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fresh = dir.join("fresh.json");
+        std::fs::write(
+            &fresh,
+            json!({ "usageLimits": { "checkedAt": "2026-11-30T23:50:00Z", "windows": [{ "id": "gemini-5h", "usedPercent": 10 }] } }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read_t3_cache_updated_at(&fresh, now), Some(ts("2026-11-30T23:50:00Z")));
+        assert!(cache_has_fresh_limits(&fresh, now));
+
+        let stale = dir.join("stale.json");
+        std::fs::write(
+            &stale,
+            json!({ "usageLimits": { "checkedAt": "2026-11-29T23:00:00Z", "windows": [{ "id": "gemini-5h", "usedPercent": 10 }] } }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read_t3_cache_updated_at(&stale, now), Some(ts("2026-11-29T23:00:00Z")));
+        assert!(!cache_has_fresh_limits(&stale, now));
+
+        let undated = dir.join("undated.json");
+        std::fs::write(
+            &undated,
+            json!({ "usageLimits": { "windows": [{ "id": "gemini-5h", "usedPercent": 10 }] } }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read_t3_cache_updated_at(&undated, now), None);
+        assert!(!cache_has_fresh_limits(&undated, now));
+
+        let future = dir.join("future.json");
+        std::fs::write(
+            &future,
+            json!({ "usageLimits": { "checkedAt": "2026-12-01T00:05:00Z", "windows": [{ "id": "gemini-5h", "usedPercent": 10 }] } }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read_t3_cache_updated_at(&future, now), None);
+        assert!(!cache_has_fresh_limits(&future, now));
+
+        let empty = dir.join("empty.json");
+        std::fs::write(
+            &empty,
+            json!({ "usageLimits": { "checkedAt": "2026-11-30T23:50:00Z", "windows": [] } }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read_t3_cache_updated_at(&empty, now), None);
+        assert!(!cache_has_fresh_limits(&empty, now));
+
+        assert!(!cache_has_fresh_limits(&dir.join("missing.json"), now));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
