@@ -245,6 +245,7 @@ async function main() {
   const builtJs = readdirSync(join(APP, "dist", "assets")).filter((f) => f.startsWith("cockpit") && f.endsWith(".js"));
   must("隔離 build 含處置功能", builtJs.some((f) => readFileSync(join(APP, "dist", "assets", f), "utf8").includes("data-disp-action")));
   cpSync(join(repo, "server"), join(APP, "server"), { recursive: true, filter: (src) => !src.endsWith(".test.mjs") });
+  cpSync(join(repo, "shared"), join(APP, "shared"), { recursive: true });
   symlinkSync(join(repo, "node_modules"), join(APP, "node_modules"), "junction");
   writeFixtureSnapshot();
   // 讓假 snapshot 一直新鮮：週期 collector 判 fresh 就不跑（隔離家目錄也找不到 collector.py，雙保險）。
@@ -318,7 +319,12 @@ async function main() {
   must("桌機：產生配對連結（指向本機 Tailscale 位址與獨立 port）", Boolean(tokenMatch) && pairUrl.startsWith(`${TS}/cockpit.html#pair=`), "URL 內容已遮蔽");
   check("桌機：配對 QR 有畫出來", (await pageD.locator("[data-pair-box] svg").count()) === 1);
   const pairStatus = await invoke(LOCAL, "get_mobile_action_pairing");
-  check("配對狀態只放行單一動作", pairStatus.body?.paired === true && JSON.stringify(pairStatus.body?.scope) === '["set_omnikit_disposition"]');
+  check(
+    "配對狀態只放行白名單動作（處置＋官方額度刷新）",
+    pairStatus.body?.paired === true &&
+      JSON.stringify(pairStatus.body?.scope) === '["set_omnikit_disposition","refresh_official_agy_quota"]',
+    JSON.stringify(pairStatus.body?.scope),
+  );
   const mD1 = await layoutMetrics(pageD);
   check("桌機：無水平溢位（含配對框）", mD1.overflowX <= 0, `overflowX=${mD1.overflowX} ${mD1.wide.join(",")}`);
   await pageD.screenshot({ path: join(OUT, "01-desktop-paired.png"), fullPage: true, mask: [pageD.locator("[data-pair-box] svg"), pageD.locator("[data-pair-box] code")] });

@@ -3,7 +3,7 @@
 // 語意邊界（顯示給使用者看的 DISPOSITION_EFFECT 也照這段）：
 // 1. 只寫 DeskCat 自己的處置紀錄檔，桌機與手機讀同一份；不改 T3 對話、不改 NOW.md、不派工、不動額度。
 // 2. 寫入授權：loopback（桌機本人）直接可寫；Tailscale 遠端必須帶桌機核發的配對 token，
-//    token 只放行 `set_omnikit_disposition` 這一個動作，其他 loopback 限定指令一律照舊 403。
+//    token 只放行 `set_omnikit_disposition` 與 `refresh_official_agy_quota` 兩個已核准動作，其他 loopback 限定指令一律照舊 403。
 // 3. 冪等：同一個 request_id 重送只回原回執（replayed: true），不再生效；對同一項目重複送同一狀態回 changed: false。
 // 4. 只能處置「當下快照 attention_queue 裡真的存在」的項目，不能寫任意鍵。
 
