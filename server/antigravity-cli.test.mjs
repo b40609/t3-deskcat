@@ -9,11 +9,13 @@ import {
   clearAgyProfileLogin,
   fetchAntigravityCliQuota,
   findAgy,
+  findAllAgyCandidates,
   forceFileTokenStorage,
   hasAgyFileToken,
   hasProfileSignin,
   launchAgyProfileLogin,
   MIN_STANDALONE_VERSION,
+  MIN_USAGE_SUBCOMMAND_VERSION,
   outputLooksSignedOut,
   outputShowsModelTurn,
   parseAgyReport,
@@ -21,6 +23,9 @@ import {
   parseSemver,
   profileHomeForAccount,
   profileSlugForAccount,
+  resolveValidatedAgyExe,
+  supportsUsageSubcommand,
+  usageSubprocessArgs,
   versionLt,
 } from "./antigravity-cli.mjs";
 import { recentActivityTs, shouldIncludeAgy } from "./discovery.mjs";
@@ -494,5 +499,151 @@ test("isolated profileHome enforces fail-closed canary before probing real profi
     );
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+  }
+});
+
+test("supportsUsageSubcommand and usageSubprocessArgs switch to `usage --json` at 1.5.22+", () => {
+  assert.deepEqual(MIN_USAGE_SUBCOMMAND_VERSION, [1, 5, 22]);
+  assert.equal(supportsUsageSubcommand([1, 5, 21]), false);
+  assert.equal(supportsUsageSubcommand([1, 5, 22]), true);
+  assert.equal(supportsUsageSubcommand([1, 6, 0]), true);
+  assert.equal(supportsUsageSubcommand(null), false);
+
+  assert.deepEqual(usageSubprocessArgs([1, 5, 16]), ["-p", "/usage", "--output-format", "json"]);
+  assert.deepEqual(usageSubprocessArgs([1, 5, 22]), ["usage", "--json"]);
+  assert.deepEqual(usageSubprocessArgs([1, 5, 22], ["wrapper.mjs"]), ["wrapper.mjs", "usage", "--json"]);
+});
+
+test("findAllAgyCandidates collects installed and T3-managed binaries, respecting ANTIGRAVITY_CLI_PATH", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dc-agy-cands-"));
+  try {
+    const exeName = process.platform === "win32" ? "agy.exe" : "agy";
+    const localApp = join(dir, "localapp");
+    const sysBin = join(localApp, "agy", "bin", exeName);
+    const t3Home = join(dir, "t3home");
+    const plat =
+      process.platform === "win32"
+        ? process.arch === "arm64" ? "win32-arm64" : "win32-x64"
+        : process.platform === "darwin"
+          ? process.arch === "arm64" ? "darwin-arm64" : "darwin-x64"
+          : process.arch === "arm64" ? "linux-arm64" : "linux-x64";
+    const t3Bin = join(t3Home, "tools", "antigravity-acp", plat, "versions", "v1522", exeName);
+    mkdirSync(join(localApp, "agy", "bin"), { recursive: true });
+    mkdirSync(join(t3Home, "tools", "antigravity-acp", plat, "versions", "v1522"), { recursive: true });
+    writeFileSync(sysBin, "sys");
+    writeFileSync(t3Bin, "t3");
+
+    const env = { LOCALAPPDATA: localApp, PATH: join(localApp, "agy", "bin"), T3CODE_HOME: t3Home };
+    const found = findAllAgyCandidates(env, dir);
+    assert.deepEqual(found, [sysBin, t3Bin], "dedupes PATH duplicate and appends T3-managed binary");
+
+    assert.deepEqual(findAllAgyCandidates({ ...env, ANTIGRAVITY_CLI_PATH: "" }, dir), []);
+    assert.deepEqual(findAllAgyCandidates({ ...env, ANTIGRAVITY_CLI_PATH: t3Bin }, dir), [t3Bin]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+  }
+});
+
+test("resolveValidatedAgyExe prefers >= 1.5.22 (`usage --json`), falls back if canary leaks, and passes `usage --json` end-to-end", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dc-agy-v1522-"));
+  const latchFile = join(dir, "latched.json");
+  const profileHome = join(dir, "profiles", "acct");
+  const argsLog = join(dir, "invoked-args.json");
+  mkdirSync(join(profileHome, ".gemini", "antigravity-cli"), { recursive: true });
+  writeFileSync(join(profileHome, ".gemini", "antigravity-cli", "cli-oauth-token"), "{}");
+
+  const script1516 = join(dir, "fake-1516.mjs");
+  const script1522 = join(dir, "fake-1522.mjs");
+  const script1522Leak = join(dir, "fake-1522-leak.mjs");
+
+  writeFileSync(
+    script1516,
+    `
+      import { existsSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      if (process.argv.includes("--version")) { console.log("1.5.16"); process.exit(0); }
+      writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));
+      const home = process.env.USERPROFILE || process.env.HOME || "";
+      if (existsSync(join(home, ".gemini", "antigravity-cli", "cli-oauth-token"))) {
+        console.log(${JSON.stringify(SAMPLE)});
+      } else {
+        process.stderr.write("Please sign in\\n");
+        process.exit(1);
+      }
+    `,
+    "utf8",
+  );
+  writeFileSync(
+    script1522,
+    `
+      import { existsSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      if (process.argv.includes("--version")) { console.log("1.5.22"); process.exit(0); }
+      const args = process.argv.slice(2);
+      if (args[0] !== "usage" || args[1] !== "--json") {
+        process.stderr.write("unexpected args: " + JSON.stringify(args) + "\\n");
+        process.exit(2);
+      }
+      writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args));
+      const home = process.env.USERPROFILE || process.env.HOME || "";
+      if (process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "1" && existsSync(join(home, ".gemini", "antigravity-cli", "cli-oauth-token"))) {
+        console.log(${JSON.stringify(SAMPLE)});
+      } else {
+        process.stderr.write("Error: Please sign in to view account usage.\\n");
+        process.exit(1);
+      }
+    `,
+    "utf8",
+  );
+  writeFileSync(
+    script1522Leak,
+    `
+      if (process.argv.includes("--version")) { console.log("1.5.22"); process.exit(0); }
+      console.log(${JSON.stringify(SAMPLE)});
+    `,
+    "utf8",
+  );
+
+  try {
+    // 1. Even when 1.5.16 appears first, 1.5.22 is selected and invoked with `usage --json`.
+    const res = await fetchAntigravityCliQuota(
+      { id: "ag:test_v1522", name: "Test1522" },
+      {
+        profileHome,
+        latchFile,
+        skipVersionCache: true,
+        skipCanaryCache: true,
+        probeTimeoutMs: 5000,
+        drainTimeoutMs: 300,
+        candidates: [
+          { exe: process.execPath, prefixArgs: [script1516], fingerprint: "cand-1516|1|1" },
+          { exe: process.execPath, prefixArgs: [script1522], fingerprint: "cand-1522|1|2" },
+        ],
+      },
+    );
+    assert.equal(res.quota.status, "ok", res.quota.error || "");
+    assert.equal(res.quota.effectiveRemaining, 54);
+    assert.deepEqual(JSON.parse(readFileSync(argsLog, "utf8")), ["usage", "--json"]);
+
+    // 2. If 1.5.22 fails isolated canary, resolver safely falls back to 1.5.16.
+    const fallback = await resolveValidatedAgyExe({
+      isolated: true,
+      opts: {
+        workDir: dir,
+        latchFile,
+        skipVersionCache: true,
+        skipCanaryCache: true,
+        probeTimeoutMs: 5000,
+        drainTimeoutMs: 300,
+        candidates: [
+          { exe: process.execPath, prefixArgs: [script1516], fingerprint: "fb-1516|1|1" },
+          { exe: process.execPath, prefixArgs: [script1522Leak], fingerprint: "fb-1522-leak|1|2" },
+        ],
+      },
+    });
+    assert.equal(fallback.ok, true);
+    assert.deepEqual(fallback.ver, [1, 5, 16]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

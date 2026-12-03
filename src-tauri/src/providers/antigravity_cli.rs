@@ -1,4 +1,6 @@
-//! Antigravity quota via the official `agy` CLI (`agy -p /usage --output-format json`).
+//! Antigravity quota via the official `agy` CLI:
+//! - Uses `agy usage --json` on agy >= 1.5.22 (dedicated read-only quota subcommand).
+//! - Falls back to `agy -p /usage --output-format json` on older 1.1.11–1.5.21 releases.
 //!
 //! Supports both the single standalone `agy` sign-in AND per-account user-signed-in
 //! DeskCat profile homes (`%APPDATA%\t3-deskcat\agy-profiles\<slug>`) with
@@ -33,6 +35,20 @@ const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 pub(crate) const MIN_STANDALONE_VERSION: (u64, u64, u64) = (1, 1, 11);
 /// `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` isolation requires agy >= 1.5.16.
 pub(crate) const MIN_ISOLATED_VERSION: (u64, u64, u64) = (1, 5, 16);
+/// Dedicated read-only `agy usage --json` subcommand was introduced in agy 1.5.22.
+pub(crate) const MIN_USAGE_SUBCOMMAND_VERSION: (u64, u64, u64) = (1, 5, 22);
+
+pub(crate) fn supports_usage_subcommand(ver: (u64, u64, u64)) -> bool {
+    ver >= MIN_USAGE_SUBCOMMAND_VERSION
+}
+
+pub(crate) fn usage_subprocess_args(ver: (u64, u64, u64)) -> &'static [&'static str] {
+    if supports_usage_subcommand(ver) {
+        &["usage", "--json"]
+    } else {
+        &["-p", "/usage", "--output-format", "json"]
+    }
+}
 const INTERACTIVE_SIGN_IN_MARKERS: &[&str] = &[
     "authentication required",
     "please visit the url",
@@ -315,14 +331,47 @@ fn latch_model_turn(fp: ExeFingerprint) {
     }
 }
 
-/// `ANTIGRAVITY_CLI_PATH`, the default install folder, or `agy` on PATH.
-pub fn find_agy() -> Option<PathBuf> {
+fn push_unique_exe(list: &mut Vec<PathBuf>, seen: &mut HashSet<String>, candidate: PathBuf) {
+    if !candidate.is_file() {
+        return;
+    }
+    let canon = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+    let mut key = canon.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        key = key.to_ascii_lowercase();
+    }
+    if seen.insert(key) {
+        list.push(candidate);
+    }
+}
+
+/// Collects all candidate `agy` binaries (installed, PATH, T3-managed) in discovery order.
+pub(crate) fn find_all_agy_candidates() -> Vec<PathBuf> {
     if let Ok(p) = std::env::var("ANTIGRAVITY_CLI_PATH") {
         let p = PathBuf::from(p.trim());
         // An explicit override is authoritative, even when it is wrong or empty.
-        return p.is_file().then_some(p);
+        return if p.is_file() { vec![p] } else { Vec::new() };
     }
-    find_agy_installed_or_path()
+    let exe = agy_exe_name();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(local) = dirs::data_local_dir() {
+        push_unique_exe(&mut out, &mut seen, local.join("agy").join("bin").join(exe));
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&paths) {
+            push_unique_exe(&mut out, &mut seen, d.join(exe));
+        }
+    }
+    if let Some(t3) = find_t3_managed_agy() {
+        push_unique_exe(&mut out, &mut seen, t3);
+    }
+    out
+}
+
+/// `ANTIGRAVITY_CLI_PATH`, the default install folder, `agy` on PATH, or T3's managed `agy`.
+pub fn find_agy() -> Option<PathBuf> {
+    find_all_agy_candidates().into_iter().next()
 }
 
 fn find_t3_managed_agy() -> Option<PathBuf> {
@@ -368,23 +417,6 @@ fn find_t3_managed_agy() -> Option<PathBuf> {
         }
     }
     best.map(|(_, p)| p)
-}
-
-fn find_agy_installed_or_path() -> Option<PathBuf> {
-    let exe = agy_exe_name();
-    if let Some(local) = dirs::data_local_dir() {
-        let p = local.join("agy").join("bin").join(exe);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    std::env::var_os("PATH")
-        .and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|d| d.join(exe))
-                .find(|p| p.is_file())
-        })
-        .or_else(find_t3_managed_agy)
 }
 
 fn agy_exe_name() -> &'static str {
@@ -574,20 +606,22 @@ async fn spawn_usage_subprocess(
     exe: &Path,
     mode: &AgyProbeMode,
     work_dir: &Path,
+    ver: (u64, u64, u64),
 ) -> Result<SubprocessRun, String> {
-    spawn_usage_subprocess_with_timeout(exe, mode, work_dir, PROBE_TIMEOUT).await
+    spawn_usage_subprocess_with_timeout(exe, mode, work_dir, ver, PROBE_TIMEOUT).await
 }
 
 async fn spawn_usage_subprocess_with_timeout(
     exe: &Path,
     mode: &AgyProbeMode,
     work_dir: &Path,
+    ver: (u64, u64, u64),
     timeout: Duration,
 ) -> Result<SubprocessRun, String> {
     let mut cmd = tokio::process::Command::new(exe);
     match mode {
         AgyProbeMode::Standalone | AgyProbeMode::ProfileHome(_) => {
-            cmd.args(["-p", "/usage", "--output-format", "json"]);
+            cmd.args(usage_subprocess_args(ver));
         }
     }
     cmd.current_dir(work_dir)
@@ -809,7 +843,11 @@ async fn remove_dir_with_retries(dir: &Path) {
     }
 }
 
-async fn ensure_isolated_canary(exe: &Path, fp: &ExeFingerprint) -> Result<(), String> {
+async fn ensure_isolated_canary(
+    exe: &Path,
+    fp: &ExeFingerprint,
+    ver: (u64, u64, u64),
+) -> Result<(), String> {
     if let Ok(cache) = isolation_canary_cache().lock() {
         match cache.get(fp) {
             Some(CanaryState::Verified) => return Ok(()),
@@ -825,7 +863,8 @@ async fn ensure_isolated_canary(exe: &Path, fp: &ExeFingerprint) -> Result<(), S
     let _ = fs::create_dir_all(canary_home.join("AppData").join("Roaming"));
     let _ = fs::create_dir_all(canary_home.join("AppData").join("Local"));
     let mode = AgyProbeMode::ProfileHome(canary_home.clone());
-    let run = spawn_usage_subprocess_with_timeout(exe, &mode, &canary_home, CANARY_TIMEOUT).await;
+    let run =
+        spawn_usage_subprocess_with_timeout(exe, &mode, &canary_home, ver, CANARY_TIMEOUT).await;
     remove_dir_with_retries(&canary_home).await;
 
     let run = run?;
@@ -861,26 +900,17 @@ async fn resolve_validated_agy_exe(
     explicit_exe: Option<&Path>,
     isolated: bool,
     work_dir: &Path,
-) -> Result<(PathBuf, ExeFingerprint), String> {
+) -> Result<(PathBuf, ExeFingerprint, (u64, u64, u64)), String> {
     let min_ver = if isolated {
         MIN_ISOLATED_VERSION
     } else {
         MIN_STANDALONE_VERSION
     };
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = explicit_exe {
-        candidates.push(p.to_path_buf());
-    } else if let Some(p) = find_agy() {
-        candidates.push(p);
-    }
-    // If isolated mode needs >= 1.5.16 and no explicit override was set, allow fallback to T3's managed agy.
-    if isolated && explicit_exe.is_none() && std::env::var_os("ANTIGRAVITY_CLI_PATH").is_none() {
-        if let Some(t3) = find_t3_managed_agy() {
-            if !candidates.iter().any(|c| c == &t3) {
-                candidates.push(t3);
-            }
-        }
-    }
+    let candidates: Vec<PathBuf> = if let Some(p) = explicit_exe {
+        vec![p.to_path_buf()]
+    } else {
+        find_all_agy_candidates()
+    };
     if candidates.is_empty() {
         return Err(crate::tr!(
             "找不到 agy CLI，請先安裝官方 agy CLI 或 T3 Code"
@@ -889,7 +919,8 @@ async fn resolve_validated_agy_exe(
 
     let mut last_err = crate::tr!("找不到 agy CLI，請先安裝官方 agy CLI 或 T3 Code");
     let check_mode = AgyProbeMode::Standalone;
-    for exe in candidates {
+    let mut eligible: Vec<(PathBuf, ExeFingerprint, (u64, u64, u64), usize)> = Vec::new();
+    for (idx, exe) in candidates.into_iter().enumerate() {
         let fp = exe_fingerprint(&exe);
         if is_latched_model_turn(&fp) {
             last_err = crate::tr!("agy CLI 未將 /usage 視為額度查詢，已停用背景輪詢以避免扣費");
@@ -910,13 +941,25 @@ async fn resolve_validated_agy_exe(
             );
             continue;
         }
+        eligible.push((exe, fp, ver, idx));
+    }
+
+    // Prefer binaries supporting `agy usage --json` (>= 1.5.22), then higher semver, then discovery order.
+    eligible.sort_by(|a, b| {
+        supports_usage_subcommand(b.2)
+            .cmp(&supports_usage_subcommand(a.2))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+
+    for (exe, fp, ver, _) in eligible {
         if isolated {
-            if let Err(msg) = ensure_isolated_canary(&exe, &fp).await {
+            if let Err(msg) = ensure_isolated_canary(&exe, &fp, ver).await {
                 last_err = msg;
                 continue;
             }
         }
-        return Ok((exe, fp));
+        return Ok((exe, fp, ver));
     }
     Err(last_err)
 }
@@ -927,10 +970,14 @@ pub async fn fetch_antigravity_cli_quota(id: String, name: String, exe: &Path) -
         .join("t3-deskcat")
         .join("agy-probe");
     let _ = fs::create_dir_all(&work);
+    let resolved_exe = match resolve_validated_agy_exe(None, false, &work).await {
+        Ok((chosen, _, _)) => chosen,
+        Err(_) => exe.to_path_buf(),
+    };
     fetch_antigravity_cli_quota_with_mode(
         id,
         name,
-        exe,
+        &resolved_exe,
         AgyProbeMode::Standalone,
         &work,
         Utc::now().timestamp(),
@@ -947,7 +994,7 @@ pub async fn fetch_antigravity_profile_quota(
     let _ = fs::create_dir_all(profile_home.join("AppData").join("Roaming"));
     let _ = fs::create_dir_all(profile_home.join("AppData").join("Local"));
     let resolved_exe = match resolve_validated_agy_exe(None, true, profile_home).await {
-        Ok((chosen, _)) => chosen,
+        Ok((chosen, _, _)) => chosen,
         Err(_) => exe.to_path_buf(),
     };
     fetch_antigravity_cli_quota_with_mode(
@@ -1003,7 +1050,7 @@ pub async fn launch_agy_profile_login(account_id: &str, display_name: &str) -> R
         .join("t3-deskcat")
         .join("agy-probe");
     let _ = fs::create_dir_all(&probe_work);
-    let (exe, _fp) = resolve_validated_agy_exe(None, !is_native, &probe_work).await?;
+    let (exe, _fp, _ver) = resolve_validated_agy_exe(None, !is_native, &probe_work).await?;
 
     if let Some(ref dir) = p_home {
         let _ = fs::create_dir_all(dir.join("AppData").join("Roaming"));
@@ -1132,12 +1179,12 @@ pub(crate) async fn fetch_antigravity_cli_quota_with_mode(
     }
 
     if isolated {
-        if let Err(msg) = ensure_isolated_canary(exe, &fp).await {
+        if let Err(msg) = ensure_isolated_canary(exe, &fp, ver).await {
             return FetchOutcome::local(error(id, name, now, "error", msg));
         }
     }
 
-    let run = match spawn_usage_subprocess(exe, &mode, work_dir).await {
+    let run = match spawn_usage_subprocess(exe, &mode, work_dir, ver).await {
         Ok(r) => r,
         Err(msg) => return FetchOutcome::network(error(id, name, now, "error", msg)),
     };
@@ -1309,6 +1356,18 @@ mod tests {
         assert_eq!(parse_semver("agy_acp_server_1.5.12-beta.1"), Some((1, 5, 12)));
         assert_eq!(parse_semver("Antigravity CLI 1.1.11"), Some((1, 1, 11)));
         assert_eq!(parse_semver("not a version"), None);
+    }
+
+    #[test]
+    fn selects_usage_subcommand_at_1_5_22_and_above() {
+        assert!(!supports_usage_subcommand((1, 5, 21)));
+        assert!(supports_usage_subcommand((1, 5, 22)));
+        assert!(supports_usage_subcommand((1, 6, 0)));
+        assert_eq!(
+            usage_subprocess_args((1, 5, 16)),
+            &["-p", "/usage", "--output-format", "json"]
+        );
+        assert_eq!(usage_subprocess_args((1, 5, 22)), &["usage", "--json"]);
     }
 
     #[test]

@@ -27,6 +27,7 @@ import {
   fetchCodexQuota,
   readLocalClaudeQuota,
   readLocalCodexQuota,
+  readT3CacheUpdatedAt,
 } from "./providers.mjs";
 import { setPriceOverrides, UsageLedger } from "./usage.mjs";
 import { antigravityCachedView, readAntigravityObservation, historicalAntigravityQuota, observationConfigDir, saveOfficialAntigravityObservation } from "./agy-observation.mjs";
@@ -1096,7 +1097,10 @@ function collectAgyActivityCandidates() {
     if (!home) continue;
     const activityTs = recentActivityTs(acc);
     const observed = readAntigravityObservation(CONFIG_DIR, acc.id, acc.name, now);
-    const t3CacheUpdatedAt = state.agyT3CacheUpdatedAt.get(acc.id) ?? 0;
+    const liveT3Ts = readT3CacheUpdatedAt(acc.cachePath, now);
+    const cachedT3Ts = state.agyT3CacheUpdatedAt.get(acc.id) ?? 0;
+    const t3CacheUpdatedAt = Math.max(cachedT3Ts, liveT3Ts);
+    if (liveT3Ts > cachedT3Ts) state.agyT3CacheUpdatedAt.set(acc.id, liveT3Ts);
     const lastObservedAt = Math.max(observed?.updatedAt ?? 0, t3CacheUpdatedAt);
     candidates.push({ acc, home, activityTs, lastObservedAt, t3CacheUpdatedAt });
   }
