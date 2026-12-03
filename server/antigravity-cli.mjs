@@ -1,10 +1,13 @@
-// Antigravity quota via the official `agy` CLI (`agy -p /usage --output-format json`).
+// Antigravity quota via the official `agy` CLI:
+// - Uses `agy usage --json` on agy >= 1.5.22 (dedicated read-only quota subcommand, no prompt session).
+// - Falls back to `agy -p /usage --output-format json` on older 1.1.11–1.5.21 releases.
 //
 // Strictly parity with src-tauri/src/providers/antigravity_cli.rs:
 // - Supports both the single native `agy` sign-in AND per-account user-signed-in `agy` profile homes
 //   (`%APPDATA%\t3-deskcat\agy-profiles\<slug>`) with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`.
 // - NEVER opens, reads, copies or rewrites any OAuth token file (filename existence check only).
-// - Checks `agy --version >= 1.1.11` (standalone) / `>= 1.5.16` (isolated profile homes).
+// - Checks `agy --version >= 1.1.11` (standalone) / `>= 1.5.16` (isolated profile homes), and prefers
+//   a validated >= 1.5.22 binary (including T3's managed `agy`) when available.
 // - Runs a fail-closed isolation canary before any profile-home probe so it can never leak the OS keyring.
 // - Permanently latches off an executable (persisted on disk) if stdout ever shows `num_turns > 0` or `conversation_id`.
 // - Aborts and kills the process tree immediately if stdout/stderr prints interactive sign-in prompts.
@@ -36,6 +39,7 @@ const MIN_VALID_RESET_TS = 946_684_800; // 2000-01-01T00:00:00Z
 const LOGIN_SCRIPT_PATH = resolve(import.meta.dirname, "..", "scripts", "agy-login.ps1");
 export const MIN_STANDALONE_VERSION = [1, 1, 11];
 export const MIN_ISOLATED_VERSION = [1, 5, 16];
+export const MIN_USAGE_SUBCOMMAND_VERSION = [1, 5, 22];
 
 const INTERACTIVE_SIGN_IN_MARKERS = [
   "authentication required",
@@ -295,25 +299,43 @@ function findT3ManagedAgy(env = process.env, home = homedir()) {
   return best;
 }
 
-/** `ANTIGRAVITY_CLI_PATH`, the default install folder, `agy` on PATH, or T3's managed `agy` binary. */
-export function findAgy(env = process.env, home = homedir()) {
+function pushUniqueExe(list, seen, candidate) {
+  if (!candidate || !isFile(candidate)) return;
+  let key = candidate;
+  try {
+    key = realpathSync(candidate);
+  } catch {}
+  if (process.platform === "win32") key = key.toLowerCase();
+  if (seen.has(key)) return;
+  seen.add(key);
+  list.push(candidate);
+}
+
+/** Collects all candidate `agy` binaries (installed, PATH, T3-managed) in discovery order. */
+export function findAllAgyCandidates(env = process.env, home = homedir()) {
   if (env.ANTIGRAVITY_CLI_PATH !== undefined) {
     const explicit = String(env.ANTIGRAVITY_CLI_PATH).trim();
     // An explicit override is authoritative, even when wrong or empty (matches Rust find_agy).
-    return explicit !== "" && isFile(explicit) ? explicit : null;
+    return explicit !== "" && isFile(explicit) ? [explicit] : [];
   }
+  const out = [];
+  const seen = new Set();
   const exe = agyExeName();
   if (process.platform === "win32" && env.LOCALAPPDATA) {
-    const installed = join(env.LOCALAPPDATA, "agy", "bin", exe);
-    if (isFile(installed)) return installed;
+    pushUniqueExe(out, seen, join(env.LOCALAPPDATA, "agy", "bin", exe));
   }
   const pathEnv = env.PATH ?? env.Path ?? "";
   for (const dir of pathEnv.split(delimiter)) {
     if (!dir) continue;
-    const candidate = join(dir, exe);
-    if (isFile(candidate)) return candidate;
+    pushUniqueExe(out, seen, join(dir, exe));
   }
-  return findT3ManagedAgy(env, home);
+  pushUniqueExe(out, seen, findT3ManagedAgy(env, home));
+  return out;
+}
+
+/** `ANTIGRAVITY_CLI_PATH`, the default install folder, `agy` on PATH, or T3's managed `agy` binary. */
+export function findAgy(env = process.env, home = homedir()) {
+  return findAllAgyCandidates(env, home)[0] ?? null;
 }
 
 export function forceFileTokenStorage(raw) {
@@ -375,6 +397,26 @@ export function versionLt(a, b) {
     if (a[i] !== b[i]) return a[i] < b[i];
   }
   return false;
+}
+
+export function compareSemver(a, b) {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+/** True when `agy` supports the dedicated read-only `agy usage --json` subcommand (>= 1.5.22). */
+export function supportsUsageSubcommand(ver) {
+  return Array.isArray(ver) && ver.length === 3 && !versionLt(ver, MIN_USAGE_SUBCOMMAND_VERSION);
+}
+
+/** Builds argv for `agy` quota queries (`usage --json` on >= 1.5.22, `-p /usage --output-format json` otherwise). */
+export function usageSubprocessArgs(ver, prefixArgs = []) {
+  return [
+    ...(prefixArgs ?? []),
+    ...(supportsUsageSubcommand(ver) ? ["usage", "--json"] : ["-p", "/usage", "--output-format", "json"]),
+  ];
 }
 
 export function exeFingerprint(exe) {
@@ -651,7 +693,7 @@ function checkAgyVersion(exe, fp, workDir, opts = {}) {
 function spawnUsageSubprocess(exe, workDir, opts = {}) {
   const timeoutMs = opts.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
   const drainMs = opts.drainTimeoutMs ?? PIPE_DRAIN_TIMEOUT_MS;
-  const spawnArgs = [...(opts.prefixArgs ?? []), "-p", "/usage", "--output-format", "json"];
+  const spawnArgs = usageSubprocessArgs(opts.ver, opts.prefixArgs);
   const env = opts.profileHome ? buildIsolatedEnv(opts.profileHome) : probeEnv();
   return new Promise((resolve) => {
     let done = false;
@@ -776,30 +818,34 @@ async function ensureIsolatedCanary(exe, fp, opts = {}) {
   }
 }
 
-async function resolveValidatedAgyExe({ explicitExe = null, isolated, env = process.env, home = homedir(), opts = {} }) {
+export async function resolveValidatedAgyExe({ explicitExe = null, isolated, env = process.env, home = homedir(), opts = {} }) {
   const minVer = isolated ? MIN_ISOLATED_VERSION : MIN_STANDALONE_VERSION;
   const latchFile = opts.latchFile ?? defaultLatchFilePath();
-  const candidates = [];
-  const primary = explicitExe ?? findAgy(env, home);
-  if (primary) candidates.push(primary);
-  // If no explicit override and isolated mode needs >= 1.5.16, allow falling back to T3's managed agy binary.
-  if (isolated && !explicitExe && env.ANTIGRAVITY_CLI_PATH === undefined) {
-    const t3Exe = findT3ManagedAgy(env, home);
-    if (t3Exe && !candidates.includes(t3Exe)) candidates.push(t3Exe);
-  }
+  const rawCandidates = Array.isArray(opts.candidates)
+    ? opts.candidates
+    : explicitExe
+      ? [explicitExe]
+      : findAllAgyCandidates(env, home);
+  const candidates = rawCandidates.map((entry) =>
+    typeof entry === "string" ? { exe: entry, prefixArgs: opts.prefixArgs, fingerprint: opts.fingerprint } : entry,
+  );
   if (!candidates.length) {
     return { ok: false, error: "找不到 agy CLI，請先安裝官方 agy CLI 或 T3 Code" };
   }
 
   let lastErr = "找不到 agy CLI，請先安裝官方 agy CLI 或 T3 Code";
   const versionWorkDir = opts.workDir ?? probeWorkDir();
-  for (const exe of candidates) {
-    const fp = opts.fingerprint ?? exeFingerprint(exe);
+  const eligible = [];
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const cand = candidates[idx];
+    const exe = cand.exe;
+    const candOpts = { ...opts, prefixArgs: cand.prefixArgs ?? opts.prefixArgs };
+    const fp = cand.fingerprint ?? exeFingerprint(exe);
     if (isLatchedModelTurn(fp, latchFile)) {
       lastErr = "agy CLI 未將 /usage 視為額度查詢，已停用背景輪詢以避免扣費";
       continue;
     }
-    const vRes = await checkAgyVersion(exe, fp, versionWorkDir, opts);
+    const vRes = await checkAgyVersion(exe, fp, versionWorkDir, candOpts);
     if (!vRes.ok) {
       lastErr = vRes.error;
       continue;
@@ -808,20 +854,35 @@ async function resolveValidatedAgyExe({ explicitExe = null, isolated, env = proc
       lastErr = `agy CLI 版本過舊（需要 ${minVer.join(".")} 以上），無法安全讀取額度`;
       continue;
     }
+    eligible.push({ exe, fp, ver: vRes.ver, idx, candOpts });
+  }
+
+  // Prefer binaries that support the dedicated `agy usage --json` subcommand (>= 1.5.22),
+  // then higher semver, preserving discovery order on ties.
+  eligible.sort((a, b) => {
+    const subDiff = Number(supportsUsageSubcommand(b.ver)) - Number(supportsUsageSubcommand(a.ver));
+    if (subDiff !== 0) return subDiff;
+    const verDiff = compareSemver(b.ver, a.ver);
+    if (verDiff !== 0) return verDiff;
+    return a.idx - b.idx;
+  });
+
+  for (const item of eligible) {
     if (isolated) {
-      const canary = await ensureIsolatedCanary(exe, fp, opts);
+      const canary = await ensureIsolatedCanary(item.exe, item.fp, { ...item.candOpts, ver: item.ver });
       if (!canary.ok) {
         lastErr = canary.error;
         continue;
       }
     }
-    return { ok: true, exe, fp, latchFile };
+    return { ok: true, exe: item.exe, fp: item.fp, ver: item.ver, prefixArgs: item.candOpts.prefixArgs, latchFile };
   }
   return { ok: false, error: lastErr };
 }
 
 /**
- * Runs `agy -p /usage --output-format json` either in the native environment (`opts.profileHome` omitted)
+ * Runs `agy usage --json` (>= 1.5.22) or `agy -p /usage --output-format json` (< 1.5.22)
+ * either in the native environment (`opts.profileHome` omitted)
  * or inside a dedicated user-signed-in profile home (`opts.profileHome` set).
  * NEVER reads, copies or rewrites any OAuth token file.
  */
@@ -847,9 +908,9 @@ export async function fetchAntigravityCliQuota(acc, opts = {}) {
       retryAfterSecs: null,
     };
   }
-  const { exe, fp, latchFile } = resolved;
+  const { exe, fp, ver, prefixArgs, latchFile } = resolved;
 
-  const run = await spawnUsageSubprocess(exe, workDir, opts);
+  const run = await spawnUsageSubprocess(exe, workDir, { ...opts, ver, prefixArgs });
   if (!run.ok) {
     return {
       quota: errorAccount(acc.id, acc.name, now, "error", run.error),

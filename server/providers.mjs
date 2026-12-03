@@ -263,8 +263,9 @@ export async function fetchClaudeQuota(acc) {
 // ============================================================================
 
 const AG_MIN_VALID_RESET_TS = 946_684_800; // 2000-01-01T00:00:00Z
-// T3 Code stopped reading Antigravity limits on 2026-11-25 (PR #43026: Google said its internal
-// APIs can get an account flagged; limits may return over ACP). Old cached limits are history.
+// T3 Code paused Antigravity limits on 2026-11-25 (PR #43026) and restored them on 2026-12-03
+// via the official `agy usage --json` subcommand (agy >= 1.5.22). DeskCat reads T3's local
+// cache file first and only supplements active accounts with its own throttled `agy` probes.
 export const AG_NO_CACHE_MSG = "無官方額度（本機統計）";
 export const AG_MAX_CACHE_AGE_SECS = 24 * 3600;
 
@@ -374,19 +375,30 @@ export async function fetchAntigravityQuota(acc) {
 
 /** True when a T3 cache file holds fresh (<= 24h) non-empty `usageLimits.windows`. */
 export function cacheHasFreshLimits(cachePath, now = nowSec()) {
+  const checkedAt = readT3CacheUpdatedAt(cachePath, now);
+  return checkedAt > 0 && now - checkedAt <= AG_MAX_CACHE_AGE_SECS;
+}
+
+/**
+ * Returns the Unix-seconds `checkedAt` timestamp of a valid T3 Antigravity cache file
+ * containing at least one usable quota window, or `0` when missing / invalid / future.
+ * Local file read only (no network, no credential access).
+ */
+export function readT3CacheUpdatedAt(cachePath, now = nowSec()) {
+  if (!cachePath) return 0;
   let doc = null;
   try {
     doc = JSON.parse(readFileSync(cachePath, "utf8"));
   } catch {
-    return false;
+    return 0;
   }
   const lim = pickT3UsageLimits(doc);
   doc = null;
-  if (!lim) return false;
+  if (!lim) return 0;
   const checkedAt = parseRfc3339(lim.checkedAt);
-  if (checkedAt != null && now - checkedAt > AG_MAX_CACHE_AGE_SECS) return false;
-  const { primary, extras } = parseT3UsageWindows(lim.windows);
-  return primary.length > 0 || extras.length > 0;
+  if (checkedAt == null || checkedAt <= 0 || checkedAt > now + 60) return 0;
+  const { primary, extras } = parseT3UsageWindows(lim.windows, now);
+  return primary.length > 0 || extras.length > 0 ? checkedAt : 0;
 }
 
 // ============================================================================

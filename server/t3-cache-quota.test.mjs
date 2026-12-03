@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { AG_NO_CACHE_MSG, buildT3CacheQuota, fetchAntigravityQuota, pickT3UsageLimits } from "./providers.mjs";
+import { AG_NO_CACHE_MSG, buildT3CacheQuota, fetchAntigravityQuota, pickT3UsageLimits, readT3CacheUpdatedAt } from "./providers.mjs";
 
 const NOW = Date.parse("2026-12-01T00:00:00Z") / 1000;
 const SECRET = "ya29.SECRET-ACCESS-TOKEN-should-never-leak";
@@ -162,4 +162,26 @@ test("cached limits older than a day stay history (stale) with their source time
   assert.equal(q.status, "stale");
   assert.equal(q.updatedAt, Date.parse("2026-11-23T01:31:50Z") / 1000);
   assert.deepEqual(q.primaryWindows.map((w) => [w.remainingPercent, w.resetAt]), [[89, Date.parse("2026-12-05T16:17:21Z") / 1000]]);
+});
+
+test("readT3CacheUpdatedAt reads live checkedAt for valid T3 cache and returns 0 when missing/empty/future", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dc-t3-ts-"));
+  try {
+    const validPath = join(dir, "valid.json");
+    writeFileSync(validPath, JSON.stringify(FULL));
+    assert.equal(readT3CacheUpdatedAt(validPath, NOW), Date.parse("2026-11-30T23:50:00.000Z") / 1000);
+
+    const emptyPath = join(dir, "empty.json");
+    writeFileSync(emptyPath, JSON.stringify({ usageLimits: { checkedAt: "2026-11-30T23:50:00Z", windows: [] } }));
+    assert.equal(readT3CacheUpdatedAt(emptyPath, NOW), 0);
+
+    const futurePath = join(dir, "future.json");
+    writeFileSync(futurePath, JSON.stringify({ usageLimits: { checkedAt: "2026-12-01T01:00:00Z", windows: [{ id: "gemini-5h", usedPercent: 10 }] } }));
+    assert.equal(readT3CacheUpdatedAt(futurePath, NOW), 0);
+
+    assert.equal(readT3CacheUpdatedAt(join(dir, "missing.json"), NOW), 0);
+    assert.equal(readT3CacheUpdatedAt(null, NOW), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
