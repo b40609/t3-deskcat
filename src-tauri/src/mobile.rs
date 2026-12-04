@@ -11,6 +11,11 @@
 //! Routes: `/` (panel), `/analytics.html`, `/assets/*`, `/api/invoke/<cmd>`,
 //! `/api/snapshot` (compact JSON, kept for older home-screen shortcuts),
 //! `/manifest.webmanifest`, `/icon.png`.
+//!
+//! `POST /api/invoke/*` carries the same CSRF / DNS-rebinding guard as the Node web edition
+//! (`server/http-guard.mjs`, P2-7): `X-DeskCat-Invoke: 1` (forces a CORS preflight, which is never
+//! granted: OPTIONS -> 405), a `Host` naming this server, an exact same-origin `Origin` when sent,
+//! and `Sec-Fetch-Site` of `same-origin` / `none` when sent.
 
 use crate::models::{AppSettings, DashboardSnapshot, Forecast, QuotaWindow, SmartPick};
 use crate::usage_stats::UsageToday;
@@ -165,6 +170,56 @@ fn view(snap: &DashboardSnapshot) -> MobileView {
 
 const MANIFEST: &str = r##"{"name":"T3 DeskCat","short_name":"額度","start_url":"/","display":"standalone","background_color":"#f3f3f3","theme_color":"#f3f3f3","icons":[{"src":"/icon.png","sizes":"256x256","type":"image/png"}]}"##;
 
+/// First value of request header `name` (case-insensitive) from the raw request head.
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+fn allowed_hosts(local: SocketAddr) -> Vec<String> {
+    let p = local.port();
+    let mut hosts = vec![format!("127.0.0.1:{p}"), format!("localhost:{p}"), format!("[::1]:{p}")];
+    let own = match local.ip() {
+        IpAddr::V4(v4) => format!("{v4}:{p}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{p}"),
+    };
+    if !hosts.contains(&own) {
+        hosts.push(own);
+    }
+    hosts
+}
+
+/// Mirrors `validateInvokeRequest` in `server/http-guard.mjs`. Err = 403 message.
+fn validate_invoke(head: &str, local: SocketAddr) -> Result<(), &'static str> {
+    if header(head, "x-deskcat-invoke") != Some("1") {
+        return Err("forbidden: missing X-DeskCat-Invoke header");
+    }
+    let hosts = allowed_hosts(local);
+    let host = header(head, "host").unwrap_or("").to_ascii_lowercase();
+    if host.is_empty() || !hosts.contains(&host) {
+        return Err("forbidden: invalid Host header");
+    }
+    if let Some(origin) = header(head, "origin").filter(|o| !o.is_empty()) {
+        let o = origin.to_ascii_lowercase();
+        let Some(rest) = o.strip_prefix("http://") else {
+            return Err("forbidden: cross-origin invoke blocked");
+        };
+        let origin_host = rest.trim_end_matches('/');
+        if origin_host.contains('/') || !hosts.iter().any(|h| h == origin_host) {
+            return Err("forbidden: cross-origin invoke blocked");
+        }
+    }
+    if let Some(site) = header(head, "sec-fetch-site").filter(|v| !v.is_empty()) {
+        let site = site.to_ascii_lowercase();
+        if site != "same-origin" && site != "none" {
+            return Err("forbidden: cross-site fetch blocked");
+        }
+    }
+    Ok(())
+}
+
 async fn respond(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
@@ -199,6 +254,10 @@ async fn handle(mut stream: TcpStream, remote: std::sync::Arc<Remote>) {
         let Some(cmd) = path.strip_prefix("/api/invoke/") else {
             return respond(&mut stream, "404 Not Found", "text/plain", b"not found").await;
         };
+        let Ok(local) = stream.local_addr() else { return };
+        if let Err(msg) = validate_invoke(&head, local) {
+            return respond(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", msg.as_bytes()).await;
+        }
         let len: usize = head
             .lines()
             .find_map(|l| {
@@ -346,6 +405,7 @@ mod tests {
         assert!(!json.contains("base64"));
     }
 
+    /// `{HOST}` / `{PORT}` in `req` become the listener's real `ip:port` / port.
     async fn send_http(remote: std::sync::Arc<Remote>, req: &[u8]) -> (u16, String, Vec<u8>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -353,8 +413,12 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             handle(stream, remote).await;
         });
+        let req = String::from_utf8_lossy(req)
+            .replace("{HOST}", &addr.to_string())
+            .replace("{PORT}", &addr.port().to_string())
+            .into_bytes();
         let mut client = TcpStream::connect(addr).await.unwrap();
-        client.write_all(req).await.unwrap();
+        client.write_all(&req).await.unwrap();
         let _ = client.shutdown().await;
         let mut raw = Vec::new();
         client.read_to_end(&mut raw).await.unwrap();
@@ -458,7 +522,7 @@ mod tests {
 
         let (code, _, body) = send_http(
             r.clone(),
-            b"POST /api/invoke/get_snapshot HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /api/invoke/get_snapshot HTTP/1.1\r\nHost: {HOST}\r\nX-DeskCat-Invoke: 1\r\nContent-Length: 2\r\n\r\n{}",
         )
         .await;
         assert_eq!(code, 200);
@@ -466,21 +530,21 @@ mod tests {
 
         let (code, _, _) = send_http(
             r.clone(),
-            b"POST /api/invoke/quit_app HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /api/invoke/quit_app HTTP/1.1\r\nHost: {HOST}\r\nX-DeskCat-Invoke: 1\r\nContent-Length: 2\r\n\r\n{}",
         )
         .await;
         assert_eq!(code, 403);
 
         let (code, _, _) = send_http(
             r.clone(),
-            b"POST /api/invoke/update_settings HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /api/invoke/update_settings HTTP/1.1\r\nHost: {HOST}\r\nX-DeskCat-Invoke: 1\r\nContent-Length: 2\r\n\r\n{}",
         )
         .await;
         assert_eq!(code, 400);
 
         let (code, _, _) = send_http(
             r.clone(),
-            b"POST /api/invoke/get_snapshot HTTP/1.1\r\nContent-Length: 20000000\r\n\r\n",
+            b"POST /api/invoke/get_snapshot HTTP/1.1\r\nHost: {HOST}\r\nX-DeskCat-Invoke: 1\r\nContent-Length: 20000000\r\n\r\n",
         )
         .await;
         assert_eq!(code, 413);
@@ -493,5 +557,65 @@ mod tests {
         let (code, _, body) = send_http(fallback, b"GET /api/snapshot HTTP/1.1\r\nHost: x\r\n\r\n").await;
         assert_eq!(code, 503);
         assert_eq!(body, br#"{"loading":true}"#);
+    }
+    /// P2-7: same CSRF / DNS-rebinding guard as `server/http-guard.mjs`. A malicious page the phone
+    /// opens can only send "simple" cross-site requests (no custom header) or rebind a hostname
+    /// (wrong Host): none of those may reach `remote_invoke`.
+    #[tokio::test]
+    async fn invoke_requires_csrf_header_valid_host_same_origin_and_same_site() {
+        let r = test_remote(true, false);
+        let cases: Vec<(&str, &str, u16)> = vec![
+            ("no X-DeskCat-Invoke (text/plain simple request)", "Host: {HOST}\r\n", 403),
+            ("X-DeskCat-Invoke other than 1", "Host: {HOST}\r\nX-DeskCat-Invoke: yes\r\n", 403),
+            ("missing Host", "X-DeskCat-Invoke: 1\r\n", 403),
+            ("DNS-rebound Host", "Host: evil.example:{PORT}\r\nX-DeskCat-Invoke: 1\r\n", 403),
+            ("Host on another port", "Host: 127.0.0.1:1\r\nX-DeskCat-Invoke: 1\r\n", 403),
+            ("cross-origin Origin", "Host: {HOST}\r\nX-DeskCat-Invoke: 1\r\nOrigin: http://evil.example\r\n", 403),
+            ("https Origin", "Host: {HOST}\r\nX-DeskCat-Invoke: 1\r\nOrigin: https://{HOST}\r\n", 403),
+            ("Origin: null", "Host: {HOST}\r\nX-DeskCat-Invoke: 1\r\nOrigin: null\r\n", 403),
+            ("Sec-Fetch-Site cross-site", "Host: {HOST}\r\nX-DeskCat-Invoke: 1\r\nSec-Fetch-Site: cross-site\r\n", 403),
+            ("Sec-Fetch-Site same-site", "Host: {HOST}\r\nX-DeskCat-Invoke: 1\r\nSec-Fetch-Site: same-site\r\n", 403),
+            (
+                "same-origin page fetch",
+                "Host: {HOST}\r\nX-DeskCat-Invoke: 1\r\nOrigin: http://{HOST}\r\nSec-Fetch-Site: same-origin\r\n",
+                200,
+            ),
+            ("header names are case-insensitive", "host: {HOST}\r\nx-deskcat-invoke: 1\r\n", 200),
+            ("localhost alias on the same port", "Host: localhost:{PORT}\r\nX-DeskCat-Invoke: 1\r\nSec-Fetch-Site: none\r\n", 200),
+        ];
+        for (label, headers, want) in cases {
+            let req = format!(
+                "POST /api/invoke/get_snapshot HTTP/1.1\r\n{headers}Content-Type: text/plain\r\nContent-Length: 2\r\n\r\n{{}}"
+            );
+            let (code, _, _) = send_http(r.clone(), req.as_bytes()).await;
+            assert_eq!(code, want, "{label}");
+        }
+
+        // A CORS preflight is never granted, so a cross-site page can't add the custom header.
+        let (code, _, _) = send_http(
+            r.clone(),
+            b"OPTIONS /api/invoke/update_settings HTTP/1.1\r\nHost: {HOST}\r\nOrigin: http://evil.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: x-deskcat-invoke\r\n\r\n",
+        )
+        .await;
+        assert_eq!(code, 405);
+    }
+
+    #[test]
+    fn guard_unit_matches_node_http_guard_semantics() {
+        let local: SocketAddr = "100.99.191.41:8765".parse().unwrap();
+        let req = |headers: &str| format!("POST /api/invoke/x HTTP/1.1\r\n{headers}\r\n");
+        assert!(validate_invoke(&req("Host: 100.99.191.41:8765\r\nX-DeskCat-Invoke: 1\r\n"), local).is_ok());
+        assert!(validate_invoke(&req("Host: 127.0.0.1:8765\r\nX-DeskCat-Invoke: 1\r\n"), local).is_ok());
+        assert!(validate_invoke(&req("Host: 100.99.191.41.nip.io:8765\r\nX-DeskCat-Invoke: 1\r\n"), local).is_err());
+        assert!(validate_invoke(
+            &req("Host: 100.99.191.41:8765\r\nX-DeskCat-Invoke: 1\r\nOrigin: http://100.99.191.41:8765/evil\r\n"),
+            local
+        )
+        .is_err());
+        assert!(validate_invoke(
+            &req("Host: 100.99.191.41:8765\r\nX-DeskCat-Invoke: 1\r\nOrigin: http://100.99.191.41:8765\r\n"),
+            local
+        )
+        .is_ok());
     }
 }

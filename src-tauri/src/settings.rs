@@ -138,6 +138,75 @@ pub fn sanitize(s: &mut AppSettings) {
     s.ignored_accounts.retain(|id| !id.trim().is_empty() && seen_ign.insert(id.clone()));
 }
 
+/// Settings a phone may never change, whatever it sends (mirrors Node `DESKTOP_ONLY_KEYS`):
+/// start with Windows, hotkeys, window/pet geometry, the HUD, account folders, ignored
+/// accounts, the phone server itself, custom pet images, and every field this build does not
+/// model (`extra`, e.g. the web edition's `agyActiveRefreshSecs`).
+pub fn keep_desktop_only(next: &mut AppSettings, cur: &AppSettings) {
+    next.launch_at_startup = cur.launch_at_startup;
+    next.show_pet = cur.show_pet;
+    next.hotkey = cur.hotkey.clone();
+    next.drawer_hotkey = cur.drawer_hotkey.clone();
+    next.pet_privacy_mask = cur.pet_privacy_mask;
+    next.panel_position = cur.panel_position.clone();
+    next.panel_pinned = cur.panel_pinned;
+    next.panel_x = cur.panel_x;
+    next.panel_y = cur.panel_y;
+    next.panel_width = cur.panel_width;
+    next.panel_height = cur.panel_height;
+    next.pet_x = cur.pet_x;
+    next.pet_y = cur.pet_y;
+    next.hud_count = cur.hud_count;
+    next.hud_layout = cur.hud_layout.clone();
+    next.hud_strategy = cur.hud_strategy.clone();
+    next.hud_scope = cur.hud_scope.clone();
+    next.hud_pin_active = cur.hud_pin_active;
+    next.hud_pinned_ids = cur.hud_pinned_ids.clone();
+    next.extra_account_dirs = cur.extra_account_dirs.clone();
+    next.ignored_accounts = cur.ignored_accounts.clone();
+    next.mobile_enabled = cur.mobile_enabled;
+    next.mobile_port = cur.mobile_port;
+    next.custom_image_working = cur.custom_image_working.clone();
+    next.custom_image_sweating = cur.custom_image_sweating.clone();
+    next.custom_image_sleeping = cur.custom_image_sleeping.clone();
+    next.extra = cur.extra.clone();
+}
+
+/// Applies a phone's partial settings patch (P2-3): only keys the current settings already have
+/// are accepted (unknown junk is ignored), top-level values replace, and `accountPrefs` merges per
+/// account id (`null` removes that account's prefs). Desktop-only keys still need
+/// `keep_desktop_only` afterwards.
+pub fn apply_patch(
+    cur: &AppSettings,
+    patch: &serde_json::Map<String, serde_json::Value>,
+) -> Result<AppSettings, String> {
+    let mut base = serde_json::to_value(cur).map_err(|e| e.to_string())?;
+    let obj = base.as_object_mut().ok_or_else(|| "settings are not an object".to_string())?;
+    for (k, v) in patch {
+        if !obj.contains_key(k) {
+            continue;
+        }
+        if k == "accountPrefs" {
+            let Some(incoming) = v.as_object() else { continue };
+            if let Some(prefs) = obj.get_mut(k).and_then(|p| p.as_object_mut()) {
+                for (id, pref) in incoming {
+                    if pref.is_null() {
+                        prefs.remove(id);
+                    } else if pref.is_object() {
+                        prefs.insert(id.clone(), pref.clone());
+                    }
+                }
+            }
+        } else {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    let mut next: AppSettings =
+        serde_json::from_value(base).map_err(|e| format!("invalid settings patch: {e}"))?;
+    sanitize(&mut next);
+    Ok(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +352,75 @@ mod tests {
         let custom_raw = raw.replace("\"desk_cat\"", "\"custom\"");
         let custom_parsed: AppSettings = serde_json::from_str(&custom_raw).unwrap();
         assert_eq!(custom_parsed.pet_theme, PetTheme::Custom);
+    }
+
+    /// P2-7: the Node web edition shares settings.json; fields Tauri does not model (e.g.
+    /// `agyActiveRefreshSecs`) must survive a Tauri load -> save round trip.
+    #[test]
+    fn unknown_node_fields_survive_a_tauri_round_trip() {
+        let mut v = serde_json::to_value(AppSettings::default()).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.insert("agyActiveRefreshSecs".into(), serde_json::json!(300));
+        obj.insert("futureNodeFlag".into(), serde_json::json!({"nested": [1, 2]}));
+        let parsed: AppSettings = serde_json::from_value(v).unwrap();
+        assert_eq!(parsed.extra.get("agyActiveRefreshSecs"), Some(&serde_json::json!(300)));
+        let mut clean = parsed.clone();
+        sanitize(&mut clean);
+        let out = serde_json::to_value(&clean).unwrap();
+        assert_eq!(out["agyActiveRefreshSecs"], serde_json::json!(300));
+        assert_eq!(out["futureNodeFlag"], serde_json::json!({"nested": [1, 2]}));
+        // Known fields are never duplicated into `extra`.
+        assert!(!clean.extra.contains_key("petSize"));
+        assert!(out["petSize"].is_number());
+    }
+
+    #[test]
+    fn remote_patch_only_touches_sent_keys_and_merges_prefs_per_account() {
+        let mut cur = AppSettings::default();
+        cur.account_sort = "name".into();
+        cur.language = "zh-TW".into();
+        cur.account_prefs.insert("a".into(), AccountPref { alias: Some("Work".into()), ..Default::default() });
+        cur.account_prefs.insert("b".into(), AccountPref { hidden: true, ..Default::default() });
+        cur.extra.insert("agyActiveRefreshSecs".into(), serde_json::json!(300));
+
+        // A stale phone changes only the language: the desktop's fresh accountSort must survive.
+        let patch = serde_json::json!({
+            "language": "en",
+            "accountPrefs": { "c": { "alias": "New" }, "b": null },
+            "bogusKey": 1
+        });
+        let next = apply_patch(&cur, patch.as_object().unwrap()).unwrap();
+        assert_eq!(next.language, "en");
+        assert_eq!(next.account_sort, "name", "keys the patch did not name stay as they are");
+        assert_eq!(next.account_prefs["a"].alias.as_deref(), Some("Work"), "untouched account kept");
+        assert!(!next.account_prefs.contains_key("b"), "null removes that account's prefs");
+        assert_eq!(next.account_prefs["c"].alias.as_deref(), Some("New"));
+        assert!(!next.extra.contains_key("bogusKey"), "unknown junk is ignored");
+        assert_eq!(next.extra.get("agyActiveRefreshSecs"), Some(&serde_json::json!(300)));
+
+        let bad = serde_json::json!({ "petSize": "huge" });
+        assert!(apply_patch(&cur, bad.as_object().unwrap()).is_err(), "wrong types are rejected (400)");
+    }
+
+    #[test]
+    fn phone_can_never_change_desktop_only_keys_including_ignored_accounts() {
+        let mut cur = AppSettings::default();
+        cur.ignored_accounts = vec!["ag:old".into()];
+        cur.hotkey = "Ctrl+Alt+Q".into();
+        cur.mobile_port = 8765;
+        cur.extra.insert("agyActiveRefreshSecs".into(), serde_json::json!(300));
+        let mut next = cur.clone();
+        next.ignored_accounts = vec![];
+        next.hotkey = "Ctrl+X".into();
+        next.mobile_port = 9999;
+        next.extra.insert("agyActiveRefreshSecs".into(), serde_json::json!(60));
+        next.extra.insert("injected".into(), serde_json::json!(true));
+        next.language = "ja".into();
+        keep_desktop_only(&mut next, &cur);
+        assert_eq!(next.ignored_accounts, vec!["ag:old".to_string()]);
+        assert_eq!(next.hotkey, "Ctrl+Alt+Q");
+        assert_eq!(next.mobile_port, 8765);
+        assert_eq!(next.extra, cur.extra);
+        assert_eq!(next.language, "ja", "phone-editable keys still apply");
     }
 }

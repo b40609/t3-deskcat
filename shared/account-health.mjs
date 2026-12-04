@@ -80,13 +80,16 @@ export function accountHealthTier(a, ctx = {}) {
 /**
  * Risk severity tuple `[tier, urgency, low]` (higher = needs attention sooner).
  * Strictly mirrors Rust `ranking::risk_key`.
- * Local-usage-only (`idle` with no official windows) is NOT treated as 0% exhausted.
+ * Local-usage-only (`idle` with no official windows) is NOT treated as 0% exhausted:
+ * its `effectiveRemaining` is a placeholder 0, so both the tier and the `low` score stay 0
+ * (it sorts after every account that has a real official percentage, P2-5).
  */
 export function riskKey(acc, forecasts, nowSec) {
+  const localOnly = isLocalUsageOnly(acc);
   let tier = 0;
   if (acc.status === "cooldown" || acc.status === "error") {
     tier = 4;
-  } else if (!isLocalUsageOnly(acc) && acc.effectiveRemaining <= 0) {
+  } else if (!localOnly && acc.effectiveRemaining <= 0) {
     tier = 4;
   } else if (acc.status === "expired") {
     tier = 3;
@@ -97,7 +100,7 @@ export function riskKey(acc, forecasts, nowSec) {
   }
   const fc = forecasts?.[acc.id];
   const urgency = fc ? 1e12 - Math.max(0, fc.exhaustAt - nowSec) : 0;
-  const low = 100 - Math.max(0, Math.min(100, acc.effectiveRemaining));
+  const low = localOnly ? 0 : 100 - Math.max(0, Math.min(100, acc.effectiveRemaining));
   return [tier, urgency, low];
 }
 

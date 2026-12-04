@@ -1,0 +1,110 @@
+// Crash-safe JSON/text file replacement for Windows, where antivirus scanners and other readers
+// briefly hold files open (EPERM / EBUSY / EACCES on rename).
+//
+// - Every write uses its own temp file (`<file>.<pid>.<random>.tmp`), so two writers never share
+//   (and clobber) one temp path.
+// - The temp file is fsync'd before the rename, so a successful return means the bytes are on disk.
+// - Transient lock errors are retried a bounded number of times; the final failure is thrown
+//   (callers decide whether that is fatal) and the temp file is always cleaned up.
+
+import { randomBytes } from "node:crypto";
+import {
+  closeSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { dirname } from "node:path";
+
+export const TRANSIENT_FS_CODES = Object.freeze(new Set(["EPERM", "EBUSY", "EACCES", "EAGAIN"]));
+/** ~1.3 s worst case before giving up (AV scans normally release within a few hundred ms). */
+export const DEFAULT_RETRY_DELAYS_MS = Object.freeze([20, 40, 80, 160, 320, 640]);
+
+const realFs = { closeSync, fsyncSync, mkdirSync, openSync, renameSync, unlinkSync, writeSync };
+
+export function isTransientFsError(err) {
+  return Boolean(err && TRANSIENT_FS_CODES.has(err.code));
+}
+
+export function uniqueTmpPath(filePath) {
+  return `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+}
+
+function writeDurable(fs, path, text) {
+  const fd = fs.openSync(path, "w");
+  try {
+    const buf = Buffer.from(text, "utf8");
+    let off = 0;
+    while (off < buf.length) off += fs.writeSync(fd, buf, off, buf.length - off);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+const sleepAsync = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {}
+}
+
+function cleanup(fs, tmp) {
+  try {
+    fs.unlinkSync(tmp);
+  } catch {}
+}
+
+/**
+ * Atomically replaces `filePath` with `text`, retrying transient Windows lock errors.
+ * Resolves only after the new content is durably renamed into place; rejects with the last
+ * error otherwise (`err.attempts` = tries made). The previous file content is left untouched.
+ */
+export async function writeFileAtomic(filePath, text, { delays = DEFAULT_RETRY_DELAYS_MS, fs = realFs, sleep = sleepAsync } = {}) {
+  fs.mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = uniqueTmpPath(filePath);
+  let attempts = 0;
+  try {
+    for (;;) {
+      attempts += 1;
+      try {
+        writeDurable(fs, tmp, text);
+        fs.renameSync(tmp, filePath);
+        return { attempts };
+      } catch (err) {
+        if (!isTransientFsError(err) || attempts > delays.length) throw Object.assign(err, { attempts });
+        await sleep(delays[attempts - 1]);
+      }
+    }
+  } catch (err) {
+    cleanup(fs, tmp);
+    throw err;
+  }
+}
+
+/** Synchronous variant for best-effort caches; shorter retry budget so the event loop never stalls long. */
+export function writeFileAtomicSync(filePath, text, { delays = [15, 45], fs = realFs, sleep = sleepSync } = {}) {
+  fs.mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = uniqueTmpPath(filePath);
+  let attempts = 0;
+  try {
+    for (;;) {
+      attempts += 1;
+      try {
+        writeDurable(fs, tmp, text);
+        fs.renameSync(tmp, filePath);
+        return { attempts };
+      } catch (err) {
+        if (!isTransientFsError(err) || attempts > delays.length) throw Object.assign(err, { attempts });
+        sleep(delays[attempts - 1]);
+      }
+    }
+  } catch (err) {
+    cleanup(fs, tmp);
+    throw err;
+  }
+}

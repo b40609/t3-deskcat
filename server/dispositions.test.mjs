@@ -4,7 +4,7 @@ import { createServer, request } from "node:http";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { DispositionStore, PAIRING_TTL_MS } from "./dispositions.mjs";
+import { AUTO_RELAY_SCOPE, DispositionStore, PAIRING_SCOPES, PAIRING_TTL_MS } from "./dispositions.mjs";
 import { validateInvokeRequest } from "./http-guard.mjs";
 
 const QUEUE = [
@@ -198,6 +198,60 @@ test("quota refresh authorization allows loopback and paired phone (including le
   }
 });
 
+test("P2-1 auto-relay toggle needs loopback or a pairing that carries its own scope (legacy pairing is not enough)", () => {
+  const { store, nowRef, cleanup } = freshStore();
+  try {
+    assert.ok(PAIRING_SCOPES.includes(AUTO_RELAY_SCOPE));
+    assert.equal(AUTO_RELAY_SCOPE, "set_auto_relay_enabled");
+    assert.equal(store.canToggleAutoRelay({ isLoopback: true, headers: {} }), true);
+    assert.equal(store.authorizeAutoRelayToggle({ isLoopback: true, headers: {} }), "desktop");
+
+    // Unpaired Tailscale peer.
+    assert.equal(store.canToggleAutoRelay({ isLoopback: false, headers: {} }), false);
+    assert.throws(
+      () => store.authorizeAutoRelayToggle({ isLoopback: false, headers: {} }),
+      (e) => e.code === 403 && /未配對/.test(e.message),
+    );
+    // Forged token.
+    assert.throws(
+      () => store.authorizeAutoRelayToggle({ isLoopback: false, headers: { "x-deskcat-action-token": "A".repeat(43) } }),
+      (e) => e.code === 403 && /配對無效/.test(e.message),
+    );
+
+    const { token, scope } = store.createPairing();
+    assert.deepEqual(scope, [...PAIRING_SCOPES]);
+    const phoneHdr = { "x-deskcat-action-token": token };
+    assert.equal(store.canToggleAutoRelay({ isLoopback: false, headers: phoneHdr }), true);
+    assert.equal(store.authorizeAutoRelayToggle({ isLoopback: false, headers: phoneHdr }), "phone");
+
+    // A pairing minted before P2-1 (disposition only, or disposition + quota) never grants the relay switch.
+    for (const legacyScope of [["set_omnikit_disposition"], ["set_omnikit_disposition", "refresh_official_agy_quota"]]) {
+      const legacy = JSON.parse(readFileSync(store.pairingPath, "utf8"));
+      legacy.scope = legacyScope;
+      writeFileSync(store.pairingPath, JSON.stringify(legacy), "utf8");
+      assert.equal(store.canToggleAutoRelay({ isLoopback: false, headers: phoneHdr }), false, legacyScope.join("+"));
+      assert.throws(
+        () => store.authorizeAutoRelayToggle({ isLoopback: false, headers: phoneHdr }),
+        (e) => e.code === 403 && /未授權自動接力/.test(e.message),
+      );
+      // ...but the quota refresh it already had keeps working.
+      assert.equal(store.canRefreshQuota({ isLoopback: false, headers: phoneHdr }), true);
+    }
+
+    // Expired / revoked.
+    const { token: t2 } = store.createPairing();
+    const hdr2 = { "x-deskcat-action-token": t2 };
+    assert.equal(store.canToggleAutoRelay({ isLoopback: false, headers: hdr2 }), true);
+    nowRef.t += PAIRING_TTL_MS + 1;
+    assert.equal(store.canToggleAutoRelay({ isLoopback: false, headers: hdr2 }), false);
+    nowRef.t -= PAIRING_TTL_MS + 1;
+    store.revokePairing();
+    assert.throws(() => store.authorizeAutoRelayToggle({ isLoopback: false, headers: hdr2 }), (e) => e.code === 403);
+  } finally {
+    cleanup();
+  }
+});
+
 // ---------------------------------------------------------------- HTTP: real peer addresses + CSRF guard
 
 function tailscaleIp() {
@@ -305,4 +359,13 @@ test("index.mjs wiring keeps pairing loopback-only and passes headers to the dis
     const at = src.indexOf(`cmd === "${cmd}"`);
     assert.match(src.slice(at, at + 80), /requireLoopback\(\)/, `${cmd} still loopback-only`);
   }
+  // P2-1: the auto-relay switch is gated by its own pairing scope before anything changes.
+  const relay = src.indexOf('cmd === "set_auto_relay_enabled"');
+  assert.ok(relay > 0, "set_auto_relay_enabled wired");
+  const body = src.slice(relay, relay + 400);
+  const gate = body.indexOf("dispositions.authorizeAutoRelayToggle(");
+  assert.ok(gate > 0, "set_auto_relay_enabled must call authorizeAutoRelayToggle");
+  assert.ok(gate < body.indexOf("autoRelay.setEnabled("), "authorize before setEnabled");
+  const status = src.indexOf('cmd === "get_auto_relay_status"');
+  assert.match(src.slice(status, status + 200), /canToggleAutoRelay\(/);
 });

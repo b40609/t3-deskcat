@@ -211,6 +211,8 @@ export interface DashboardSnapshot {
   usageSummary?: Record<string, UsageSummary>;
   agyProfileSignedIn?: Record<string, boolean>;
   buildId?: string | null;
+  /** Web server only: bumps on every saved settings change; lets panels drop older answers (P2-3). */
+  settingsRev?: number;
   /** Current pace of each account's shortest window, % per hour. */
   burnRates?: Record<string, number>;
   /** Transient local flag when a password input is focused. */

@@ -295,34 +295,14 @@ async fn remote_invoke(
         }
         "account_sources" => json(serde_json::to_value(account_sources())),
         "update_settings" => {
-            let mut next: AppSettings = serde_json::from_value(args.get("newSettings").cloned().unwrap_or_default())
-                .map_err(|e| (400u16, e.to_string()))?;
             let cur = state.0.lock().map(|g| g.settings.clone()).map_err(|_| (500u16, "state".to_string()))?;
-            next.launch_at_startup = cur.launch_at_startup;
-            next.show_pet = cur.show_pet;
-            next.hotkey = cur.hotkey.clone();
-            next.drawer_hotkey = cur.drawer_hotkey.clone();
-            next.pet_privacy_mask = cur.pet_privacy_mask;
-            next.panel_position = cur.panel_position.clone();
-            next.panel_pinned = cur.panel_pinned;
-            next.panel_x = cur.panel_x;
-            next.panel_y = cur.panel_y;
-            next.panel_width = cur.panel_width;
-            next.panel_height = cur.panel_height;
-            next.pet_x = cur.pet_x;
-            next.pet_y = cur.pet_y;
-            next.hud_count = cur.hud_count;
-            next.hud_layout = cur.hud_layout.clone();
-            next.hud_strategy = cur.hud_strategy.clone();
-            next.hud_scope = cur.hud_scope.clone();
-            next.hud_pin_active = cur.hud_pin_active;
-            next.hud_pinned_ids = cur.hud_pinned_ids.clone();
-            next.extra_account_dirs = cur.extra_account_dirs.clone();
-            next.mobile_enabled = cur.mobile_enabled;
-            next.mobile_port = cur.mobile_port;
-            next.custom_image_working = cur.custom_image_working.clone();
-            next.custom_image_sweating = cur.custom_image_sweating.clone();
-            next.custom_image_sleeping = cur.custom_image_sleeping.clone();
+            // Preferred `{ patch }`: only the keys the phone changed (P2-3); legacy `{ newSettings }`.
+            let mut next: AppSettings = match args.get("patch").and_then(|p| p.as_object()) {
+                Some(patch) => settings::apply_patch(&cur, patch).map_err(|e| (400u16, e))?,
+                None => serde_json::from_value(args.get("newSettings").cloned().unwrap_or_default())
+                    .map_err(|e| (400u16, e.to_string()))?,
+            };
+            settings::keep_desktop_only(&mut next, &cur);
             let snap = update_settings(app.clone(), app.state::<SharedState>(), next).map_err(|e| (400u16, e))?;
             let _ = app.emit("snapshot-updated", &snap);
             json(serde_json::to_value(snap))
@@ -493,6 +473,11 @@ fn update_settings(
         old_panel_position = guard.settings.panel_position.clone();
         let mut clean = new_settings;
         settings::sanitize(&mut clean);
+        // Keep fields this build does not model (the web edition's keys) even when the caller's
+        // object omitted them, so a Tauri save never drops them from the shared file (P2-7).
+        for (k, v) in &guard.settings.extra {
+            clean.extra.entry(k.clone()).or_insert_with(|| v.clone());
+        }
 
         // Keep window bounds and pin state owned by the backend window event handlers
         // so stale coordinates cached in the frontend settings object never clobber recent drags/resizes.

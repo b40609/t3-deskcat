@@ -1,7 +1,17 @@
 import { isBrokenAccount, orderAccounts } from "../shared/account-health.mjs";
 import { mainWindows, normalizeStrategy } from "./focus";
 import { applyI18n, LANGUAGES, locale, setLang, t, weekday } from "./i18n";
-import { call as invoke, capturePairingFromHash, hasWebViewHost, isDesktop, isRemote, isTauri, postHostMessage, subscribe } from "./bridge";
+import {
+  call as invoke,
+  capturePairingFromHash,
+  hasWebViewHost,
+  isDesktop,
+  isRemote,
+  isTauri,
+  postHostMessage,
+  saveSettings,
+  subscribe,
+} from "./bridge";
 import { createAnalyticsView } from "./analyticsView";
 import { providerBadgeLabel } from "./modelFormat";
 import { normalizePetTheme } from "./themeRenderer";
@@ -141,6 +151,18 @@ const inpQuietEnd = $<HTMLInputElement>("inp-quiet-end");
 
 let currentSnapshot: DashboardSnapshot | null = null;
 let currentSettings: AppSettings | null = null;
+/**
+ * Settings sync (P2-3): `serverSettings` is the last copy the server confirmed (highest
+ * `settingsRev` seen); local edits wait in `pendingSettings` / `pendingPrefs` until the server
+ * acknowledges them, and are overlaid on every incoming snapshot so a poll never flips the UI back.
+ * Only the changed keys are sent, so this window can never roll back what another device changed.
+ */
+let serverSettings: AppSettings | null = null;
+let settingsRevSeen = -1;
+let pendingSettings: Record<string, unknown> = {};
+let pendingPrefs: Record<string, AccountPref | null> = {};
+/** Patches already sent but not yet answered (still overlaid, so a poll landing mid-save cannot flicker). */
+let inflightPatches: Record<string, unknown>[] = [];
 let showingSettings = false;
 let activeDashTab: "quota" | "analytics" = "quota";
 let refreshing = false;
@@ -1521,6 +1543,8 @@ function strategyHintText(st: string | undefined): string {
 
 function pickTagToneClass(strategy: string, pick: { tag?: string; useBeforeReset?: boolean }): string {
   if (pick.tag === "使用中") return "live";
+  // Local-stats-only accounts have no official % (P2-5): neutral, never a risk colour.
+  if (pick.tag === "本機統計") return "pin";
   if (strategy === "risk_first" || pick.tag === "受限" || pick.tag === "過期" || pick.tag === "用盡" || pick.tag === "偏低") {
     return "risk";
   }
@@ -1652,6 +1676,7 @@ function renderDashboard(snap: DashboardSnapshot) {
       initialBuildId = snap.buildId;
     }
   }
+  snap = withSyncedSettings(snap);
   currentSnapshot = snap;
   currentSettings = snap.settings;
   syncSettingsForm(snap.settings);
@@ -1943,13 +1968,112 @@ function applyDisplay(s: AppSettings) {
   btnPin.title = pinned ? t("已釘選（點擊取消）") : t("釘選常駐");
 }
 
+function hasPendingSettings(): boolean {
+  return Object.keys(pendingSettings).length > 0 || Object.keys(pendingPrefs).length > 0;
+}
+
+/** Same merge rule as the server's `applySettingsPatch`: top-level replace, `accountPrefs` per id. */
+function applyLocalPatch(base: AppSettings, patch: Record<string, unknown>): AppSettings {
+  const { accountPrefs, ...rest } = patch;
+  const out = { ...base, ...(rest as Partial<AppSettings>) } as AppSettings;
+  if (accountPrefs && typeof accountPrefs === "object") {
+    const prefs: Record<string, AccountPref> = { ...(base.accountPrefs ?? {}) };
+    for (const [id, pref] of Object.entries(accountPrefs as Record<string, AccountPref | null>)) {
+      if (pref === null) delete prefs[id];
+      else prefs[id] = pref;
+    }
+    out.accountPrefs = prefs;
+  }
+  return out;
+}
+
+function pendingPatch(): Record<string, unknown> | null {
+  if (!hasPendingSettings()) return null;
+  const patch: Record<string, unknown> = { ...pendingSettings };
+  if (Object.keys(pendingPrefs).length) patch.accountPrefs = { ...pendingPrefs };
+  return patch;
+}
+
+/** Server settings with this window's in-flight and not-yet-sent edits laid on top. */
+function overlayPending(base: AppSettings): AppSettings {
+  let out = base;
+  for (const p of inflightPatches) out = applyLocalPatch(out, p);
+  const p = pendingPatch();
+  return p ? applyLocalPatch(out, p) : out;
+}
+
+/**
+ * Adopts the server's settings unless this answer is older than one already applied (answers and
+ * polls can land out of order), then re-applies pending local edits.
+ */
+function withSyncedSettings(snap: DashboardSnapshot): DashboardSnapshot {
+  const rev = typeof snap.settingsRev === "number" ? snap.settingsRev : null;
+  if (rev == null || rev >= settingsRevSeen || !serverSettings) {
+    serverSettings = snap.settings;
+    if (rev != null) settingsRevSeen = rev;
+  }
+  const settings = overlayPending(serverSettings);
+  return settings === snap.settings ? snap : { ...snap, settings };
+}
+
+function samePref(a: AccountPref | undefined, b: AccountPref | undefined): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+/** Records which keys (and which accounts' prefs) this edit changed. */
+function recordPending(prev: AppSettings, next: AppSettings, keys: string[]) {
+  for (const k of keys) {
+    if (k === "accountPrefs") {
+      const before = prev.accountPrefs ?? {};
+      const after = next.accountPrefs ?? {};
+      for (const id of new Set([...Object.keys(before), ...Object.keys(after)])) {
+        if (!samePref(before[id], after[id])) pendingPrefs[id] = after[id] ?? null;
+      }
+    } else {
+      pendingSettings[k] = (next as unknown as Record<string, unknown>)[k];
+    }
+  }
+}
+
+function takePending(): Record<string, unknown> | null {
+  const patch = pendingPatch();
+  pendingSettings = {};
+  pendingPrefs = {};
+  return patch;
+}
+
+let saveToastTimer: number | undefined;
+/** Non-red notice: the change was NOT saved and the UI went back to what the server has (P2-4). */
+function showSaveFailed(err: unknown) {
+  let el = document.getElementById("save-toast");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "save-toast";
+    el.className = "notice save-toast";
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
+    document.body.appendChild(el);
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  el.textContent = t("設定沒有存檔：{e}", { e: msg || t("請稍後再試") });
+  el.hidden = false;
+  if (saveToastTimer) window.clearTimeout(saveToastTimer);
+  saveToastTimer = window.setTimeout(() => {
+    if (el) el.hidden = true;
+  }, 6000);
+}
+
 let saveTimer: number | undefined;
 function commitSettings(patch: Partial<AppSettings>, immediate = false) {
   if (!currentSettings) return;
-  const next: AppSettings = { ...currentSettings, ...patch };
+  const prev = currentSettings;
+  const next: AppSettings = { ...prev, ...patch };
+  const keys = Object.keys(patch);
   if (next.workingThreshold <= next.sleepingThreshold) {
     next.workingThreshold = Math.min(99, next.sleepingThreshold + 5);
+    keys.push("workingThreshold");
   }
+  recordPending(prev, next, keys);
   currentSettings = next;
   syncSettingsForm(next);
   if (currentSnapshot) {
@@ -1960,11 +2084,23 @@ function commitSettings(patch: Partial<AppSettings>, immediate = false) {
   }
 
   const send = async () => {
+    const outgoing = takePending();
+    if (!outgoing || !currentSettings) return;
+    inflightPatches.push(outgoing);
+    const done = () => {
+      inflightPatches = inflightPatches.filter((p) => p !== outgoing);
+    };
     try {
-      const updated = await invoke<DashboardSnapshot>("update_settings", { newSettings: next });
-      renderDashboard(updated);
-    } catch {
-      // snapshot not ready yet
+      const updated = await saveSettings<DashboardSnapshot>(outgoing, currentSettings as unknown as Record<string, unknown>);
+      done();
+      if (updated) renderDashboard(updated);
+    } catch (err) {
+      done();
+      // Nothing was saved: drop the optimistic edit and show the server's settings again.
+      if (currentSnapshot && serverSettings) {
+        renderDashboard({ ...currentSnapshot, settings: serverSettings, settingsRev: settingsRevSeen });
+      }
+      showSaveFailed(err);
     }
   };
 
@@ -3433,6 +3569,7 @@ async function init() {
     }
   } else {
     currentSettings = await invoke<AppSettings>("get_settings");
+    serverSettings = currentSettings;
     syncSettingsForm(currentSettings);
     analyticsView.syncContext(null, currentSettings);
   }

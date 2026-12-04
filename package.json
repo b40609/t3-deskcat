@@ -13,6 +13,7 @@
     "shot": "node scripts/shot-panel.mjs",
     "shot:cockpit": "node scripts/shot-cockpit.mjs",
     "journey:disposition": "node scripts/journey-disposition.mjs",
+    "journey:settings": "node scripts/journey-settings.mjs",
     "test": "node --test \"server/**/*.test.mjs\"",
     "web": "node server/index.mjs",
     "web:build": "npm run build && node server/index.mjs",

@@ -1,5 +1,10 @@
 //! Multi-dimensional account ranking & recommendation engine.
 //!
+//! Strict mirror of `shared/ranking.mjs` (the Node web server, the web HUD, and the Tauri pet HUD
+//! in `src/focus.ts` all run that module). Parity is enforced by the shared fixture
+//! `shared/ranking-fixtures.json`, asserted here (`shared_fixture_parity_with_node`) and in
+//! `server/ranking.test.mjs`.
+//!
 //! Shared by:
 //! - Main panel's recommendation section (`SmartPick` list)
 //! - Public contract `quota_v1.json` (so external orchestrators like OmniKit can
@@ -266,11 +271,13 @@ fn compare_reset_strategy(a: &AccountQuota, b: &AccountQuota, is_weekly: bool, n
 /// Risk severity tuple (higher = needs attention sooner):
 /// (exhausted_or_error_tier, forecast_imminent, inverted_remaining).
 /// Strictly mirrors `shared/account-health.mjs::riskKey`: local-usage-only (`idle` with no
-/// official windows) is NOT treated as 0% exhausted.
+/// official windows) is NOT treated as 0% exhausted — its placeholder 0% keeps both the tier and
+/// the inverted-remaining score at 0, so it sorts after every account with a real percentage (P2-5).
 pub fn risk_key(acc: &AccountQuota, forecasts: &HashMap<String, Forecast>, now: i64) -> (u8, i64, i32) {
+    let local_only = is_local_usage_only(acc);
     let status_tier = match acc.status.as_str() {
         "cooldown" | "error" => 4,
-        _ if !is_local_usage_only(acc) && acc.effective_remaining <= 0 => 4,
+        _ if !local_only && acc.effective_remaining <= 0 => 4,
         "expired" => 3,
         _ if forecasts.contains_key(&acc.id) => 2,
         _ if acc.status == "stale" => 1,
@@ -280,7 +287,7 @@ pub fn risk_key(acc: &AccountQuota, forecasts: &HashMap<String, Forecast>, now: 
         .get(&acc.id)
         .map(|f| (i64::MAX / 2) - (f.exhaust_at - now).max(0))
         .unwrap_or(0);
-    let low_score = 100 - acc.effective_remaining.clamp(0, 100);
+    let low_score = if local_only { 0 } else { 100 - acc.effective_remaining.clamp(0, 100) };
     (status_tier, exhaust_urgency, low_score)
 }
 
@@ -315,10 +322,12 @@ fn build_pick(
 ) -> SmartPick {
     let mut reset_at = binding_window(acc).and_then(|w| w.reset_at).filter(|r| *r > now);
     let mut use_before_reset = false;
+    let local_only = is_local_usage_only(acc);
     let note = match acc.status.as_str() {
         "expired" => Some(crate::tr!("憑證過期 · 上次額度")),
         // Unused accounts only change when a window resets, which the cache applies.
-        "idle" => Some(crate::tr!("閒置 · 上次額度")),
+        // Local-stats-only accounts have no last-known quota to speak of (P2-5).
+        "idle" if !local_only => Some(crate::tr!("閒置 · 上次額度")),
         _ => None,
     };
 
@@ -376,7 +385,10 @@ fn build_pick(
                     (crate::tr!("受限"), crate::tr!("限流冷卻中"))
                 } else if acc.status == "expired" {
                     (crate::tr!("過期"), crate::tr!("憑證過期（用一次即更新）"))
-                } else if acc.effective_remaining == 0 {
+                } else if local_only {
+                    // No official percentage: "local stats", never "exhausted" (P2-5).
+                    (crate::tr!("本機統計"), crate::tr!("無官方額度（本機統計）"))
+                } else if acc.effective_remaining <= 0 {
                     (crate::tr!("用盡"), crate::tr!("已用完"))
                 } else if let Some(fc) = forecasts.get(&acc.id) {
                     let when = format_countdown((fc.exhaust_at - now).max(60));
@@ -438,6 +450,9 @@ fn build_pick(
 }
 
 fn build_default_reason(acc: &AccountQuota) -> String {
+    if is_local_usage_only(acc) {
+        return crate::tr!("無官方額度（本機統計）");
+    }
     if acc.primary_windows.is_empty() {
         return crate::tr!("剩餘 {p}%", p = acc.effective_remaining);
     }
@@ -532,7 +547,8 @@ pub fn compute_ranked_picks(
     }
 
     // Strategy: manual pinned list
-    if cfg.strategy == "pinned" {
+    if normalize_strategy(cfg.strategy) == "pinned" {
+        let mut pinned_added = 0usize;
         for pid in cfg.pinned_ids {
             if taken.contains(pid) {
                 continue;
@@ -540,15 +556,17 @@ pub fn compute_ranked_picks(
             if let Some(&acc) = scoped_accounts.iter().find(|a| &a.id == pid) {
                 out.push(build_pick(acc, "pinned", false, forecasts, now));
                 taken.insert(acc.id.clone());
+                pinned_added += 1;
                 if out.len() >= limit {
                     break;
                 }
             }
         }
-        if !out.is_empty() {
+        if pinned_added > 0 {
             return out;
         }
-        // Fallback to most_left when user hasn't pinned any valid account yet.
+        // Fallback to most_left when none of the pinned ids is visible (an active pin alone
+        // does not count as "the user pinned something").
     }
 
     let eff_strategy = {
@@ -855,8 +873,134 @@ mod tests {
         assert!(is_local_usage_only(&idle_local));
         assert_eq!(classify_account_health(&idle_local, None, 20, now), AccountHealth::Local);
         assert_eq!(risk_key(&idle_local, &HashMap::new(), now).0, 0, "idle local-only must not be tier-4 exhausted");
+        // P2-5: the placeholder 0% must not count as "100% used" either.
+        assert_eq!(risk_key(&idle_local, &HashMap::new(), now), (0, 0, 0));
+        assert_eq!(risk_key(&ok_low, &HashMap::new(), now), (0, 0, 85));
 
         assert_eq!(classify_account_health(&ok_low, None, 20, now), AccountHealth::Low);
         assert_eq!(classify_account_health(&ok_urgent, Some(&fc_soon), 20, now), AccountHealth::Low);
+    }
+
+    #[test]
+    fn local_only_idle_is_ranked_last_and_labelled_local_stats_in_risk_first() {
+        // P2-5: an idle account with only local token stats must not outrank a real 15% account,
+        // nor be labelled 用盡 / 已用完, nor carry a "last known quota" note.
+        let now = 1_000_000;
+        let mut idle_local = mk("ag:local", ProviderKind::Antigravity, "Local", 0, None, 0, None);
+        idle_local.status = "idle".into();
+        idle_local.primary_windows.clear();
+        idle_local.effective_remaining = 0;
+        let ok_low = mk("c:low", ProviderKind::Claude, "Low", 15, Some(now + 3600), 50, Some(now + 86400));
+        let cfg = RankConfig {
+            strategy: "risk_first",
+            scope: "global",
+            count: 3,
+            pin_active: false,
+            active_id: None,
+            pinned_ids: &[],
+            provider_filter: None,
+        };
+        let picks = compute_ranked_picks(&[idle_local.clone(), ok_low], &HashMap::new(), &cfg, now);
+        assert_eq!(picks[0].account_id, "c:low");
+        assert_eq!(picks[1].account_id, "ag:local");
+        assert_eq!(picks[1].tag, "本機統計");
+        assert_eq!(picks[1].reason, "無官方額度（本機統計）");
+        assert_eq!(picks[1].note, None);
+
+        let pinned = vec!["ag:local".to_string()];
+        let cfg_pin = RankConfig { strategy: "pinned", pinned_ids: &pinned, ..cfg.clone() };
+        let p = compute_ranked_picks(&[idle_local], &HashMap::new(), &cfg_pin, now);
+        assert_eq!(p[0].tag, "固定");
+        assert_eq!(p[0].reason, "無官方額度（本機統計）", "default reason must not read 剩餘 0%");
+    }
+
+    fn fixture_account(a: &serde_json::Value, now: i64) -> AccountQuota {
+        let provider = match a["provider"].as_str().unwrap() {
+            "claude" => ProviderKind::Claude,
+            "antigravity" => ProviderKind::Antigravity,
+            _ => ProviderKind::Codex,
+        };
+        let primary_windows = a["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| {
+                let w = w.as_array().unwrap();
+                let label = w[0].as_str().unwrap().to_string();
+                QuotaWindow {
+                    id: Some(label.clone()),
+                    label,
+                    remaining_percent: w[1].as_i64().unwrap() as i32,
+                    reset_at: w[2].as_i64().map(|d| now + d),
+                }
+            })
+            .collect();
+        AccountQuota {
+            id: a["id"].as_str().unwrap().into(),
+            provider,
+            name: a["name"].as_str().unwrap().into(),
+            plan: None,
+            effective_remaining: a["eff"].as_i64().unwrap() as i32,
+            primary_windows,
+            extra_windows: vec![],
+            status: a["status"].as_str().unwrap().into(),
+            error: None,
+            updated_at: now,
+        }
+    }
+
+    /// P2-6: the exact fixture `server/ranking.test.mjs` runs against `shared/ranking.mjs` and
+    /// `src/focus.ts`; any drift between Node, the frontend HUD, and Rust fails one of the two suites.
+    #[test]
+    fn shared_fixture_parity_with_node() {
+        let fx: serde_json::Value = serde_json::from_str(include_str!("../../shared/ranking-fixtures.json")).unwrap();
+        let now = fx["now"].as_i64().unwrap();
+        let cases = fx["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10, "fixture unexpectedly small");
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let accounts: Vec<AccountQuota> =
+                case["accounts"].as_array().unwrap().iter().map(|a| fixture_account(a, now)).collect();
+            let mut forecasts: HashMap<String, Forecast> = HashMap::new();
+            if let Some(obj) = case.get("forecasts").and_then(|f| f.as_object()) {
+                for (id, f) in obj {
+                    forecasts.insert(
+                        id.clone(),
+                        Forecast {
+                            label: f["label"].as_str().unwrap().into(),
+                            exhaust_at: now + f["exhaustIn"].as_i64().unwrap(),
+                            reset_at: None,
+                            rate_per_hour: 10.0,
+                        },
+                    );
+                }
+            }
+            let c = &case["cfg"];
+            let pinned: Vec<String> = c
+                .get("pinnedIds")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let cfg = RankConfig {
+                strategy: c["strategy"].as_str().unwrap(),
+                scope: c.get("scope").and_then(|v| v.as_str()).unwrap_or("global"),
+                count: c.get("count").and_then(|v| v.as_u64()).unwrap_or(1) as usize,
+                pin_active: c.get("pinActive").and_then(|v| v.as_bool()).unwrap_or(false),
+                active_id: c.get("activeId").and_then(|v| v.as_str()),
+                pinned_ids: &pinned,
+                provider_filter: c.get("providerFilter").and_then(|v| v.as_str()),
+            };
+            let got: Vec<(String, String)> = compute_ranked_picks(&accounts, &forecasts, &cfg, now)
+                .into_iter()
+                .map(|p| (p.account_id, p.tag))
+                .collect();
+            let want: Vec<(String, String)> = case["picks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| (p[0].as_str().unwrap().to_string(), p[1].as_str().unwrap().to_string()))
+                .collect();
+            assert_eq!(got, want, "fixture case: {name}");
+        }
     }
 }

@@ -1,4 +1,4 @@
-import { call, getActionToken, isDesktop, isRemote, isTauri, RemoteError, setActionToken, subscribe } from "./bridge";
+import { call, getActionToken, isDesktop, isRemote, isTauri, RemoteError, saveSettings, setActionToken, subscribe } from "./bridge";
 import { setLang } from "./i18n";
 import type { AppSettings, DashboardSnapshot } from "./types";
 import { safeOpenUrl } from "./warroom";
@@ -1874,8 +1874,9 @@ function bindEvents() {
         petPrivacyMask: target.id === "chk-deskcat-privacy" ? target.checked : appSettings.petPrivacyMask,
       };
       appSettings = next;
+      const patch = target.id === "chk-deskcat-pet" ? { showPet: next.showPet } : { petPrivacyMask: next.petPrivacyMask };
       try {
-        await call("update_settings", { newSettings: next });
+        await saveSettings(patch, next as unknown as Record<string, unknown>);
         showToast(target.id === "chk-deskcat-pet" ? (target.checked ? "已開啟桌面浮動卡片" : "已關閉桌面浮動卡片") : "已更新密碼遮爪設定");
       } catch (err) {
         showToast(`儲存設定失敗：${(err as Error).message}`);

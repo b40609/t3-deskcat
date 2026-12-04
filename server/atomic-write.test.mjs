@@ -1,0 +1,162 @@
+// P2-4: settings / cache writes must never share a temp path, must retry transient Windows locks a
+// bounded number of times, and must surface the final failure (the caller then answers 503/500
+// instead of a fake 200) while leaving the previous file and no stray temp files behind.
+import assert from "node:assert/strict";
+import * as realFs from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import {
+  DEFAULT_RETRY_DELAYS_MS,
+  isTransientFsError,
+  uniqueTmpPath,
+  writeFileAtomic,
+  writeFileAtomicSync,
+} from "./atomic-write.mjs";
+
+function sandbox() {
+  const dir = mkdtempSync(join(tmpdir(), "deskcat-atomic-"));
+  const file = join(dir, "settings.json");
+  writeFileSync(file, '{"v":"old"}');
+  return { dir, file, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+/** Real fs whose renameSync fails with `code` for the first `failures` calls. */
+function flakyFs(code, failures) {
+  const calls = { rename: 0, tmpPaths: [] };
+  const fs = {
+    ...realFs,
+    openSync(path, flags) {
+      calls.tmpPaths.push(path);
+      return realFs.openSync(path, flags);
+    },
+    renameSync(from, to) {
+      calls.rename += 1;
+      if (calls.rename <= failures) throw Object.assign(new Error(`${code}: simulated lock`), { code });
+      return realFs.renameSync(from, to);
+    },
+  };
+  return { fs, calls };
+}
+
+const noSleep = async () => {};
+const strays = (dir) => readdirSync(dir).filter((f) => f.endsWith(".tmp"));
+
+test("temp paths are unique per write (pid + random suffix), never the shared `<file>.tmp`", () => {
+  const seen = new Set();
+  for (let i = 0; i < 200; i += 1) {
+    const p = uniqueTmpPath("C:/x/settings.json");
+    assert.match(p, new RegExp(`^C:/x/settings\\.json\\.${process.pid}\\.[0-9a-f]{12}\\.tmp$`));
+    seen.add(p);
+  }
+  assert.equal(seen.size, 200);
+});
+
+test("transient codes are exactly the Windows lock family", () => {
+  for (const code of ["EPERM", "EBUSY", "EACCES", "EAGAIN"]) assert.equal(isTransientFsError({ code }), true, code);
+  for (const code of ["ENOSPC", "ENOENT", "EROFS", undefined]) assert.equal(isTransientFsError({ code }), false, String(code));
+  assert.equal(isTransientFsError(null), false);
+});
+
+test("EPERM/EBUSY on rename is retried and then succeeds; content lands, no temp left", async () => {
+  for (const code of ["EPERM", "EBUSY"]) {
+    const { dir, file, cleanup } = sandbox();
+    try {
+      const { fs, calls } = flakyFs(code, 3);
+      const slept = [];
+      const out = await writeFileAtomic(file, '{"v":"new"}', { fs, sleep: async (ms) => slept.push(ms) });
+      assert.equal(out.attempts, 4);
+      assert.deepEqual(slept, DEFAULT_RETRY_DELAYS_MS.slice(0, 3));
+      assert.equal(readFileSync(file, "utf8"), '{"v":"new"}');
+      assert.equal(new Set(calls.tmpPaths).size, 1, "one temp file per write, rewritten on retry");
+      assert.deepEqual(strays(dir), []);
+    } finally {
+      cleanup();
+    }
+  }
+});
+
+test("a lock that outlasts the retry budget throws (with attempts), keeps the old file and cleans the temp", async () => {
+  const { dir, file, cleanup } = sandbox();
+  try {
+    const { fs, calls } = flakyFs("EPERM", 1000);
+    await assert.rejects(
+      writeFileAtomic(file, '{"v":"new"}', { fs, sleep: noSleep }),
+      (e) => e.code === "EPERM" && e.attempts === DEFAULT_RETRY_DELAYS_MS.length + 1,
+    );
+    assert.equal(calls.rename, DEFAULT_RETRY_DELAYS_MS.length + 1, "bounded: no infinite retry");
+    assert.equal(readFileSync(file, "utf8"), '{"v":"old"}');
+    assert.deepEqual(strays(dir), []);
+  } finally {
+    cleanup();
+  }
+});
+
+test("non-transient errors fail immediately without retry", async () => {
+  const { dir, file, cleanup } = sandbox();
+  try {
+    const { fs, calls } = flakyFs("ENOSPC", 1);
+    let slept = 0;
+    await assert.rejects(
+      writeFileAtomic(file, "x", { fs, sleep: async () => { slept += 1; } }),
+      (e) => e.code === "ENOSPC" && e.attempts === 1,
+    );
+    assert.equal(calls.rename, 1);
+    assert.equal(slept, 0);
+    assert.equal(readFileSync(file, "utf8"), '{"v":"old"}');
+    assert.deepEqual(strays(dir), []);
+  } finally {
+    cleanup();
+  }
+});
+
+test("concurrent async writers never collide on a temp file and the last rename wins whole", async () => {
+  const { dir, file, cleanup } = sandbox();
+  try {
+    const bodies = Array.from({ length: 20 }, (_, i) => JSON.stringify({ v: i, pad: "x".repeat(4000) }));
+    await Promise.all(bodies.map((b) => writeFileAtomic(file, b)));
+    const final = readFileSync(file, "utf8");
+    assert.ok(bodies.includes(final), "file holds exactly one writer's full payload");
+    assert.deepEqual(strays(dir), []);
+  } finally {
+    cleanup();
+  }
+});
+
+test("sync variant: short bounded retry, then throws and cleans up", () => {
+  const { dir, file, cleanup } = sandbox();
+  try {
+    const ok = flakyFs("EBUSY", 1);
+    const slept = [];
+    assert.equal(writeFileAtomicSync(file, "A", { fs: ok.fs, sleep: (ms) => slept.push(ms) }).attempts, 2);
+    assert.deepEqual(slept, [15]);
+    assert.equal(readFileSync(file, "utf8"), "A");
+
+    const bad = flakyFs("EACCES", 1000);
+    assert.throws(() => writeFileAtomicSync(file, "B", { fs: bad.fs, sleep: () => {} }), (e) => e.code === "EACCES" && e.attempts === 3);
+    assert.equal(readFileSync(file, "utf8"), "A");
+    assert.deepEqual(strays(dir), []);
+  } finally {
+    cleanup();
+  }
+});
+
+test("index.mjs persists settings through the atomic writer and only adopts them after the disk write", () => {
+  const src = readFileSync(new URL("./index.mjs", import.meta.url), "utf8");
+  const at = src.indexOf("async function persistSettings(");
+  assert.ok(at > 0, "persistSettings exists");
+  const body = src.slice(at, src.indexOf("\n}\n", at));
+  const write = body.indexOf("await writeFileAtomic(");
+  const adopt = body.indexOf("state.settings = ");
+  assert.ok(write > 0 && adopt > write, "state.settings is assigned only after the awaited write");
+  assert.ok(body.includes("code: locked ? 503 : 500"), "locked file -> 503, other failures -> 500");
+  // No path may still write settings.json through the old shared `.tmp` helper.
+  assert.doesNotMatch(src, /`\$\{[a-zA-Z]+\}\.tmp`/);
+  for (const cmd of ["update_settings", "set_panel_pinned", "clear_custom_images"]) {
+    const c = src.indexOf(`cmd === "${cmd}"`);
+    assert.ok(c > 0, `${cmd} wired`);
+    assert.match(src.slice(c, c + 1600), /withSettingsLock\(/, `${cmd} serialises through the settings lock`);
+  }
+});

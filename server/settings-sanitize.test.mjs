@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  applySettingsPatch,
   DEFAULT_SETTINGS,
   mergeSettingsUpdate,
   sanitizeAccountPrefs,
@@ -176,4 +177,66 @@ test("R1 regression: >2M-char customImage* data URLs are preserved on load and l
   assert.deepEqual(withPrices.settings.modelPrices, {
     valid: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, cacheWrite1h: 6 },
   });
+});
+
+test("P2-3: two stale clients patching different keys never roll back each other (no lost update)", () => {
+  const disk0 = { ...DEFAULT_SETTINGS, language: "zh-TW", accountSort: "smart", appearance: "dark" };
+  // Desktop and phone both loaded disk0. Desktop changes accountSort; phone changes language.
+  const afterDesktop = applySettingsPatch(disk0, { accountSort: "name" }, { isLoopback: true });
+  assert.deepEqual(afterDesktop.changedKeys, ["accountSort"]);
+  const afterPhone = applySettingsPatch(afterDesktop.settings, { language: "en" }, { isLoopback: false });
+  assert.deepEqual(afterPhone.changedKeys, ["language"]);
+  assert.equal(afterPhone.settings.accountSort, "name", "desktop's change survives the phone's later save");
+  assert.equal(afterPhone.settings.language, "en");
+  assert.equal(afterPhone.settings.appearance, "dark");
+
+  // The legacy full-object path is exactly what lost the update before P2-3.
+  const legacy = mergeSettingsUpdate(afterDesktop.settings, { ...disk0, language: "en" }, { isLoopback: false });
+  assert.equal(legacy.accountSort, "smart", "full-object save from a stale client rolls back other keys");
+});
+
+test("P2-3: accountPrefs merge per account, null deletes, other accounts untouched", () => {
+  const cur = {
+    ...DEFAULT_SETTINGS,
+    accountPrefs: { "c:kai": { alias: "Kai", hidden: false }, "ag:km": { hidden: true }, "x:old": { alias: "Old" } },
+  };
+  const { settings, changedKeys } = applySettingsPatch(
+    cur,
+    { accountPrefs: { "c:new": { alias: "New" }, "x:old": null, __proto__: { polluted: true } } },
+    { isLoopback: false },
+  );
+  assert.deepEqual(changedKeys, ["accountPrefs"]);
+  assert.equal(settings.accountPrefs["c:kai"].alias, "Kai");
+  assert.equal(settings.accountPrefs["ag:km"].hidden, true);
+  assert.equal(settings.accountPrefs["c:new"].alias, "New");
+  assert.equal("x:old" in settings.accountPrefs, false);
+  assert.equal({}.polluted, undefined);
+  // A non-object accountPrefs patch is ignored, not a wipe.
+  const kept = applySettingsPatch(cur, { accountPrefs: ["junk"] }, { isLoopback: false });
+  assert.deepEqual(kept.changedKeys, []);
+  assert.deepEqual(Object.keys(kept.settings.accountPrefs).sort(), ["ag:km", "c:kai", "x:old"]);
+});
+
+test("P2-3: remote patch cannot touch desktop-only keys, drops junk, rejects non-objects; loopback may", () => {
+  const cur = { ...DEFAULT_SETTINGS, hotkey: "Ctrl+Alt+Q", ignoredAccounts: ["ag:old"], mobilePort: 8765 };
+  const remote = applySettingsPatch(
+    cur,
+    { hotkey: "Ctrl+X", ignoredAccounts: [], mobilePort: 9999, unknownInjectedKey: 1, language: "ja" },
+    { isLoopback: false },
+  );
+  assert.deepEqual(remote.changedKeys, ["language"]);
+  assert.equal(remote.settings.hotkey, "Ctrl+Alt+Q");
+  assert.deepEqual(remote.settings.ignoredAccounts, ["ag:old"]);
+  assert.equal(remote.settings.mobilePort, 8765);
+  assert.equal("unknownInjectedKey" in remote.settings, false);
+
+  const local = applySettingsPatch(cur, { hotkey: "Ctrl+X" }, { isLoopback: true });
+  assert.deepEqual(local.changedKeys, ["hotkey"]);
+  for (const bad of [null, [], "x", 1]) {
+    assert.throws(() => applySettingsPatch(cur, bad, { isLoopback: true }), { code: 400 });
+  }
+  // An empty patch is a no-op, not a reset to defaults.
+  const noop = applySettingsPatch(cur, {}, { isLoopback: false });
+  assert.deepEqual(noop.changedKeys, []);
+  assert.equal(noop.settings.hotkey, "Ctrl+Alt+Q");
 });

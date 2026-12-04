@@ -3,7 +3,10 @@
 // 語意邊界（顯示給使用者看的 DISPOSITION_EFFECT 也照這段）：
 // 1. 只寫 DeskCat 自己的處置紀錄檔，桌機與手機讀同一份；不改 T3 對話、不改 NOW.md、不派工、不動額度。
 // 2. 寫入授權：loopback（桌機本人）直接可寫；Tailscale 遠端必須帶桌機核發的配對 token，
-//    token 只放行 `set_omnikit_disposition` 與 `refresh_official_agy_quota` 兩個已核准動作，其他 loopback 限定指令一律照舊 403。
+//    token 只放行 scope 內已核准的動作：`set_omnikit_disposition`、`refresh_official_agy_quota`、
+//    `set_auto_relay_enabled`（開關自動接力，P2-1）；其他 loopback 限定指令一律照舊 403。
+//    相容：PR #12 之前核發、scope 只有 `set_omnikit_disposition` 的舊 token 仍可查官方額度（唯讀探測），
+//    但不能開關自動接力（會對執行器 webhook 派工），必須在桌機重新產生配對連結。
 // 3. 冪等：同一個 request_id 重送只回原回執（replayed: true），不再生效；對同一項目重複送同一狀態回 changed: false。
 // 4. 只能處置「當下快照 attention_queue 裡真的存在」的項目，不能寫任意鍵。
 
@@ -14,6 +17,8 @@ import { dirname } from "node:path";
 export const ACTION_TOKEN_HEADER = "x-deskcat-action-token";
 export const ACTION_SCOPE = "set_omnikit_disposition";
 export const QUOTA_REFRESH_SCOPE = "refresh_official_agy_quota";
+export const AUTO_RELAY_SCOPE = "set_auto_relay_enabled";
+export const PAIRING_SCOPES = Object.freeze([ACTION_SCOPE, QUOTA_REFRESH_SCOPE, AUTO_RELAY_SCOPE]);
 export const DISPOSITION_STATES = Object.freeze({ claim: "已認領", follow_up: "待跟進" });
 export const DISPOSITION_EFFECT =
   "只記在 DeskCat 指揮台的處置紀錄（桌機與手機同步顯示）；不改 T3 對話狀態、不改 NOW.md、不派工。";
@@ -98,7 +103,7 @@ export class DispositionStore {
     const nowMs = this.now();
     const doc = {
       token_sha256: sha256(token),
-      scope: [ACTION_SCOPE, QUOTA_REFRESH_SCOPE],
+      scope: [...PAIRING_SCOPES],
       created_at: new Date(nowMs).toISOString(),
       expires_at: new Date(nowMs + PAIRING_TTL_MS).toISOString(),
       expires_at_ms: nowMs + PAIRING_TTL_MS,
@@ -152,6 +157,23 @@ export class DispositionStore {
     if (!token) throw httpError("未配對：手機查詢官方額度要先在桌機產生配對連結", 403);
     if (!this.tokenAllows(token, QUOTA_REFRESH_SCOPE) && !this.tokenAllows(token, ACTION_SCOPE)) {
       throw httpError("配對無效或已過期：請在桌機重新產生配對連結", 403);
+    }
+    return "phone";
+  }
+
+  /** True when the caller may switch auto-relay on/off (loopback, or a phone paired with that scope). */
+  canToggleAutoRelay({ isLoopback, headers }) {
+    if (isLoopback) return true;
+    return this.tokenAllows(headerValue(headers, ACTION_TOKEN_HEADER), AUTO_RELAY_SCOPE);
+  }
+
+  /** Returns the actor label or throws 403 for `set_auto_relay_enabled` (no legacy-token fallback). */
+  authorizeAutoRelayToggle({ isLoopback, headers }) {
+    if (isLoopback) return "desktop";
+    const token = headerValue(headers, ACTION_TOKEN_HEADER);
+    if (!token) throw httpError("未配對：手機開關自動接力要先在桌機指揮台產生配對連結", 403);
+    if (!this.tokenAllows(token, AUTO_RELAY_SCOPE)) {
+      throw httpError("配對無效、已過期或未授權自動接力：請在桌機重新產生配對連結", 403);
     }
     return "phone";
   }
