@@ -1969,6 +1969,17 @@ function applyDisplay(s: AppSettings) {
 }
 
 function hasPendingSettings(): boolean {
+  return pendingClearCustomImages || hasPendingPatchKeys();
+}
+
+const CLEAR_CUSTOM_IMAGES_PATCH = Object.freeze({
+  customImageWorking: null,
+  customImageSweating: null,
+  customImageSleeping: null,
+});
+let pendingClearCustomImages = false;
+
+function hasPendingPatchKeys(): boolean {
   return Object.keys(pendingSettings).length > 0 || Object.keys(pendingPrefs).length > 0;
 }
 
@@ -1988,7 +1999,7 @@ function applyLocalPatch(base: AppSettings, patch: Record<string, unknown>): App
 }
 
 function pendingPatch(): Record<string, unknown> | null {
-  if (!hasPendingSettings()) return null;
+  if (!hasPendingPatchKeys()) return null;
   const patch: Record<string, unknown> = { ...pendingSettings };
   if (Object.keys(pendingPrefs).length) patch.accountPrefs = { ...pendingPrefs };
   return patch;
@@ -1998,6 +2009,7 @@ function pendingPatch(): Record<string, unknown> | null {
 function overlayPending(base: AppSettings): AppSettings {
   let out = base;
   for (const p of inflightPatches) out = applyLocalPatch(out, p);
+  if (pendingClearCustomImages) out = applyLocalPatch(out, CLEAR_CUSTOM_IMAGES_PATCH);
   const p = pendingPatch();
   return p ? applyLocalPatch(out, p) : out;
 }
@@ -2083,6 +2095,37 @@ async function flushSettingsQueue() {
         saveTimer = undefined;
       }
       pendingImmediate = false;
+      if (pendingClearCustomImages) {
+        pendingClearCustomImages = false;
+        const clearPatch = { ...CLEAR_CUSTOM_IMAGES_PATCH };
+        inflightPatches = [clearPatch];
+        const fullPayload = applyLocalPatch(serverSettings ?? currentSettings, clearPatch);
+        try {
+          let updated: DashboardSnapshot | null = null;
+          try {
+            updated = await invoke<DashboardSnapshot>("clear_custom_images");
+          } catch {
+            updated = await saveSettings<DashboardSnapshot>(
+              clearPatch,
+              fullPayload as unknown as Record<string, unknown>,
+            );
+          }
+          inflightPatches = [];
+          if (updated) renderDashboard(updated);
+        } catch (err) {
+          inflightPatches = [];
+          if (currentSnapshot && serverSettings) {
+            renderDashboard({
+              ...currentSnapshot,
+              settings: serverSettings,
+              settingsRev: settingsRevSeen >= 0 ? settingsRevSeen : undefined,
+            });
+          }
+          showSaveFailed(err);
+        }
+        if (hasPendingSettings() && !pendingImmediate && saveTimer != null) break;
+        continue;
+      }
       const outgoing = takePending();
       if (!outgoing) break;
       inflightPatches = [outgoing];
@@ -2116,6 +2159,33 @@ async function flushSettingsQueue() {
       void flushSettingsQueue();
     }
   }
+}
+
+/**
+ * Serializes `clear_custom_images` through the same single-flight queue as `commitSettings`
+ * (P2-3) and drops any earlier unsent image uploads so a queued upload can never overwrite Clear.
+ */
+function queueClearCustomImages() {
+  if (!currentSettings) return;
+  delete pendingSettings.customImageWorking;
+  delete pendingSettings.customImageSweating;
+  delete pendingSettings.customImageSleeping;
+  pendingClearCustomImages = true;
+  const next: AppSettings = { ...currentSettings, ...CLEAR_CUSTOM_IMAGES_PATCH };
+  currentSettings = next;
+  syncSettingsForm(next);
+  if (currentSnapshot) {
+    const previewSnap: DashboardSnapshot = { ...currentSnapshot, settings: next };
+    currentSnapshot = previewSnap;
+    renderPicks(previewSnap);
+    renderAccounts(previewSnap);
+  }
+  pendingImmediate = true;
+  if (saveTimer) {
+    window.clearTimeout(saveTimer);
+    saveTimer = undefined;
+  }
+  if (!saveInFlight) void flushSettingsQueue();
 }
 
 function commitSettings(patch: Partial<AppSettings>, immediate = false) {
@@ -2663,12 +2733,8 @@ handleImageUpload(fileWorking, "customImageWorking");
 handleImageUpload(fileSweating, "customImageSweating");
 handleImageUpload(fileSleeping, "customImageSleeping");
 
-btnClearCustom.addEventListener("click", async () => {
-  try {
-    renderDashboard(await invoke<DashboardSnapshot>("clear_custom_images"));
-  } catch {
-    commitSettings({ customImageWorking: null, customImageSweating: null, customImageSleeping: null }, true);
-  }
+btnClearCustom.addEventListener("click", () => {
+  queueClearCustomImages();
 });
 
 inpPetSize.addEventListener("input", () => commitSettings({ petSize: Number(inpPetSize.value) }));

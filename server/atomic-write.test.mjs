@@ -12,6 +12,7 @@ import {
   DEFAULT_RETRY_DELAYS_MS,
   isTransientFsError,
   uniqueTmpPath,
+  withFileLock,
   writeFileAtomic,
   writeFileAtomicSync,
 } from "./atomic-write.mjs";
@@ -176,15 +177,60 @@ test("beforeRename hook can abort and trigger retry (cleaning up temp on failure
   }
 });
 
-test("index.mjs persists settings through read-merge-write atomic retries and only adopts them after disk write", () => {
+test("withFileLock serializes cross-process writers, reclaims stale locks, and fails EBUSY on timeout", async () => {
+  const { dir, file, cleanup } = sandbox();
+  const lockPath = `${file}.lock`;
+  try {
+    // Active lock held by another writer -> concurrent caller waits and proceeds after release.
+    const order = [];
+    let releaseFirst;
+    const firstDone = withFileLock(lockPath, async () => {
+      order.push("first-in");
+      await new Promise((r) => { releaseFirst = r; });
+      order.push("first-out");
+    });
+    const secondDone = withFileLock(
+      lockPath,
+      async () => {
+        order.push("second-in");
+      },
+      { delays: [15, 30, 60] },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(order, ["first-in"], "second writer must wait while lockfile exists");
+    releaseFirst();
+    await Promise.all([firstDone, secondDone]);
+    assert.deepEqual(order, ["first-in", "first-out", "second-in"]);
+    assert.equal(readdirSync(dir).includes("settings.json.lock"), false, "lockfile cleaned up");
+
+    // Lock held past retry budget throws EBUSY without deleting the active holder's lockfile.
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+    await assert.rejects(
+      withFileLock(lockPath, async () => {}, { delays: [5, 5], staleMs: 60_000 }),
+      (e) => e.code === "EBUSY" && e.attempts === 3,
+    );
+    assert.equal(readdirSync(dir).includes("settings.json.lock"), true);
+
+    // Stale lockfile (older than staleMs) is reclaimed automatically.
+    let ran = false;
+    await withFileLock(lockPath, async () => { ran = true; }, { delays: [5], staleMs: 0 });
+    assert.equal(ran, true);
+    assert.equal(readdirSync(dir).includes("settings.json.lock"), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test("index.mjs persists settings through cross-process lock + read-merge-write atomic retries", () => {
   const src = readFileSync(new URL("./index.mjs", import.meta.url), "utf8");
   const at = src.indexOf("async function updateSettingsAtomically(");
   assert.ok(at > 0, "updateSettingsAtomically exists");
   const body = src.slice(at, src.indexOf("\n}\n", at));
+  const lock = body.indexOf("withFileLock(SETTINGS_LOCK_PATH");
   const read = body.indexOf("readSettingsForWrite()");
   const write = body.indexOf("await writeFileAtomic(");
   const adopt = body.indexOf("state.settings = ");
-  assert.ok(read > 0 && write > read && adopt > write, "re-reads disk, writes atomically, then adopts state.settings");
+  assert.ok(lock > 0 && read > lock && write > read && adopt > write, "locks cross-process, re-reads disk, writes atomically, then adopts state.settings");
   assert.ok(body.includes("beforeRename:"), "verifies disk did not change before rename");
   assert.ok(body.includes("code: locked ? 503 : 500"), "locked file -> 503, other failures -> 500");
   // No path may still write settings.json through the old shared `.tmp` helper.

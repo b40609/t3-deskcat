@@ -17,6 +17,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
@@ -285,6 +286,27 @@ try {
     "P2-3 未刷新前的外部寫入不被 update_settings 蓋回舊值",
     afterDirectExt.status === 200 && diskAfterDirect.accountSort === "smart" && diskAfterDirect.language === "zh-TW",
     `status=${afterDirectExt.status} accountSort=${diskAfterDirect.accountSort} language=${diskAfterDirect.language}`,
+  );
+
+  // Cross-process advisory lockfile (`settings.json.lock`, shared with Tauri): while another
+  // writer holds the lock and saves `accountSort: "soonest_reset"`, Node must wait for unlock,
+  // re-read disk, and preserve both changes without leaving a `.lock` file behind.
+  const LOCK = `${SETTINGS}.lock`;
+  writeFileSync(LOCK, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+  setTimeout(() => {
+    const latest = JSON.parse(readFileSync(SETTINGS, "utf8"));
+    writeFileSync(SETTINGS, JSON.stringify({ ...latest, accountSort: "soonest_reset" }, null, 2));
+    unlinkSync(LOCK);
+  }, 250);
+  const afterCrossLock = await invoke(LOCAL, "update_settings", { patch: { language: "ja" } });
+  const diskAfterCrossLock = JSON.parse(readFileSync(SETTINGS, "utf8"));
+  check(
+    "P2-3 跨程序鎖檔 settings.json.lock 釋放後讀寫合併，保留雙方變更且不殘留鎖檔",
+    afterCrossLock.status === 200 &&
+      diskAfterCrossLock.accountSort === "soonest_reset" &&
+      diskAfterCrossLock.language === "ja" &&
+      !existsSync(LOCK),
+    `status=${afterCrossLock.status} accountSort=${diskAfterCrossLock.accountSort} language=${diskAfterCrossLock.language} lockExists=${existsSync(LOCK)}`,
   );
 
   const serverLog = readFileSync(log, "utf8");

@@ -31,7 +31,7 @@ import { credStamp, discoverAccounts, recentActivityTs, t3DisabledInstanceIds } 
 import { decodeInvokeCommand, validateInvokeRequest, wrapSafeRequestHandler } from "./http-guard.mjs";
 import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
 import { applySettingsPatch, DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
-import { DEFAULT_RETRY_DELAYS_MS, isTransientFsError, writeFileAtomic, writeFileAtomicSync } from "./atomic-write.mjs";
+import { DEFAULT_RETRY_DELAYS_MS, isTransientFsError, withFileLock, writeFileAtomic, writeFileAtomicSync } from "./atomic-write.mjs";
 import {
   fetchAntigravityQuota,
   fetchClaudeQuota,
@@ -80,6 +80,7 @@ const ICON_PATH = join(REPO_ROOT, "src-tauri", "icons", "touch-icon.png");
 const FALLBACK_MOBILE_HTML = join(REPO_ROOT, "src-tauri", "src", "mobile.html");
 const CONFIG_DIR = observationConfigDir();
 const SETTINGS_PATH = join(CONFIG_DIR, "settings.json");
+const SETTINGS_LOCK_PATH = `${SETTINGS_PATH}.lock`;
 const CACHE_PATH = join(CONFIG_DIR, "quota_cache.json");
 const HISTORY_PATH = join(CONFIG_DIR, "history.json");
 const NOTIFY_STATE_PATH = join(CONFIG_DIR, "notify_state.json");
@@ -284,42 +285,49 @@ async function updateSettingsAtomically(computeNext) {
   return withSettingsLock(async () => {
     const delays = DEFAULT_RETRY_DELAYS_MS;
     let attempts = 0;
-    for (;;) {
-      attempts += 1;
-      try {
-        const { settings: diskBase, raw: rawBefore } = readSettingsForWrite();
-        const next = computeNext(diskBase);
-        await writeFileAtomic(SETTINGS_PATH, JSON.stringify(next, null, 2), {
-          delays: [],
-          beforeRename: () => {
-            let currentRaw;
-            try {
-              currentRaw = readFileSync(SETTINGS_PATH, "utf8");
-            } catch (err) {
-              if (err?.code === "ENOENT") currentRaw = null;
-              else throw err;
+    try {
+      return await withFileLock(SETTINGS_LOCK_PATH, async () => {
+        for (;;) {
+          attempts += 1;
+          try {
+            const { settings: diskBase, raw: rawBefore } = readSettingsForWrite();
+            const next = computeNext(diskBase);
+            await writeFileAtomic(SETTINGS_PATH, JSON.stringify(next, null, 2), {
+              delays: [],
+              beforeRename: () => {
+                let currentRaw;
+                try {
+                  currentRaw = readFileSync(SETTINGS_PATH, "utf8");
+                } catch (err) {
+                  if (err?.code === "ENOENT") currentRaw = null;
+                  else throw err;
+                }
+                if (currentRaw !== rawBefore) {
+                  throw Object.assign(new Error("settings.json changed on disk before rename"), { code: "EAGAIN" });
+                }
+              },
+            });
+            state.settings = next;
+            state.settingsStamp = settingsFileStamp();
+            state.settingsRev += 1;
+            return next;
+          } catch (err) {
+            if (isTransientFsError(err) && attempts <= delays.length) {
+              await new Promise((r) => setTimeout(r, delays[attempts - 1]));
+              continue;
             }
-            if (currentRaw !== rawBefore) {
-              throw Object.assign(new Error("settings.json changed on disk before rename"), { code: "EAGAIN" });
-            }
-          },
-        });
-        state.settings = next;
-        state.settingsStamp = settingsFileStamp();
-        state.settingsRev += 1;
-        return next;
-      } catch (err) {
-        if (isTransientFsError(err) && attempts <= delays.length) {
-          await new Promise((r) => setTimeout(r, delays[attempts - 1]));
-          continue;
+            throw Object.assign(err, { attempts });
+          }
         }
-        const locked = isTransientFsError(err);
-        logLine(`settings write failed after ${attempts} attempt(s): ${err?.code || err?.message || err}`);
-        throw Object.assign(
-          new Error(locked ? "設定檔暫時被其他程式鎖定，這次變更沒有存檔，請稍後再試" : "設定寫入失敗，這次變更沒有存檔"),
-          { code: locked ? 503 : 500 },
-        );
-      }
+      });
+    } catch (err) {
+      const locked = isTransientFsError(err);
+      const totalAttempts = err?.attempts ?? Math.max(1, attempts);
+      logLine(`settings write failed after ${totalAttempts} attempt(s): ${err?.code || err?.message || err}`);
+      throw Object.assign(
+        new Error(locked ? "設定檔暫時被其他程式鎖定，這次變更沒有存檔，請稍後再試" : "設定寫入失敗，這次變更沒有存檔"),
+        { code: locked ? 503 : 500 },
+      );
     }
   });
 }

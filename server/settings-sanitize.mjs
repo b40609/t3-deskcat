@@ -195,7 +195,8 @@ export function sanitizeAccountPrefs(val, fallback = {}) {
     if (BANNED_PROTO_KEYS.has(id) || !id.trim() || !isPlainObject(pref)) continue;
     const clean = {};
     if (typeof pref.alias === "string") {
-      const trimmed = pref.alias.trim().slice(0, 40);
+      // Truncate by Unicode scalar values to match Rust `.trim().chars().take(40)` (P2-6).
+      const trimmed = Array.from(pref.alias.trim()).slice(0, 40).join("");
       if (trimmed) clean.alias = trimmed;
     }
     if (pref.hidden === true) clean.hidden = true;

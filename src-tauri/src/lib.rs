@@ -491,6 +491,14 @@ fn apply_settings_update(
     let mut updated_snapshot;
     {
         let mut guard = state.0.lock().map_err(|_| "State poisoned".to_string())?;
+        // Hold the shared cross-process lockfile (`settings.json.lock`) across read-merge-save so
+        // Tauri and the Node web server never interleave and clobber each other's writes (P2-3).
+        let _file_lock = settings::acquire_settings_lock()?;
+        if let Some(disk) = settings::load_settings_if_exists() {
+            for (k, v) in disk.extra {
+                guard.settings.extra.insert(k, v);
+            }
+        }
         old_startup = guard.settings.launch_at_startup;
         old_hotkey = guard.settings.hotkey.clone();
         old_drawer_hotkey = guard.settings.drawer_hotkey.clone();
@@ -522,7 +530,7 @@ fn apply_settings_update(
             clean.custom_image_sleeping = guard.settings.custom_image_sleeping.clone();
         }
 
-        settings::save_settings(&clean)?;
+        settings::save_settings_unlocked(&clean)?;
         guard.settings = clean.clone();
         usage_stats::set_price_overrides(&clean.model_prices);
         lang_changed = i18n::set_lang(&clean.language);

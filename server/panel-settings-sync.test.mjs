@@ -183,3 +183,96 @@ test("older poll snapshot never clobbers a newer server rev, while newer remote 
   assert.equal(state.currentSettings.appearance, "dark");
   assert.equal(state.settingsRevSeen, 102);
 });
+
+test("R2-1: queued image upload never overwrites a subsequent Clear custom images click", async () => {
+  const image = "data:image/png;base64,cGljdHVyZQ==";
+  const second = panelSrc.slice(
+    panelSrc.indexOf("function handleImageUpload("),
+    panelSrc.indexOf("inpPetSize.addEventListener("),
+  );
+  const fullJs = ts.transpileModule(panelSrc.slice(startIdx, endIdx) + "\n" + second, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+  const init = {
+    workingThreshold: 50,
+    sleepingThreshold: 20,
+    appearance: "system",
+    customImageWorking: null,
+    customImageSweating: null,
+    customImageSleeping: null,
+  };
+  const sink = () => ({ files: [{}], value: "", addEventListener(_, fn) { this.listener = fn; } });
+
+  async function runSequence(mode) {
+    let disk = { ...init };
+    let rev = 0;
+    let release;
+    const order = [];
+    const snapshot = () => ({ settings: { ...disk }, settingsRev: ++rev });
+    const s = {
+      currentSettings: { ...init },
+      serverSettings: { ...init },
+      currentSnapshot: { settings: { ...init }, settingsRev: 0 },
+      settingsRevSeen: 0,
+      pendingSettings: {},
+      pendingPrefs: {},
+      inflightPatches: [],
+      window: { setTimeout, clearTimeout },
+      syncSettingsForm() {},
+      renderPicks() {},
+      renderAccounts() {},
+      fileWorking: sink(),
+      fileSweating: sink(),
+      fileSleeping: sink(),
+      btnClearCustom: sink(),
+      FileReader: class {
+        readAsDataURL() {
+          this.result = image;
+          this.onload();
+        }
+      },
+      renderDashboard(response) {
+        s.currentSnapshot = s.withSyncedSettings(response);
+        s.currentSettings = s.currentSnapshot.settings;
+      },
+      async saveSettings(patch) {
+        order.push(Object.keys(patch)[0]);
+        disk = { ...disk, ...patch };
+        const response = snapshot();
+        if (order.length === 1) await new Promise((resolve) => { release = resolve; });
+        return response;
+      },
+      async invoke(cmd) {
+        assert.equal(cmd, "clear_custom_images");
+        order.push("clear");
+        disk = { ...disk, customImageWorking: null, customImageSweating: null, customImageSleeping: null };
+        return snapshot();
+      },
+    };
+    vm.runInNewContext(fullJs, s);
+    s.showSaveFailed = () => {};
+    s.commitSettings({ appearance: "dark" }, true);
+    if (mode === "upload-then-clear") {
+      s.fileWorking.listener();
+      await s.btnClearCustom.listener();
+    } else {
+      await s.btnClearCustom.listener();
+      s.fileWorking.listener();
+    }
+    release();
+    await tick();
+    await tick();
+    return { order, disk: disk.customImageWorking, panel: s.currentSettings.customImageWorking };
+  }
+
+  const cleared = await runSequence("upload-then-clear");
+  assert.deepEqual(cleared.order, ["appearance", "clear"]);
+  assert.equal(cleared.disk, null, "Clear was the last operation and must win");
+  assert.equal(cleared.panel, null);
+
+  const reuploaded = await runSequence("clear-then-upload");
+  assert.deepEqual(reuploaded.order, ["appearance", "clear", "customImageWorking"]);
+  assert.equal(reuploaded.disk, image, "upload after Clear must run after Clear");
+  assert.equal(reuploaded.panel, image);
+});

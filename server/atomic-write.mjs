@@ -14,6 +14,7 @@ import {
   mkdirSync,
   openSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -22,8 +23,10 @@ import { dirname } from "node:path";
 export const TRANSIENT_FS_CODES = Object.freeze(new Set(["EPERM", "EBUSY", "EACCES", "EAGAIN"]));
 /** ~1.3 s worst case before giving up (AV scans normally release within a few hundred ms). */
 export const DEFAULT_RETRY_DELAYS_MS = Object.freeze([20, 40, 80, 160, 320, 640]);
+/** Lockfiles older than this are treated as stale (left behind by a crashed writer). */
+export const DEFAULT_STALE_LOCK_MS = 10_000;
 
-const realFs = { closeSync, fsyncSync, mkdirSync, openSync, renameSync, unlinkSync, writeSync };
+const realFs = { closeSync, fsyncSync, mkdirSync, openSync, renameSync, statSync, unlinkSync, writeSync };
 
 export function isTransientFsError(err) {
   return Boolean(err && TRANSIENT_FS_CODES.has(err.code));
@@ -88,6 +91,59 @@ export async function writeFileAtomic(
   } catch (err) {
     cleanup(fs, tmp);
     throw err;
+  }
+}
+
+/**
+ * Cross-process advisory lockfile (`O_CREAT | O_EXCL` / `"wx"`), shared by Node and Rust Tauri so
+ * concurrent settings writers never interleave read-merge-write and overwrite each other (P2-3).
+ * Retries bounded delays when held, reclaims locks older than `staleMs`, and always unlinks on exit.
+ */
+export async function withFileLock(
+  lockPath,
+  fn,
+  { delays = DEFAULT_RETRY_DELAYS_MS, staleMs = DEFAULT_STALE_LOCK_MS, fs = realFs, sleep = sleepAsync, now = Date.now } = {},
+) {
+  fs.mkdirSync(dirname(lockPath), { recursive: true });
+  let attempts = 0;
+  let acquired = false;
+  for (;;) {
+    attempts += 1;
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        const body = Buffer.from(JSON.stringify({ pid: process.pid, ts: now() }), "utf8");
+        fs.writeSync(fd, body, 0, body.length);
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code === "EEXIST") {
+        let reclaimed = false;
+        try {
+          const st = fs.statSync(lockPath);
+          if (now() - st.mtimeMs >= staleMs) {
+            fs.unlinkSync(lockPath);
+            reclaimed = true;
+          }
+        } catch {}
+        if (reclaimed) continue;
+        if (attempts > delays.length) {
+          throw Object.assign(new Error(`lock busy: ${lockPath}`), { code: "EBUSY", attempts });
+        }
+        await sleep(delays[attempts - 1]);
+        continue;
+      }
+      if (!isTransientFsError(err) || attempts > delays.length) throw Object.assign(err, { attempts });
+      await sleep(delays[attempts - 1]);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    if (acquired) cleanup(fs, lockPath);
   }
 }
 

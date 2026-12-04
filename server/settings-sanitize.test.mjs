@@ -240,3 +240,26 @@ test("P2-3: remote patch cannot touch desktop-only keys, drops junk, rejects non
   assert.deepEqual(noop.changedKeys, []);
   assert.equal(noop.settings.hotkey, "Ctrl+Alt+Q");
 });
+
+test("R2-3 / P2-6: Unicode alias truncation counts scalar values (matches Rust .chars().take(40))", async () => {
+  const { prepareRankableAccounts, selectRankedPicks } = await import("../shared/ranking.mjs");
+  const prefix = "\u{1F431}".repeat(20); // 20 scalar values, 40 UTF-16 code units
+  const prefs = { a: { alias: `${prefix}z` }, b: { alias: `${prefix}a` }, long: { alias: "\u{1F431}".repeat(45) } };
+  const cleaned = sanitizeSettings({ ...DEFAULT_SETTINGS, accountPrefs: prefs }).settings;
+  assert.equal(Array.from(cleaned.accountPrefs.a.alias).length, 21);
+  assert.equal(Array.from(cleaned.accountPrefs.b.alias).length, 21);
+  assert.equal(Array.from(cleaned.accountPrefs.long.alias).length, 40, "45 emoji truncated cleanly to 40 scalar values");
+
+  const accounts = ["a", "b"].map((id) => ({
+    id,
+    name: id,
+    provider: "codex",
+    status: "ok",
+    effectiveRemaining: 90,
+    primaryWindows: [{ label: "5h", remainingPercent: 90 }],
+    extraWindows: [],
+  }));
+  const cfg = { strategy: "most_left", scope: "global", count: 1 };
+  const nodePick = selectRankedPicks(prepareRankableAccounts(accounts, cleaned), {}, cfg, 1000)[0].acc.id;
+  assert.equal(nodePick, "b", "preserved trailing 'a' beats 'z' identically to Rust");
+});

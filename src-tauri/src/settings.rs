@@ -1,39 +1,161 @@
 use crate::models::{AccountPref, AppSettings};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const RETRY_DELAYS_MS: &[u64] = &[20, 40, 80, 160, 320, 640];
+const STALE_LOCK_MS: u64 = 10_000;
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub fn config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("t3-deskcat").join("settings.json"))
 }
 
-pub fn load_settings() -> AppSettings {
-    let Some(path) = config_path() else {
-        return AppSettings::default();
-    };
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return AppSettings::default();
-    };
-    let mut parsed: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
-    sanitize(&mut parsed);
-    parsed
+pub fn lock_path_for(settings_path: &Path) -> PathBuf {
+    let mut os = settings_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
 }
 
-pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
+/// Cross-process advisory lockfile guard (`settings.json.lock`), shared with Node `withFileLock`
+/// so Node and Tauri never interleave read-merge-write on the shared `settings.json` (P2-3).
+pub struct SettingsFileLock {
+    path: PathBuf,
+}
+
+impl Drop for SettingsFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn is_transient_io_err(err: &std::io::Error) -> bool {
+    if matches!(err.kind(), ErrorKind::PermissionDenied | ErrorKind::WouldBlock | ErrorKind::Interrupted) {
+        return true;
+    }
+    // Windows ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+pub fn acquire_file_lock_at(
+    lock_path: &Path,
+    delays_ms: &[u64],
+    stale_ms: u64,
+) -> Result<SettingsFileLock, String> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Failed to create settings directory: {err}"))?;
+    }
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        match OpenOptions::new().write(true).create_new(true).open(lock_path) {
+            Ok(mut f) => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let _ = write!(f, r#"{{"pid":{},"ts":{}}}"#, std::process::id(), ts);
+                return Ok(SettingsFileLock { path: lock_path.to_path_buf() });
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                let mut reclaimed = false;
+                if let Ok(meta) = fs::metadata(lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if let Ok(age) = SystemTime::now().duration_since(modified) {
+                            if age >= Duration::from_millis(stale_ms) {
+                                let _ = fs::remove_file(lock_path);
+                                reclaimed = true;
+                            }
+                        }
+                    }
+                }
+                if reclaimed {
+                    continue;
+                }
+                if attempts > delays_ms.len() {
+                    return Err(format!("settings.json is temporarily locked ({})", lock_path.display()));
+                }
+                std::thread::sleep(Duration::from_millis(delays_ms[attempts - 1]));
+            }
+            Err(err) if is_transient_io_err(&err) && attempts <= delays_ms.len() => {
+                std::thread::sleep(Duration::from_millis(delays_ms[attempts - 1]));
+            }
+            Err(err) => return Err(format!("Failed to acquire settings lock: {err}")),
+        }
+    }
+}
+
+pub fn acquire_settings_lock() -> Result<SettingsFileLock, String> {
+    let path = config_path().ok_or_else(|| "Unable to resolve config directory".to_string())?;
+    acquire_file_lock_at(&lock_path_for(&path), RETRY_DELAYS_MS, STALE_LOCK_MS)
+}
+
+pub fn load_settings_from(path: &Path) -> Option<AppSettings> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut parsed: AppSettings = serde_json::from_str(&raw).ok()?;
+    sanitize(&mut parsed);
+    Some(parsed)
+}
+
+pub fn load_settings_if_exists() -> Option<AppSettings> {
+    let path = config_path()?;
+    load_settings_from(&path)
+}
+
+pub fn load_settings() -> AppSettings {
+    load_settings_if_exists().unwrap_or_default()
+}
+
+pub fn save_settings_to_unlocked(path: &Path, settings: &AppSettings) -> Result<(), String> {
     let mut clean = settings.clone();
     sanitize(&mut clean);
 
-    let path = config_path().ok_or_else(|| "Unable to resolve config directory".to_string())?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("Failed to create settings directory: {err}"))?;
     }
     let body = serde_json::to_string_pretty(&clean)
         .map_err(|err| format!("Failed to serialize settings: {err}"))?;
-    // Write to a temp file then rename, so a crash or shutdown mid-write cannot
-    // leave a truncated settings.json (which would silently reset everything).
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, body).map_err(|err| format!("Failed to write settings: {err}"))?;
-    fs::rename(&tmp, &path).map_err(|err| format!("Failed to replace settings: {err}"))
+    // Unique temp path per write + fsync + bounded retry on transient Windows locks, never leaving strays.
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_os);
+
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, path)
+        })();
+        match write_res {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_io_err(&err) && attempts <= RETRY_DELAYS_MS.len() => {
+                std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempts - 1]));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Failed to replace settings: {err}"));
+            }
+        }
+    }
+}
+
+pub fn save_settings_unlocked(settings: &AppSettings) -> Result<(), String> {
+    let path = config_path().ok_or_else(|| "Unable to resolve config directory".to_string())?;
+    save_settings_to_unlocked(&path, settings)
+}
+
+pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
+    let _lock = acquire_settings_lock()?;
+    save_settings_unlocked(settings)
 }
 
 pub fn sanitize(s: &mut AppSettings) {
@@ -422,5 +544,48 @@ mod tests {
         assert_eq!(next.mobile_port, 8765);
         assert_eq!(next.extra, cur.extra);
         assert_eq!(next.language, "ja", "phone-editable keys still apply");
+    }
+
+    #[test]
+    fn cross_process_lockfile_blocks_concurrent_writer_and_reclaims_stale_locks() {
+        let dir = std::env::temp_dir().join(format!(
+            "deskcat-settings-lock-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        let lock_path = lock_path_for(&settings_path);
+        assert!(
+            lock_path.file_name().unwrap().to_str().unwrap() == "settings.json.lock",
+            "must match Node's settings.json.lock"
+        );
+
+        // Fresh lock held by another writer blocks a second acquire until timeout.
+        {
+            let _held = acquire_file_lock_at(&lock_path, &[5, 10], 10_000).unwrap();
+            assert!(lock_path.exists());
+            let busy = acquire_file_lock_at(&lock_path, &[5, 10], 10_000);
+            assert!(busy.is_err(), "active lock must block concurrent writer");
+        }
+        assert!(!lock_path.exists(), "Drop must remove lockfile");
+
+        // Stale lockfile (stale_ms = 0) is reclaimed automatically and save leaves zero stray tmp files.
+        fs::write(&lock_path, r#"{"pid":999999,"ts":0}"#).unwrap();
+        {
+            let _reclaimed = acquire_file_lock_at(&lock_path, &[5], 0).unwrap();
+            let s = AppSettings { language: "en".into(), ..Default::default() };
+            save_settings_to_unlocked(&settings_path, &s).unwrap();
+        }
+        assert!(!lock_path.exists());
+        let loaded = load_settings_from(&settings_path).unwrap();
+        assert_eq!(loaded.language, "en");
+        let strays: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(strays.is_empty(), "no stray .tmp files left behind");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
