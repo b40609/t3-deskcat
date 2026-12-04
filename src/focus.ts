@@ -1,8 +1,10 @@
 import {
+  accountDisplayName,
   describePick,
   formatReason,
   LOCAL_ONLY_REASON,
   normalizeStrategy as normalizeSharedStrategy,
+  prepareRankableAccounts,
   selectHudPicks,
   type PickDescription,
   type RankedEntry,
@@ -67,7 +69,7 @@ export function elapsedShare(w: QuotaWindow): number | null {
 }
 
 export function displayName(acc: AccountQuota, s: AppSettings): string {
-  return s.accountPrefs?.[acc.id]?.alias?.trim() || acc.name;
+  return accountDisplayName(acc, s.accountPrefs);
 }
 
 export function providerShort(p: ProviderKind): string {
@@ -144,7 +146,7 @@ function makeHudItem(
 export function selectHudItems(snap: DashboardSnapshot | null, activeId: string | null): HudItem[] {
   if (!snap) return [];
   const s = snap.settings;
-  const visible = snap.accounts.filter((a) => !s.accountPrefs?.[a.id]?.hidden);
+  const visible = prepareRankableAccounts(snap.accounts, s);
   if (visible.length === 0) return [];
   const nowSec = Math.floor(Date.now() / 1000);
   const entries = selectHudPicks(

@@ -1,4 +1,4 @@
-import type { AccountQuota, Forecast, ProviderKind, QuotaWindow, RankStrategy } from "../src/types";
+import type { AccountPref, AccountQuota, AppSettings, Forecast, ProviderKind, QuotaWindow, RankStrategy } from "../src/types";
 
 export type PickKind = "live" | "good" | "waste" | "risk" | "reset" | "pin" | "local";
 
@@ -41,6 +41,11 @@ export const PROVIDER_ORDER: readonly ProviderKind[];
 export const LOCAL_ONLY_TAG: string;
 export const LOCAL_ONLY_REASON: string;
 
+export function accountDisplayName(acc: AccountQuota, accountPrefs?: Record<string, AccountPref>): string;
+export function prepareRankableAccounts(
+  accounts: readonly AccountQuota[],
+  settings?: Partial<Pick<AppSettings, "accountPrefs">>,
+): AccountQuota[];
 export function normalizeStrategy(raw: string | null | undefined): RankStrategy;
 export function windowDurationSecs(label: string): number | null;
 export function bindingWindow(acc: AccountQuota): QuotaWindow | null;

@@ -295,15 +295,15 @@ async fn remote_invoke(
         }
         "account_sources" => json(serde_json::to_value(account_sources())),
         "update_settings" => {
-            let cur = state.0.lock().map(|g| g.settings.clone()).map_err(|_| (500u16, "state".to_string()))?;
             // Preferred `{ patch }`: only the keys the phone changed (P2-3); legacy `{ newSettings }`.
-            let mut next: AppSettings = match args.get("patch").and_then(|p| p.as_object()) {
-                Some(patch) => settings::apply_patch(&cur, patch).map_err(|e| (400u16, e))?,
-                None => serde_json::from_value(args.get("newSettings").cloned().unwrap_or_default())
-                    .map_err(|e| (400u16, e.to_string()))?,
-            };
-            settings::keep_desktop_only(&mut next, &cur);
-            let snap = update_settings(app.clone(), app.state::<SharedState>(), next).map_err(|e| (400u16, e))?;
+            // The phone's change is computed from the settings read under the same lock that saves
+            // them, so a desktop save in between (e.g. ignored accounts) is never rolled back (P2-7).
+            let patch = args.get("patch").and_then(|p| p.as_object()).cloned();
+            let legacy = args.get("newSettings").cloned().unwrap_or_default();
+            let snap = apply_settings_update(&app, &app.state::<SharedState>(), |cur| {
+                remote_settings_from(cur, patch.as_ref(), legacy)
+            })
+            .map_err(|e| (400u16, e))?;
             let _ = app.emit("snapshot-updated", &snap);
             json(serde_json::to_value(snap))
         }
@@ -441,11 +441,35 @@ async fn rescan_accounts(
     Ok(run_refresh(&app, &state, RefreshReason::DiscoverOnly).await)
 }
 
+/// Phone settings write: patch (or legacy full object) applied to `cur`, desktop-only keys kept.
+fn remote_settings_from(
+    cur: &AppSettings,
+    patch: Option<&serde_json::Map<String, serde_json::Value>>,
+    legacy: serde_json::Value,
+) -> Result<AppSettings, String> {
+    let mut next: AppSettings = match patch {
+        Some(patch) => settings::apply_patch(cur, patch)?,
+        None => serde_json::from_value(legacy).map_err(|e| e.to_string())?,
+    };
+    settings::keep_desktop_only(&mut next, cur);
+    Ok(next)
+}
+
 #[tauri::command]
 fn update_settings(
     app: AppHandle,
     state: tauri::State<SharedState>,
     new_settings: AppSettings,
+) -> Result<DashboardSnapshot, String> {
+    apply_settings_update(&app, &state, move |_| Ok(new_settings))
+}
+
+/// Saves the settings `build` derives from the current ones. `build` runs while the state lock is
+/// held, so read-modify-write callers (the phone) can never base their change on a stale copy.
+fn apply_settings_update(
+    app: &AppHandle,
+    state: &SharedState,
+    build: impl FnOnce(&AppSettings) -> Result<AppSettings, String>,
 ) -> Result<DashboardSnapshot, String> {
     let old_startup;
     let new_startup;
@@ -471,7 +495,7 @@ fn update_settings(
         old_hotkey = guard.settings.hotkey.clone();
         old_drawer_hotkey = guard.settings.drawer_hotkey.clone();
         old_panel_position = guard.settings.panel_position.clone();
-        let mut clean = new_settings;
+        let mut clean = build(&guard.settings)?;
         settings::sanitize(&mut clean);
         // Keep fields this build does not model (the web edition's keys) even when the caller's
         // object omitted them, so a Tauri save never drops them from the shared file (P2-7).
@@ -4181,6 +4205,51 @@ mod live_probe_tests {
         );
         assert_eq!(total_false_stale, 0, "must never emit false stale without error");
         assert_eq!(total_429, 0, "soak test must not trigger any 429 rate limits");
+    }
+
+    #[test]
+    fn remote_settings_update_under_single_lock_preserves_desktop_ignored_accounts() {
+        let shared = Mutex::new(AppSettings {
+            ignored_accounts: vec!["c:old".into()],
+            language: "zh-TW".into(),
+            ..Default::default()
+        });
+        // Desktop writes a new ignored_accounts list before the phone enters the settings lock.
+        {
+            let mut cur = shared.lock().unwrap();
+            cur.ignored_accounts = vec!["c:desktop-hidden".into()];
+        }
+        // Phone computes its patch against the latest state inside the same lock (mirroring
+        // `remote_invoke` -> `apply_settings_update` -> `remote_settings_from`).
+        let patch = serde_json::json!({ "language": "en", "ignoredAccounts": [] });
+        {
+            let mut cur = shared.lock().unwrap();
+            let next = remote_settings_from(&cur, patch.as_object(), serde_json::Value::Null).unwrap();
+            *cur = next;
+        }
+        let final_settings = shared.lock().unwrap();
+        assert_eq!(final_settings.language, "en");
+        assert_eq!(
+            final_settings.ignored_accounts,
+            vec!["c:desktop-hidden".to_string()],
+            "phone update must never roll back a desktop ignored_accounts change"
+        );
+    }
+
+    #[test]
+    fn remote_invoke_update_settings_computes_and_saves_in_one_lock() {
+        let src = include_str!("lib.rs");
+        let start = src.find("\"update_settings\" => {").expect("remote update_settings arm");
+        let end = src[start..].find("_ => Err((403").expect("end of remote_invoke match");
+        let arm = &src[start..start + end];
+        assert!(
+            arm.contains("apply_settings_update(") && arm.contains("remote_settings_from("),
+            "remote update_settings must compute under apply_settings_update's single lock"
+        );
+        assert!(
+            !arm.contains("state.0.lock()"),
+            "remote update_settings must not pre-read settings in a separate lock before saving"
+        );
     }
 }
 

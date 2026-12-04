@@ -64,7 +64,11 @@ function cleanup(fs, tmp) {
  * Resolves only after the new content is durably renamed into place; rejects with the last
  * error otherwise (`err.attempts` = tries made). The previous file content is left untouched.
  */
-export async function writeFileAtomic(filePath, text, { delays = DEFAULT_RETRY_DELAYS_MS, fs = realFs, sleep = sleepAsync } = {}) {
+export async function writeFileAtomic(
+  filePath,
+  text,
+  { delays = DEFAULT_RETRY_DELAYS_MS, fs = realFs, sleep = sleepAsync, beforeRename = null } = {},
+) {
   fs.mkdirSync(dirname(filePath), { recursive: true });
   const tmp = uniqueTmpPath(filePath);
   let attempts = 0;
@@ -73,6 +77,7 @@ export async function writeFileAtomic(filePath, text, { delays = DEFAULT_RETRY_D
       attempts += 1;
       try {
         writeDurable(fs, tmp, text);
+        if (beforeRename) beforeRename();
         fs.renameSync(tmp, filePath);
         return { attempts };
       } catch (err) {

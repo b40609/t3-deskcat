@@ -959,8 +959,27 @@ mod tests {
         assert!(cases.len() >= 10, "fixture unexpectedly small");
         for case in cases {
             let name = case["name"].as_str().unwrap();
-            let accounts: Vec<AccountQuota> =
-                case["accounts"].as_array().unwrap().iter().map(|a| fixture_account(a, now)).collect();
+            let mut settings = crate::models::AppSettings::default();
+            if let Some(aliases) = case.get("aliases").and_then(|v| v.as_object()) {
+                for (id, alias) in aliases {
+                    if let Some(a) = alias.as_str() {
+                        settings.account_prefs.insert(
+                            id.clone(),
+                            crate::models::AccountPref { alias: Some(a.to_string()), ..Default::default() },
+                        );
+                    }
+                }
+            }
+            let accounts: Vec<AccountQuota> = case["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| {
+                    let mut acc = fixture_account(a, now);
+                    acc.name = settings.display_name(&acc);
+                    acc
+                })
+                .collect();
             let mut forecasts: HashMap<String, Forecast> = HashMap::new();
             if let Some(obj) = case.get("forecasts").and_then(|f| f.as_object()) {
                 for (id, f) in obj {

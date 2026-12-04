@@ -90,17 +90,21 @@ function lockFile(path, seconds, newContent = null) {
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      `$f=[IO.File]::Open('${path.replace(/'/g, "''")}','Open','ReadWrite','None'); ${write}[Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); Start-Sleep -Seconds ${seconds}; $f.Close(); [Console]::Out.WriteLine('UNLOCKED')`,
+      `$ErrorActionPreference='Stop'; $f=[IO.File]::Open('${path.replace(/'/g, "''")}','Open','ReadWrite','None'); try { ${write}[Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); Start-Sleep -Milliseconds ${Math.round(seconds * 1000)} } finally { $f.Close() }; [Console]::Out.WriteLine('UNLOCKED')`,
     ],
     { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
   );
   let out = "";
+  let errOut = "";
+  ps.stderr.on("data", (d) => {
+    errOut += d;
+  });
   const locked = new Promise((res, rej) => {
     ps.stdout.on("data", (d) => {
       out += d;
       if (out.includes("LOCKED")) res();
     });
-    ps.on("exit", (c) => (out.includes("LOCKED") ? null : rej(new Error(`lock helper exited ${c}`))));
+    ps.on("exit", (c) => (out.includes("LOCKED") ? null : rej(new Error(`lock helper exited ${c}: ${errOut.trim()}`))));
   });
   const done = new Promise((res) => ps.on("exit", res));
   return { locked, done };
@@ -257,6 +261,31 @@ try {
   await lock2.done;
   const after = (await invoke(LOCAL, "refresh_now")).body;
   check("P2-4 解鎖後下一次刷新讀到外部改動（language=ko，rev 遞增）", after.settings.language === "ko" && after.settingsRev > during.settingsRev, `language=${after.settings.language}`);
+
+  // External edit while temporarily locked (~450ms < retry budget): a concurrent patch on another
+  // key must retry with a fresh disk read and preserve the external edit (P2-3 / P2-4).
+  const curOnDisk = JSON.parse(readFileSync(SETTINGS, "utf8"));
+  const ext2 = { ...curOnDisk, accountSort: "remaining_desc" };
+  const lock3 = lockFile(SETTINGS, 0.45, JSON.stringify(ext2, null, 2));
+  await lock3.locked;
+  const retryMerged = await invoke(LOCAL, "update_settings", { patch: { language: "en" } });
+  await lock3.done;
+  const diskAfterTransient = JSON.parse(readFileSync(SETTINGS, "utf8"));
+  check(
+    "P2-3/P2-4 暫時鎖檔並外部修改 accountSort 後重試成功：兩邊改動都保留",
+    retryMerged.status === 200 && diskAfterTransient.language === "en" && diskAfterTransient.accountSort === "remaining_desc",
+    `status=${retryMerged.status} language=${diskAfterTransient.language} accountSort=${diskAfterTransient.accountSort}`,
+  );
+
+  // External edit without any lock before the next refresh: update_settings must still re-read disk first.
+  writeFileSync(SETTINGS, JSON.stringify({ ...diskAfterTransient, accountSort: "smart" }, null, 2));
+  const afterDirectExt = await invoke(LOCAL, "update_settings", { patch: { language: "zh-TW" } });
+  const diskAfterDirect = JSON.parse(readFileSync(SETTINGS, "utf8"));
+  check(
+    "P2-3 未刷新前的外部寫入不被 update_settings 蓋回舊值",
+    afterDirectExt.status === 200 && diskAfterDirect.accountSort === "smart" && diskAfterDirect.language === "zh-TW",
+    `status=${afterDirectExt.status} accountSort=${diskAfterDirect.accountSort} language=${diskAfterDirect.language}`,
+  );
 
   const serverLog = readFileSync(log, "utf8");
   check("P2-4 server log 記錄重試後放棄（含嘗試次數）", /settings write failed after 7 attempt\(s\): (EPERM|EBUSY|EACCES)/.test(serverLog));

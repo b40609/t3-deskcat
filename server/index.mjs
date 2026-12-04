@@ -10,7 +10,14 @@ import { dirname, extname, join, resolve } from "node:path";
 import QRCode from "qrcode";
 
 import { isUsableAccount } from "../shared/account-health.mjs";
-import { describePick, formatReason, selectHudPicks, selectRankedPicks } from "../shared/ranking.mjs";
+import {
+  accountDisplayName,
+  describePick,
+  formatReason,
+  prepareRankableAccounts,
+  selectHudPicks,
+  selectRankedPicks,
+} from "../shared/ranking.mjs";
 import {
   buildIsolatedEnv,
   clearAgyProfileLogin,
@@ -24,7 +31,7 @@ import { credStamp, discoverAccounts, recentActivityTs, t3DisabledInstanceIds } 
 import { decodeInvokeCommand, validateInvokeRequest, wrapSafeRequestHandler } from "./http-guard.mjs";
 import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
 import { applySettingsPatch, DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
-import { isTransientFsError, writeFileAtomic, writeFileAtomicSync } from "./atomic-write.mjs";
+import { DEFAULT_RETRY_DELAYS_MS, isTransientFsError, writeFileAtomic, writeFileAtomicSync } from "./atomic-write.mjs";
 import {
   fetchAntigravityQuota,
   fetchClaudeQuota,
@@ -244,25 +251,77 @@ function withSettingsLock(fn) {
 }
 
 /**
- * Durably writes `next` to settings.json and only then makes it the in-memory settings.
- * A write that still fails after bounded lock retries throws 503 (locked) / 500 (other), so the
- * API never answers 200 for a change that was not saved (P2-4).
+ * Reads settings.json for a read-modify-write cycle.
+ * Unlike `readSettings` (which falls back to memory during passive polls), transient lock errors
+ * are thrown so `updateSettingsAtomically` retries and never merges onto a stale in-memory base
+ * while another process is editing the file (P2-3 / P2-4).
  */
-async function persistSettings(next) {
+function readSettingsForWrite() {
+  let raw;
   try {
-    await writeFileAtomic(SETTINGS_PATH, JSON.stringify(next, null, 2));
+    raw = readFileSync(SETTINGS_PATH, "utf8");
   } catch (err) {
-    const locked = isTransientFsError(err);
-    logLine(`settings write failed after ${err?.attempts ?? 1} attempt(s): ${err?.code || err?.message || err}`);
-    throw Object.assign(
-      new Error(locked ? "設定檔暫時被其他程式鎖定，這次變更沒有存檔，請稍後再試" : "設定寫入失敗，這次變更沒有存檔"),
-      { code: locked ? 503 : 500 },
-    );
+    if (err?.code === "ENOENT") return { settings: { ...DEFAULT_SETTINGS }, raw: null };
+    throw err;
   }
-  state.settings = next;
-  state.settingsStamp = settingsFileStamp();
-  state.settingsRev += 1;
-  return next;
+  try {
+    const { settings } = sanitizeSettings(JSON.parse(raw), DEFAULT_SETTINGS);
+    return { settings, raw };
+  } catch (err) {
+    logLine(`settings.json unparsable before write (${err?.message || err}); using in-memory settings`);
+    return { settings: state.settings, raw };
+  }
+}
+
+/**
+ * Serialized read-merge-write for settings.json (P2-3 / P2-4).
+ * Every attempt re-reads the current file from disk, computes the next settings from that fresh
+ * base, and verifies the disk content has not changed before atomically renaming into place.
+ * On transient lock errors (or concurrent external edits), retries with fresh reads up to the
+ * bounded delay budget; throws 503 (locked) / 500 (other) without mutating memory on failure.
+ */
+async function updateSettingsAtomically(computeNext) {
+  return withSettingsLock(async () => {
+    const delays = DEFAULT_RETRY_DELAYS_MS;
+    let attempts = 0;
+    for (;;) {
+      attempts += 1;
+      try {
+        const { settings: diskBase, raw: rawBefore } = readSettingsForWrite();
+        const next = computeNext(diskBase);
+        await writeFileAtomic(SETTINGS_PATH, JSON.stringify(next, null, 2), {
+          delays: [],
+          beforeRename: () => {
+            let currentRaw;
+            try {
+              currentRaw = readFileSync(SETTINGS_PATH, "utf8");
+            } catch (err) {
+              if (err?.code === "ENOENT") currentRaw = null;
+              else throw err;
+            }
+            if (currentRaw !== rawBefore) {
+              throw Object.assign(new Error("settings.json changed on disk before rename"), { code: "EAGAIN" });
+            }
+          },
+        });
+        state.settings = next;
+        state.settingsStamp = settingsFileStamp();
+        state.settingsRev += 1;
+        return next;
+      } catch (err) {
+        if (isTransientFsError(err) && attempts <= delays.length) {
+          await new Promise((r) => setTimeout(r, delays[attempts - 1]));
+          continue;
+        }
+        const locked = isTransientFsError(err);
+        logLine(`settings write failed after ${attempts} attempt(s): ${err?.code || err?.message || err}`);
+        throw Object.assign(
+          new Error(locked ? "設定檔暫時被其他程式鎖定，這次變更沒有存檔，請稍後再試" : "設定寫入失敗，這次變更沒有存檔"),
+          { code: locked ? 503 : 500 },
+        );
+      }
+    }
+  });
 }
 
 function isHidden(settings, id) {
@@ -270,8 +329,7 @@ function isHidden(settings, id) {
 }
 
 function displayName(settings, acc) {
-  const alias = settings?.accountPrefs?.[acc.id]?.alias;
-  return typeof alias === "string" && alias.trim() ? alias.trim() : acc.name;
+  return accountDisplayName(acc, settings?.accountPrefs);
 }
 
 // ============================================================================
@@ -612,7 +670,7 @@ function toSmartPick(settings, entry, forecasts, now) {
 }
 
 function rankableAccounts(accounts, settings) {
-  return accounts.filter((a) => !a.t3Disabled && !isHidden(settings, a.id));
+  return prepareRankableAccounts(accounts, settings);
 }
 
 function detectActiveAccountId(discovered, now) {
@@ -1835,7 +1893,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
   if (cmd === "set_panel_pinned") {
     requireLoopback();
     const pinned = Boolean(args?.pinned);
-    await withSettingsLock(() => persistSettings({ ...state.settings, panelPinned: pinned }));
+    await updateSettingsAtomically((cur) => ({ ...cur, panelPinned: pinned }));
     if (state.snapshot) state.snapshot = buildSnapshot(state.snapshot.accounts, nowSec());
     return null;
   }
@@ -1845,8 +1903,8 @@ async function handleInvoke(cmd, args, ctx = {}) {
   }
   if (cmd === "clear_custom_images") {
     requireLoopback();
-    await withSettingsLock(() => persistSettings({
-      ...state.settings,
+    await updateSettingsAtomically((cur) => ({
+      ...cur,
       customImageWorking: null,
       customImageSweating: null,
       customImageSleeping: null,
@@ -1989,18 +2047,17 @@ async function handleInvoke(cmd, args, ctx = {}) {
     if (!isPlainObject(patch) && !isPlainObject(next)) {
       throw Object.assign(new Error("missing or invalid patch / newSettings"), { code: 400 });
     }
-    let prevAutostart, prevMobile, prevPort, prevAgyRefreshSecs, prevIgnored, merged;
-    await withSettingsLock(async () => {
+    let prevAutostart, prevMobile, prevPort, prevAgyRefreshSecs, prevIgnored;
+    const merged = await updateSettingsAtomically((diskBase) => {
       prevAutostart = Boolean(state.settings.launchAtStartup);
       prevMobile = state.settings.mobileEnabled !== false;
       prevPort = validPort(state.settings.mobilePort, currentPort);
       prevAgyRefreshSecs = normalizeAgyActiveRefreshSecs(state.settings.agyActiveRefreshSecs);
       prevIgnored = new Set(Array.isArray(state.settings.ignoredAccounts) ? state.settings.ignoredAccounts : []);
-      merged = isPlainObject(patch)
-        ? applySettingsPatch(state.settings, patch, { isLoopback, defaultPort: prevPort }).settings
-        : mergeSettingsUpdate(state.settings, next, { isLoopback, defaultPort: prevPort });
-      // Write first; memory (and every API answer) only reflects what is actually on disk (P2-4).
-      await persistSettings(merged);
+      const basePort = validPort(diskBase.mobilePort, currentPort);
+      return isPlainObject(patch)
+        ? applySettingsPatch(diskBase, patch, { isLoopback, defaultPort: basePort }).settings
+        : mergeSettingsUpdate(diskBase, next, { isLoopback, defaultPort: basePort });
     });
     setPriceOverrides(merged.modelPrices);
     if (isLoopback) {

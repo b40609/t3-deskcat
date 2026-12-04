@@ -143,20 +143,55 @@ test("sync variant: short bounded retry, then throws and cleans up", () => {
   }
 });
 
-test("index.mjs persists settings through the atomic writer and only adopts them after the disk write", () => {
+test("beforeRename hook can abort and trigger retry (cleaning up temp on failure)", async () => {
+  const { dir, file, cleanup } = sandbox();
+  try {
+    let checks = 0;
+    const out = await writeFileAtomic(file, '{"v":"merged"}', {
+      sleep: noSleep,
+      beforeRename() {
+        checks += 1;
+        if (checks === 1) throw Object.assign(new Error("stale"), { code: "EAGAIN" });
+      },
+    });
+    assert.equal(checks, 2);
+    assert.equal(out.attempts, 2);
+    assert.equal(readFileSync(file, "utf8"), '{"v":"merged"}');
+    assert.deepEqual(strays(dir), []);
+
+    // With delays: [] (single-attempt mode used by updateSettingsAtomically), beforeRename throws immediately and cleans up.
+    await assert.rejects(
+      writeFileAtomic(file, '{"v":"never"}', {
+        delays: [],
+        beforeRename() {
+          throw Object.assign(new Error("concurrent edit"), { code: "EAGAIN" });
+        },
+      }),
+      (e) => e.code === "EAGAIN" && e.attempts === 1,
+    );
+    assert.equal(readFileSync(file, "utf8"), '{"v":"merged"}');
+    assert.deepEqual(strays(dir), []);
+  } finally {
+    cleanup();
+  }
+});
+
+test("index.mjs persists settings through read-merge-write atomic retries and only adopts them after disk write", () => {
   const src = readFileSync(new URL("./index.mjs", import.meta.url), "utf8");
-  const at = src.indexOf("async function persistSettings(");
-  assert.ok(at > 0, "persistSettings exists");
+  const at = src.indexOf("async function updateSettingsAtomically(");
+  assert.ok(at > 0, "updateSettingsAtomically exists");
   const body = src.slice(at, src.indexOf("\n}\n", at));
+  const read = body.indexOf("readSettingsForWrite()");
   const write = body.indexOf("await writeFileAtomic(");
   const adopt = body.indexOf("state.settings = ");
-  assert.ok(write > 0 && adopt > write, "state.settings is assigned only after the awaited write");
+  assert.ok(read > 0 && write > read && adopt > write, "re-reads disk, writes atomically, then adopts state.settings");
+  assert.ok(body.includes("beforeRename:"), "verifies disk did not change before rename");
   assert.ok(body.includes("code: locked ? 503 : 500"), "locked file -> 503, other failures -> 500");
   // No path may still write settings.json through the old shared `.tmp` helper.
   assert.doesNotMatch(src, /`\$\{[a-zA-Z]+\}\.tmp`/);
   for (const cmd of ["update_settings", "set_panel_pinned", "clear_custom_images"]) {
     const c = src.indexOf(`cmd === "${cmd}"`);
     assert.ok(c > 0, `${cmd} wired`);
-    assert.match(src.slice(c, c + 1600), /withSettingsLock\(/, `${cmd} serialises through the settings lock`);
+    assert.match(src.slice(c, c + 1600), /updateSettingsAtomically\(/, `${cmd} runs serialized read-merge-write`);
   }
 });

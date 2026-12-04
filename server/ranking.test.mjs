@@ -17,6 +17,7 @@ const {
   formatCountdown,
   formatReason,
   normalizeStrategy,
+  prepareRankableAccounts,
   selectHudPicks,
   selectRankedPicks,
 } = ranking;
@@ -50,6 +51,10 @@ function expandCase(c) {
   for (const [id, f] of Object.entries(c.forecasts ?? {})) {
     forecasts[id] = { label: f.label, exhaustAt: NOW + f.exhaustIn, resetAt: null, ratePerHour: 10 };
   }
+  const accountPrefs = {};
+  for (const [id, alias] of Object.entries(c.aliases ?? {})) {
+    accountPrefs[id] = { alias };
+  }
   const cfg = {
     strategy: c.cfg.strategy,
     scope: c.cfg.scope ?? "global",
@@ -59,7 +64,7 @@ function expandCase(c) {
     pinnedIds: c.cfg.pinnedIds ?? [],
     providerFilter: c.cfg.providerFilter ?? "all",
   };
-  return { accounts: c.accounts.map(expandAccount), forecasts, cfg };
+  return { accounts: c.accounts.map(expandAccount), accountPrefs, forecasts, cfg };
 }
 
 // ---------------------------------------------------------------- src/focus.ts in a VM
@@ -103,17 +108,19 @@ const focus = loadFocus();
 
 for (const c of FIXTURE.cases) {
   test(`fixture picks: ${c.name}`, () => {
-    const { accounts, forecasts, cfg } = expandCase(c);
-    const entries = selectRankedPicks(accounts, forecasts, cfg, NOW);
+    const { accounts, accountPrefs, forecasts, cfg } = expandCase(c);
+    const prepared = prepareRankableAccounts(accounts, { accountPrefs });
+    const entries = selectRankedPicks(prepared, forecasts, cfg, NOW);
     const got = entries.map((e) => [e.acc.id, describePick(e.acc, e.strategy, e.isActive, forecasts, NOW).tag]);
     assert.deepEqual(got, c.picks);
   });
 
   if (!c.hud) continue;
   test(`fixture HUD (shared + src/focus.ts): ${c.name}`, () => {
-    const { accounts, forecasts, cfg } = expandCase(c);
+    const { accounts, accountPrefs, forecasts, cfg } = expandCase(c);
+    const prepared = prepareRankableAccounts(accounts, { accountPrefs });
     const hudCfg = { ...cfg, count: c.hudCount ?? cfg.count };
-    const shared = selectHudPicks(accounts, forecasts, hudCfg, NOW).map((e) => [
+    const shared = selectHudPicks(prepared, forecasts, hudCfg, NOW).map((e) => [
       e.acc.id,
       describePick(e.acc, e.strategy, e.isActive, forecasts, NOW).tag,
     ]);
@@ -123,7 +130,7 @@ for (const c of FIXTURE.cases) {
       accounts,
       forecasts,
       settings: {
-        accountPrefs: {},
+        accountPrefs,
         hudStrategy: hudCfg.strategy,
         hudScope: hudCfg.scope,
         hudCount: hudCfg.count,

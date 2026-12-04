@@ -2064,6 +2064,60 @@ function showSaveFailed(err: unknown) {
 }
 
 let saveTimer: number | undefined;
+let saveInFlight = false;
+let pendingImmediate = false;
+
+/**
+ * Sends queued settings patches one at a time (single-flight coalescing, P2-3).
+ * Keeping at most one write in flight guarantees the server applies a window's edits in intent
+ * order (never letting an older request overwrite a newer one) and ensures a newer response is
+ * never overlaid by an older in-flight patch.
+ */
+async function flushSettingsQueue() {
+  if (saveInFlight) return;
+  saveInFlight = true;
+  try {
+    while (hasPendingSettings() && currentSettings) {
+      if (saveTimer) {
+        window.clearTimeout(saveTimer);
+        saveTimer = undefined;
+      }
+      pendingImmediate = false;
+      const outgoing = takePending();
+      if (!outgoing) break;
+      inflightPatches = [outgoing];
+      const fullPayload = applyLocalPatch(serverSettings ?? currentSettings, outgoing);
+      try {
+        const updated = await saveSettings<DashboardSnapshot>(
+          outgoing,
+          fullPayload as unknown as Record<string, unknown>,
+        );
+        inflightPatches = [];
+        if (updated) renderDashboard(updated);
+      } catch (err) {
+        inflightPatches = [];
+        // Nothing was saved: drop this failed edit and show the server's settings
+        // (with any newer queued edits still layered on top via withSyncedSettings).
+        if (currentSnapshot && serverSettings) {
+          renderDashboard({
+            ...currentSnapshot,
+            settings: serverSettings,
+            settingsRev: settingsRevSeen >= 0 ? settingsRevSeen : undefined,
+          });
+        }
+        showSaveFailed(err);
+      }
+      // If more debounced edits arrived mid-flight without an immediate request, wait for their timer.
+      if (hasPendingSettings() && !pendingImmediate && saveTimer != null) break;
+    }
+  } finally {
+    saveInFlight = false;
+    if (hasPendingSettings() && (pendingImmediate || saveTimer == null)) {
+      void flushSettingsQueue();
+    }
+  }
+}
+
 function commitSettings(patch: Partial<AppSettings>, immediate = false) {
   if (!currentSettings) return;
   const prev = currentSettings;
@@ -2083,30 +2137,20 @@ function commitSettings(patch: Partial<AppSettings>, immediate = false) {
     renderAccounts(previewSnap);
   }
 
-  const send = async () => {
-    const outgoing = takePending();
-    if (!outgoing || !currentSettings) return;
-    inflightPatches.push(outgoing);
-    const done = () => {
-      inflightPatches = inflightPatches.filter((p) => p !== outgoing);
-    };
-    try {
-      const updated = await saveSettings<DashboardSnapshot>(outgoing, currentSettings as unknown as Record<string, unknown>);
-      done();
-      if (updated) renderDashboard(updated);
-    } catch (err) {
-      done();
-      // Nothing was saved: drop the optimistic edit and show the server's settings again.
-      if (currentSnapshot && serverSettings) {
-        renderDashboard({ ...currentSnapshot, settings: serverSettings, settingsRev: settingsRevSeen });
-      }
-      showSaveFailed(err);
+  if (immediate) {
+    pendingImmediate = true;
+    if (saveTimer) {
+      window.clearTimeout(saveTimer);
+      saveTimer = undefined;
     }
-  };
-
-  if (saveTimer) window.clearTimeout(saveTimer);
-  if (immediate) void send();
-  else saveTimer = window.setTimeout(() => void send(), 120);
+    if (!saveInFlight) void flushSettingsQueue();
+  } else {
+    if (saveTimer) window.clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(() => {
+      saveTimer = undefined;
+      if (!saveInFlight) void flushSettingsQueue();
+    }, 120);
+  }
 }
 
 // ------------------------------------------------------------------ events

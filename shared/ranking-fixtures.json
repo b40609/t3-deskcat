@@ -152,6 +152,27 @@
       "cfg": { "strategy": "most_left", "scope": "global", "count": 2 },
       "picks": [],
       "hud": [["c:out", "用盡"]]
+    },
+    {
+      "name": "P2-6 display alias breaks equal-quota ties identically across Node panel, HUD, and Rust",
+      "accounts": [
+        { "id": "c:a", "provider": "claude", "name": "A", "status": "ok", "eff": 60, "windows": [["5h", 60, 10000]] },
+        { "id": "c:b", "provider": "claude", "name": "B", "status": "ok", "eff": 60, "windows": [["5h", 60, 10000]] }
+      ],
+      "aliases": { "c:a": "Z" },
+      "cfg": { "strategy": "most_left", "scope": "global", "count": 1 },
+      "picks": [["c:b", "充裕"]],
+      "hud": [["c:b", "充裕"]]
+    },
+    {
+      "name": "P2-6 unicode code-point tie-break matches Rust str::cmp for astral emoji vs high BMP",
+      "accounts": [
+        { "id": "c:ideograph", "provider": "claude", "name": "\ufa11", "status": "ok", "eff": 60, "windows": [["5h", 60, 10000]] },
+        { "id": "c:emoji", "provider": "claude", "name": "🐱", "status": "ok", "eff": 60, "windows": [["5h", 60, 10000]] }
+      ],
+      "cfg": { "strategy": "most_left", "scope": "global", "count": 1 },
+      "picks": [["c:ideograph", "充裕"]],
+      "hud": [["c:ideograph", "充裕"]]
     }
   ]
 }

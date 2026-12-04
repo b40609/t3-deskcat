@@ -31,9 +31,39 @@ const MAX_TS = Number.MAX_SAFE_INTEGER;
 export const LOCAL_ONLY_TAG = "本機統計";
 export const LOCAL_ONLY_REASON = "無官方額度（本機統計）";
 
-/** Rust-compatible ordinal string compare (byte/code-unit order, not locale collation). */
+/** Rust-compatible Unicode scalar value (UTF-8) string compare, matching `str::cmp`. */
 function cmpStr(a, b) {
-  return a < b ? -1 : a > b ? 1 : 0;
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i);
+    const cb = b.codePointAt(j);
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  return a.length - i - (b.length - j);
+}
+
+/** Display name (trimmed alias when set, otherwise original name), mirroring Rust `AppSettings::display_name`. */
+export function accountDisplayName(acc, accountPrefs) {
+  const alias = accountPrefs?.[acc?.id]?.alias;
+  return typeof alias === "string" && alias.trim() ? alias.trim() : acc?.name ?? "";
+}
+
+/**
+ * Filters out disabled / hidden accounts and replaces each account's `name` with its display alias
+ * before ranking — matching Rust `recompute_snapshot_metrics` so ties break identically on every
+ * surface (P2-6). Never mutates the input array or objects.
+ */
+export function prepareRankableAccounts(accounts, settings = {}) {
+  const prefs = settings?.accountPrefs;
+  return (Array.isArray(accounts) ? accounts : [])
+    .filter((a) => !a.t3Disabled && !prefs?.[a.id]?.hidden)
+    .map((a) => {
+      const name = accountDisplayName(a, prefs);
+      return name === a.name ? a : { ...a, name };
+    });
 }
 
 function lowerName(acc) {
