@@ -34,6 +34,8 @@ export interface RelayStatus {
   lastScanAt: string | null;
   lastError: string | null;
   recentEvents?: RelayEvent[];
+  /** False for a phone that is not paired with the `set_auto_relay_enabled` scope (server answers 403). */
+  canToggle?: boolean;
 }
 
 const COLLAPSE_KEY = "deskcat.relay.collapsed";
@@ -151,7 +153,7 @@ export function renderRelay(root: HTMLElement, s: RelayStatus | null, error = ""
           <span class="rl-title">${esc(t("Antigravity 自動接力"))}</span>
           <small class="row-hint">${esc(summary(s))}</small>
         </span>
-        <input type="checkbox" class="switch rl-switch" aria-label="${esc(t("自動接力開關"))}"${s.enabled ? " checked" : ""}${s.configured ? "" : " disabled"} />
+        <input type="checkbox" class="switch rl-switch" aria-label="${esc(t("自動接力開關"))}"${s.enabled ? " checked" : ""}${s.configured && s.canToggle !== false ? "" : " disabled"}${s.canToggle === false ? ` title="${esc(t("需先在桌機配對才能切換"))}"` : ""} />
       </label>
       ${
         exs.length || events.length

@@ -195,7 +195,9 @@ export function sanitizeAccountPrefs(val, fallback = {}) {
     if (BANNED_PROTO_KEYS.has(id) || !id.trim() || !isPlainObject(pref)) continue;
     const clean = {};
     if (typeof pref.alias === "string") {
-      const trimmed = pref.alias.trim().slice(0, 40);
+      // Match Rust `str::trim()` (Unicode White_Space, including U+0085) + `.chars().take(40)` (P2-6).
+      const trimmedEdge = pref.alias.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+      const trimmed = Array.from(trimmedEdge).slice(0, 40).join("").replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
       if (trimmed) clean.alias = trimmed;
     }
     if (pref.hidden === true) clean.hidden = true;
@@ -417,4 +419,41 @@ export function mergeSettingsUpdate(current, incoming, { isLoopback = false, def
     candidate[k] = v;
   }
   return sanitizeSettings(candidate, cleanCurrent, defaultPort).settings;
+}
+
+/**
+ * Applies a partial `update_settings` patch (P2-3: clients send only the keys they changed, so a
+ * stale window can no longer roll back fields another device just edited).
+ * - Top-level keys replace their current value (same whitelist / desktop-only rules as
+ *   `mergeSettingsUpdate`).
+ * - `accountPrefs` is merged per account id: `{ id: pref }` replaces that account's prefs,
+ *   `{ id: null }` removes them; other accounts' prefs are untouched.
+ * Returns `{ settings, changedKeys }`.
+ */
+export function applySettingsPatch(current, patch, { isLoopback = false, defaultPort = 8765 } = {}) {
+  if (!isPlainObject(patch)) {
+    throw Object.assign(new Error("invalid patch: expected plain object"), { code: 400 });
+  }
+  const cleanCurrent = sanitizeSettings(current, DEFAULT_SETTINGS, defaultPort).settings;
+  const incoming = {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (BANNED_PROTO_KEYS.has(k)) continue;
+    if (k === "accountPrefs") {
+      if (!isPlainObject(v)) continue;
+      const prefs = { ...cleanCurrent.accountPrefs };
+      for (const [id, pref] of Object.entries(v)) {
+        if (BANNED_PROTO_KEYS.has(id)) continue;
+        if (pref === null) delete prefs[id];
+        else if (isPlainObject(pref)) prefs[id] = pref;
+      }
+      incoming.accountPrefs = prefs;
+    } else {
+      incoming[k] = v;
+    }
+  }
+  const settings = mergeSettingsUpdate(cleanCurrent, incoming, { isLoopback, defaultPort });
+  const changedKeys = Object.keys(settings).filter(
+    (k) => JSON.stringify(settings[k]) !== JSON.stringify(cleanCurrent[k]),
+  );
+  return { settings, changedKeys };
 }

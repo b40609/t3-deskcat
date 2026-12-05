@@ -349,6 +349,12 @@ pub struct AppSettings {
     /// or a folder holding an Antigravity token), on top of the automatic ones.
     #[serde(default)]
     pub extra_account_dirs: Vec<String>,
+
+    /// Fields this build does not model (e.g. the Node web edition's `agyActiveRefreshSecs`).
+    /// Both editions share `%APPDATA%\t3-deskcat\settings.json`, so they are carried verbatim:
+    /// saving from Tauri must never drop the other edition's settings (P2-7).
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn default_mobile_port() -> u16 {
@@ -517,6 +523,7 @@ impl Default for AppSettings {
             mobile_enabled: false,
             mobile_port: default_mobile_port(),
             extra_account_dirs: Vec::new(),
+            extra: serde_json::Map::new(),
         }
     }
 }

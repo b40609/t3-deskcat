@@ -1,0 +1,178 @@
+{
+  "_doc": "Shared recommendation parity fixture (P2-5/P2-6). Asserted by server/ranking.test.mjs (shared/ranking.mjs + src/focus.ts) and src-tauri/src/ranking.rs (shared_fixture_parity_with_node). Account windows are [label, remainingPercent, resetInSecs|null] relative to `now`; forecasts use exhaustIn (secs). `picks` = compute_ranked_picks / selectRankedPicks; `hud` = selectHudPicks / focus.ts selectHudItems (Node and frontend only; Rust has no HUD).",
+  "now": 1000000,
+  "cases": [
+    {
+      "name": "P2-5 risk_first: local-stats-only idle account sorts last and is tagged 本機統計, not 用盡",
+      "accounts": [
+        { "id": "ag:local", "provider": "antigravity", "name": "Local", "status": "idle", "eff": 0, "windows": [] },
+        { "id": "c:low", "provider": "claude", "name": "Low", "status": "ok", "eff": 15, "windows": [["5h", 15, 3600], ["Wk", 50, 86400]] },
+        { "id": "c:hi", "provider": "claude", "name": "Hi", "status": "ok", "eff": 90, "windows": [["5h", 90, 3600], ["Wk", 95, 86400]] }
+      ],
+      "cfg": { "strategy": "risk_first", "scope": "global", "count": 3 },
+      "picks": [["c:low", "偏低"], ["c:hi", "偏低"], ["ag:local", "本機統計"]],
+      "hud": [["c:low", "偏低"], ["c:hi", "偏低"], ["ag:local", "本機統計"]]
+    },
+    {
+      "name": "P2-6 risk_first keeps expired accounts (過期 is reachable) and puts cooldown first",
+      "accounts": [
+        { "id": "c:ok", "provider": "claude", "name": "Ok", "status": "ok", "eff": 80, "windows": [["5h", 80, 3600]] },
+        { "id": "c:exp", "provider": "claude", "name": "Exp", "status": "expired", "eff": 70, "windows": [["5h", 70, 3600]] },
+        { "id": "c:cool", "provider": "claude", "name": "Cool", "status": "cooldown", "eff": 40, "windows": [["5h", 40, 1800]] }
+      ],
+      "cfg": { "strategy": "risk_first", "scope": "global", "count": 3 },
+      "picks": [["c:cool", "受限"], ["c:exp", "過期"], ["c:ok", "偏低"]],
+      "hud": [["c:cool", "受限"], ["c:exp", "過期"], ["c:ok", "偏低"]]
+    },
+    {
+      "name": "P2-6 soonest_reset includes rate-limited (cooldown, 0%) accounts as recovery candidates",
+      "accounts": [
+        { "id": "c:a", "provider": "claude", "name": "A", "status": "ok", "eff": 60, "windows": [["5h", 60, 10800]] },
+        { "id": "c:cool", "provider": "claude", "name": "Cool", "status": "cooldown", "eff": 0, "windows": [["5h", 0, 3600]] },
+        { "id": "c:err", "provider": "claude", "name": "Err", "status": "error", "eff": 0, "windows": [] }
+      ],
+      "cfg": { "strategy": "soonest_reset", "scope": "global", "count": 3 },
+      "picks": [["c:cool", "最快重設"], ["c:a", "最快重設"]],
+      "hud": [["c:cool", "最快重設"], ["c:a", "最快重設"]]
+    },
+    {
+      "name": "P2-6 pinned with no visible pinned id falls back to most_left",
+      "accounts": [
+        { "id": "c:a", "provider": "claude", "name": "A", "status": "ok", "eff": 90, "windows": [["5h", 90, 7200]] },
+        { "id": "c:b", "provider": "claude", "name": "B", "status": "ok", "eff": 50, "windows": [["5h", 50, 7200]] }
+      ],
+      "cfg": { "strategy": "pinned", "scope": "global", "count": 2, "pinnedIds": ["c:missing"] },
+      "picks": [["c:a", "充裕"], ["c:b", "充裕"]],
+      "hud": [["c:a", "充裕"], ["c:b", "充裕"]]
+    },
+    {
+      "name": "P2-6 pinned + active pin with no visible pinned id still falls back (active alone is not a pin)",
+      "accounts": [
+        { "id": "c:a", "provider": "claude", "name": "A", "status": "ok", "eff": 90, "windows": [["5h", 90, 7200]] },
+        { "id": "c:b", "provider": "claude", "name": "B", "status": "ok", "eff": 50, "windows": [["5h", 50, 7200]] },
+        { "id": "c:c", "provider": "claude", "name": "C", "status": "ok", "eff": 20, "windows": [["5h", 20, 7200]] }
+      ],
+      "cfg": { "strategy": "pinned", "scope": "global", "count": 2, "pinActive": true, "activeId": "c:b", "pinnedIds": ["c:missing"] },
+      "picks": [["c:b", "使用中"], ["c:a", "充裕"]],
+      "hud": [["c:b", "使用中"], ["c:a", "充裕"]]
+    },
+    {
+      "name": "pinned list honours order and the active pin",
+      "accounts": [
+        { "id": "c:a", "provider": "claude", "name": "A", "status": "ok", "eff": 90, "windows": [["5h", 90, null]] },
+        { "id": "c:b", "provider": "claude", "name": "B", "status": "ok", "eff": 50, "windows": [["5h", 50, null]] },
+        { "id": "c:c", "provider": "claude", "name": "C", "status": "ok", "eff": 20, "windows": [["5h", 20, null]] }
+      ],
+      "cfg": { "strategy": "pinned", "scope": "global", "count": 2, "pinActive": true, "activeId": "c:b", "pinnedIds": ["c:c", "c:a"] },
+      "picks": [["c:b", "使用中"], ["c:c", "固定"]],
+      "hud": [["c:b", "使用中"], ["c:c", "固定"]]
+    },
+    {
+      "name": "P2-6 pinActive pins the active account even when it is not usable",
+      "accounts": [
+        { "id": "c:a", "provider": "claude", "name": "A", "status": "ok", "eff": 90, "windows": [["5h", 90, 7200]] },
+        { "id": "c:err", "provider": "claude", "name": "Err", "status": "error", "eff": 0, "windows": [] },
+        { "id": "c:b", "provider": "claude", "name": "B", "status": "ok", "eff": 50, "windows": [["5h", 50, 7200]] }
+      ],
+      "cfg": { "strategy": "most_left", "scope": "global", "count": 2, "pinActive": true, "activeId": "c:err" },
+      "picks": [["c:err", "使用中"], ["c:a", "充裕"]],
+      "hud": [["c:err", "使用中"], ["c:a", "充裕"]]
+    },
+    {
+      "name": "positive strategies prefer live accounts over expired-with-last-known ones",
+      "accounts": [
+        { "id": "c:exp", "provider": "claude", "name": "Exp", "status": "expired", "eff": 95, "windows": [["5h", 95, 7200]] },
+        { "id": "c:ok", "provider": "claude", "name": "Ok", "status": "ok", "eff": 40, "windows": [["5h", 40, 7200]] }
+      ],
+      "cfg": { "strategy": "most_left", "scope": "global", "count": 2 },
+      "picks": [["c:ok", "充裕"]],
+      "hud": [["c:ok", "充裕"]]
+    },
+    {
+      "name": "use_before_reset_weekly: imminent weekly pool first, then sooner-reset bucket, then spendable",
+      "accounts": [
+        { "id": "ag:b", "provider": "antigravity", "name": "B", "status": "ok", "eff": 95, "windows": [["5h", 100, 14400], ["Wk", 95, 518400]] },
+        { "id": "ag:c", "provider": "antigravity", "name": "C", "status": "ok", "eff": 60, "windows": [["5h", 60, 2400], ["Wk", 80, 518400]] },
+        { "id": "ag:a", "provider": "antigravity", "name": "A", "status": "ok", "eff": 70, "windows": [["5h", 90, 14400], ["Wk", 70, 72000]] }
+      ],
+      "cfg": { "strategy": "use_before_reset_weekly", "scope": "global", "count": 3 },
+      "picks": [["ag:a", "週將重設"], ["ag:b", "較早重設"], ["ag:c", "較早重設"]],
+      "hud": [["ag:a", "週將重設"], ["ag:b", "較早重設"], ["ag:c", "較早重設"]]
+    },
+    {
+      "name": "use_before_reset_5h: the 5h pool resetting within 90 minutes wins",
+      "accounts": [
+        { "id": "ag:b", "provider": "antigravity", "name": "B", "status": "ok", "eff": 95, "windows": [["5h", 100, 14400], ["Wk", 95, 518400]] },
+        { "id": "ag:c", "provider": "antigravity", "name": "C", "status": "ok", "eff": 60, "windows": [["5h", 60, 2400], ["Wk", 80, 518400]] },
+        { "id": "ag:a", "provider": "antigravity", "name": "A", "status": "ok", "eff": 70, "windows": [["5h", 90, 14400], ["Wk", 70, 72000]] }
+      ],
+      "cfg": { "strategy": "use_before_reset_5h", "scope": "global", "count": 3 },
+      "picks": [["ag:c", "5h 將重設"], ["ag:b", "較早重設"], ["ag:a", "較早重設"]],
+      "hud": [["ag:c", "5h 將重設"], ["ag:b", "較早重設"], ["ag:a", "較早重設"]]
+    },
+    {
+      "name": "most_left promotes an account whose binding window resets within 30 minutes",
+      "accounts": [
+        { "id": "c:full", "provider": "claude", "name": "Full", "status": "ok", "eff": 95, "windows": [["5h", 95, 7200], ["Wk", 97, 300000]] },
+        { "id": "c:soon", "provider": "claude", "name": "Soon", "status": "ok", "eff": 40, "windows": [["5h", 40, 1200], ["Wk", 80, 300000]] }
+      ],
+      "cfg": { "strategy": "most_left", "scope": "global", "count": 2 },
+      "picks": [["c:soon", "5h 將重設"], ["c:full", "充裕"]],
+      "hud": [["c:soon", "5h 將重設"], ["c:full", "充裕"]]
+    },
+    {
+      "name": "per_provider: picks give each provider `count` slots (the active pin does not consume them); HUD round-robins providers, active provider last",
+      "accounts": [
+        { "id": "c:1", "provider": "claude", "name": "C1", "status": "ok", "eff": 90, "windows": [["5h", 90, null]] },
+        { "id": "c:2", "provider": "claude", "name": "C2", "status": "ok", "eff": 70, "windows": [["5h", 70, null]] },
+        { "id": "a:1", "provider": "antigravity", "name": "A1", "status": "ok", "eff": 80, "windows": [["5h", 80, null]] },
+        { "id": "x:1", "provider": "codex", "name": "X1", "status": "ok", "eff": 60, "windows": [["5h", 60, null]] }
+      ],
+      "cfg": { "strategy": "most_left", "scope": "per_provider", "count": 1, "pinActive": true, "activeId": "c:1" },
+      "picks": [["c:1", "使用中"], ["c:2", "充裕"], ["a:1", "充裕"], ["x:1", "充裕"]],
+      "hudCount": 2,
+      "hud": [["c:1", "使用中"], ["a:1", "充裕"]]
+    },
+    {
+      "name": "provider filter narrows picks and drops an active account from another provider",
+      "accounts": [
+        { "id": "c:kai", "provider": "claude", "name": "Kai", "status": "ok", "eff": 90, "windows": [["5h", 95, 14400], ["Wk", 90, 324000]] },
+        { "id": "ag:1", "provider": "antigravity", "name": "km0529", "status": "ok", "eff": 54, "windows": [["5h", 100, 18000], ["Wk", 54, 453600]] },
+        { "id": "ag:2", "provider": "antigravity", "name": "kanny163", "status": "ok", "eff": 32, "windows": [["5h", 100, 18000], ["Wk", 32, 453600]] },
+        { "id": "ag:3", "provider": "antigravity", "name": "ava", "status": "ok", "eff": 75, "windows": [["5h", 100, 18000], ["Wk", 75, 478800]] }
+      ],
+      "cfg": { "strategy": "use_before_reset_weekly", "scope": "global", "count": 3, "pinActive": true, "activeId": "c:kai", "providerFilter": "antigravity" },
+      "picks": [["ag:1", "較早重設"], ["ag:2", "較早重設"], ["ag:3", "較早重設"]]
+    },
+    {
+      "name": "positive strategy with nothing eligible: picks stay empty, HUD falls back to risk wording",
+      "accounts": [
+        { "id": "c:out", "provider": "claude", "name": "Out", "status": "ok", "eff": 0, "windows": [["5h", 0, 3600]] }
+      ],
+      "cfg": { "strategy": "most_left", "scope": "global", "count": 2 },
+      "picks": [],
+      "hud": [["c:out", "用盡"]]
+    },
+    {
+      "name": "P2-6 display alias breaks equal-quota ties identically across Node panel, HUD, and Rust",
+      "accounts": [
+        { "id": "c:a", "provider": "claude", "name": "A", "status": "ok", "eff": 60, "windows": [["5h", 60, 10000]] },
+        { "id": "c:b", "provider": "claude", "name": "B", "status": "ok", "eff": 60, "windows": [["5h", 60, 10000]] }
+      ],
+      "aliases": { "c:a": "Z" },
+      "cfg": { "strategy": "most_left", "scope": "global", "count": 1 },
+      "picks": [["c:b", "充裕"]],
+      "hud": [["c:b", "充裕"]]
+    },
+    {
+      "name": "P2-6 unicode code-point tie-break matches Rust str::cmp for astral emoji vs high BMP",
+      "accounts": [
+        { "id": "c:ideograph", "provider": "claude", "name": "\ufa11", "status": "ok", "eff": 60, "windows": [["5h", 60, 10000]] },
+        { "id": "c:emoji", "provider": "claude", "name": "🐱", "status": "ok", "eff": 60, "windows": [["5h", 60, 10000]] }
+      ],
+      "cfg": { "strategy": "most_left", "scope": "global", "count": 1 },
+      "picks": [["c:ideograph", "充裕"]],
+      "hud": [["c:ideograph", "充裕"]]
+    }
+  ]
+}

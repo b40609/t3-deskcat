@@ -1,4 +1,14 @@
-import { isUsableAccount, riskKey } from "../shared/account-health.mjs";
+import {
+  accountDisplayName,
+  describePick,
+  formatReason,
+  LOCAL_ONLY_REASON,
+  normalizeStrategy as normalizeSharedStrategy,
+  prepareRankableAccounts,
+  selectHudPicks,
+  type PickDescription,
+  type RankedEntry,
+} from "../shared/ranking.mjs";
 import { locale, t, weekday } from "./i18n";
 import type {
   AccountQuota,
@@ -11,13 +21,13 @@ import type {
 } from "./types";
 
 /**
- * Multi-dimensional account selector for the desktop HUD widget.
- * Mirrors the Rust ranking engine (`src-tauri/src/ranking.rs`) so HUD,
- * panel recommendations, and `quota_v1.json` follow one transparent model.
+ * Desktop HUD widget helpers. Account selection is NOT implemented here: it comes from the shared
+ * engine `shared/ranking.mjs` (mirrored by Rust `src-tauri/src/ranking.rs`), so HUD, panel
+ * recommendations, the web server, and `quota_v1.json` follow one transparent model.
  */
 
 export type Tone = "good" | "warn" | "bad";
-export type HudTagKind = "live" | "good" | "waste" | "risk" | "reset" | "pin";
+export type HudTagKind = "live" | "good" | "waste" | "risk" | "reset" | "pin" | "local";
 
 export interface Focus {
   acc: AccountQuota;
@@ -59,7 +69,7 @@ export function elapsedShare(w: QuotaWindow): number | null {
 }
 
 export function displayName(acc: AccountQuota, s: AppSettings): string {
-  return s.accountPrefs?.[acc.id]?.alias?.trim() || acc.name;
+  return accountDisplayName(acc, s.accountPrefs);
 }
 
 export function providerShort(p: ProviderKind): string {
@@ -104,283 +114,55 @@ function buildFocus(acc: AccountQuota, s: AppSettings): Focus {
 
 /** Normalize legacy strategy strings (`use_before_reset` -> `use_before_reset_weekly`). */
 export function normalizeStrategy(raw: string | undefined): RankStrategy {
-  if (raw === "use_before_reset") return "use_before_reset_weekly";
-  if (
-    raw === "most_left" ||
-    raw === "use_before_reset_weekly" ||
-    raw === "use_before_reset_5h" ||
-    raw === "risk_first" ||
-    raw === "soonest_reset" ||
-    raw === "pinned"
-  ) {
-    return raw;
+  return normalizeSharedStrategy(raw);
+}
+
+/** HUD hover text: plain cases keep the HUD's own wording; the rest share the panel's reasons. */
+function hudReason(d: PickDescription): string {
+  if (d.reason.isDefault && d.reason.key !== LOCAL_ONLY_REASON) {
+    if (d.tag === "使用中") return t("目前正在使用中的帳號");
+    if (d.tag === "固定") return t("於設定中固定顯示");
+    if (d.tag === "最快重設") return t("最快恢復額度");
+    return t("目前剩餘額度最多");
   }
-  return "most_left";
-}
-
-/** Anti-waste pressure for a specific window kind (weekly or 5h), matching Rust `ranking::window_waste_pressure`. */
-function windowWastePressure(
-  acc: AccountQuota,
-  isWeekly: boolean,
-  nowSec: number,
-): { score: number; resetAt: number | null; pct: number } {
-  const eff = Math.max(0, Math.min(100, acc.effectiveRemaining));
-  if (eff < 10) return { score: 0, resetAt: null, pct: eff };
-
-  const { short, long } = mainWindows(acc);
-  const w = isWeekly ? long : short;
-  if (!w?.resetAt || w.resetAt <= nowSec) return { score: 0, resetAt: null, pct: eff };
-
-  const dur = windowSeconds(w.label) ?? (isWeekly ? 7 * 86400 : 5 * 3600);
-  const ratio = Math.max(0.01, Math.min(1, (w.resetAt - nowSec) / dur));
-  const spendable = Math.min(w.remainingPercent, eff);
-  if (spendable < 10) return { score: 0, resetAt: w.resetAt, pct: spendable };
-  return { score: spendable / 100 / ratio, resetAt: w.resetAt, pct: spendable };
-}
-
-function soonestResetTs(acc: AccountQuota, nowSec: number): number | null {
-  const times = acc.primaryWindows
-    .filter((w) => !w.label.includes(" ") && w.resetAt != null && w.resetAt > nowSec)
-    .map((w) => w.resetAt!);
-  return times.length ? Math.min(...times) : null;
-}
-
-function compareMostLeftDesc(a: AccountQuota, b: AccountQuota, nowSec: number): number {
-  const aTight = mainWindows(a);
-  const bTight = mainWindows(b);
-  const aBind = aTight.short && aTight.long ? (aTight.long.remainingPercent < aTight.short.remainingPercent ? aTight.long : aTight.short) : (aTight.short ?? aTight.long);
-  const bBind = bTight.short && bTight.long ? (bTight.long.remainingPercent < bTight.short.remainingPercent ? bTight.long : bTight.short) : (bTight.short ?? bTight.long);
-  const aSoon = aBind?.resetAt != null && aBind.resetAt > nowSec && aBind.resetAt - nowSec <= 30 * 60 && a.effectiveRemaining >= 10 ? 1 : 0;
-  const bSoon = bBind?.resetAt != null && bBind.resetAt > nowSec && bBind.resetAt - nowSec <= 30 * 60 && b.effectiveRemaining >= 10 ? 1 : 0;
-  if (bSoon !== aSoon) return bSoon - aSoon;
-  if (b.effectiveRemaining !== a.effectiveRemaining) return b.effectiveRemaining - a.effectiveRemaining;
-  const a5 = aTight.short?.remainingPercent ?? a.effectiveRemaining;
-  const b5 = bTight.short?.remainingPercent ?? b.effectiveRemaining;
-  if (b5 !== a5) return b5 - a5;
-  return a.name.localeCompare(b.name);
-}
-
-function sortByStrategy(
-  pool: AccountQuota[],
-  strategy: RankStrategy,
-  forecasts: Record<string, Forecast> | undefined,
-  nowSec: number,
-): AccountQuota[] {
-  const list = [...pool];
-  if (strategy === "use_before_reset_weekly" || strategy === "use_before_reset_5h") {
-    const isWeekly = strategy === "use_before_reset_weekly";
-    list.sort((a, b) => {
-      const wa = windowWastePressure(a, isWeekly, nowSec);
-      const wb = windowWastePressure(b, isWeekly, nowSec);
-      if (wb.score !== wa.score) return wb.score - wa.score;
-      return compareMostLeftDesc(a, b, nowSec);
-    });
-  } else if (strategy === "risk_first") {
-    list.sort((a, b) => {
-      const ra = riskKey(a, forecasts, nowSec);
-      const rb = riskKey(b, forecasts, nowSec);
-      if (rb[0] !== ra[0]) return rb[0] - ra[0];
-      if (rb[1] !== ra[1]) return rb[1] - ra[1];
-      if (rb[2] !== ra[2]) return rb[2] - ra[2];
-      return a.name.localeCompare(b.name);
-    });
-  } else if (strategy === "soonest_reset") {
-    list.sort((a, b) => {
-      const ra = soonestResetTs(a, nowSec) ?? Number.MAX_SAFE_INTEGER;
-      const rb = soonestResetTs(b, nowSec) ?? Number.MAX_SAFE_INTEGER;
-      if (ra !== rb) return ra - rb;
-      return compareMostLeftDesc(a, b, nowSec);
-    });
-  } else {
-    list.sort((a, b) => compareMostLeftDesc(a, b, nowSec));
-  }
-  return list;
+  return formatReason(d.reason, { translate: (k) => t(k), when: whenText });
 }
 
 function makeHudItem(
-  acc: AccountQuota,
+  entry: RankedEntry,
   s: AppSettings,
-  strategy: RankStrategy,
-  isActive: boolean,
   forecasts: Record<string, Forecast> | undefined,
   nowSec: number,
 ): HudItem {
-  const focus = buildFocus(acc, s);
-  if (isActive) {
-    return { focus, tagKey: "使用中", tagKind: "live", reason: t("目前正在使用中的帳號") };
-  }
-  if (strategy === "pinned") {
-    return { focus, tagKey: "固定", tagKind: "pin", reason: t("於設定中固定顯示") };
-  }
-  if (strategy === "use_before_reset_weekly") {
-    const wp = windowWastePressure(acc, true, nowSec);
-    if (wp.score > 0 && wp.resetAt) {
-      return {
-        focus,
-        tagKey: "週將重設",
-        tagKind: "waste",
-        reason: t("週額度剩 {p}%，{when}重設", { p: wp.pct, when: whenText(wp.resetAt) }),
-      };
-    }
-    return { focus, tagKey: "充裕", tagKind: "good", reason: t("目前剩餘額度最多") };
-  }
-  if (strategy === "use_before_reset_5h") {
-    const wp = windowWastePressure(acc, false, nowSec);
-    if (wp.score > 0 && wp.resetAt) {
-      return {
-        focus,
-        tagKey: "5h 將重設",
-        tagKind: "waste",
-        reason: t("5 小時剩 {p}%，{when}重設", { p: wp.pct, when: whenText(wp.resetAt) }),
-      };
-    }
-    return { focus, tagKey: "充裕", tagKind: "good", reason: t("目前剩餘額度最多") };
-  }
-  if (strategy === "risk_first") {
-    const fc = forecasts?.[acc.id];
-    if (acc.status === "cooldown") {
-      return { focus, tagKey: "受限", tagKind: "risk", reason: t("限流冷卻中") };
-    }
-    if (acc.status === "expired") {
-      return { focus, tagKey: "過期", tagKind: "risk", reason: t("憑證過期（用一次即更新）") };
-    }
-    if (acc.effectiveRemaining === 0) {
-      return { focus, tagKey: "用盡", tagKind: "risk", reason: t("已用完") };
-    }
-    if (fc) {
-      return {
-        focus,
-        tagKey: "偏低",
-        tagKind: "risk",
-        reason: t("預計 {when} 用完", { when: whenText(fc.exhaustAt) }),
-      };
-    }
-    return {
-      focus,
-      tagKey: "偏低",
-      tagKind: "risk",
-      reason: t("剩 {p}%", { p: acc.effectiveRemaining }),
-    };
-  }
-  if (strategy === "soonest_reset") {
-    const r = soonestResetTs(acc, nowSec);
-    return {
-      focus,
-      tagKey: "最快重設",
-      tagKind: "reset",
-      reason: r ? t("{when}重設", { when: whenText(r) }) : t("最快恢復額度"),
-    };
-  }
-  // default "most_left"
-  const bind = focus.tight;
-  if (bind?.resetAt && bind.resetAt > nowSec && bind.resetAt - nowSec <= 30 * 60 && acc.effectiveRemaining >= 10) {
-    const mins = Math.max(1, Math.ceil((bind.resetAt - nowSec) / 60));
-    const isWeekly = (windowSeconds(bind.label) ?? 0) >= 2 * 86400;
-    return {
-      focus,
-      tagKey: isWeekly ? "週將重設" : "5h 將重設",
-      tagKind: "waste",
-      reason: t("{n} 分後重設", { n: mins }),
-    };
-  }
-  return { focus, tagKey: "充裕", tagKind: "good", reason: t("目前剩餘額度最多") };
+  const d = describePick(entry.acc, entry.strategy, entry.isActive, forecasts, nowSec);
+  return { focus: buildFocus(entry.acc, s), tagKey: d.tag, tagKind: d.kind, reason: hudReason(d) };
 }
 
+/**
+ * HUD slots. Selection, order, and tags come from `shared/ranking.mjs` (`selectHudPicks`), the
+ * same engine the web server uses for `get_hud_data` and its panel picks, mirrored by Rust
+ * `ranking.rs` (P2-6).
+ */
 export function selectHudItems(snap: DashboardSnapshot | null, activeId: string | null): HudItem[] {
   if (!snap) return [];
   const s = snap.settings;
-  const visible = snap.accounts.filter((a) => !s.accountPrefs?.[a.id]?.hidden);
+  const visible = prepareRankableAccounts(snap.accounts, s);
   if (visible.length === 0) return [];
-
-  const count = Math.max(1, Math.min(4, s.hudCount ?? 1));
-  const strategy: RankStrategy = normalizeStrategy(s.hudStrategy);
-  const scope = s.hudScope === "per_provider" ? "per_provider" : "global";
-  const pinActive = s.hudPinActive !== false;
-  const pinnedIds = s.hudPinnedIds ?? [];
   const nowSec = Math.floor(Date.now() / 1000);
-
-  const out: HudItem[] = [];
-  const taken = new Set<string>();
-
-  if (pinActive && activeId) {
-    const activeAcc = visible.find((a) => a.id === activeId);
-    if (activeAcc) {
-      out.push(makeHudItem(activeAcc, s, strategy, true, snap.forecasts, nowSec));
-      taken.add(activeAcc.id);
-      if (out.length >= count) return out;
-    }
-  }
-
-  if (strategy === "pinned") {
-    for (const pid of pinnedIds) {
-      if (taken.has(pid)) continue;
-      const found = visible.find((a) => a.id === pid);
-      if (found) {
-        out.push(makeHudItem(found, s, "pinned", false, snap.forecasts, nowSec));
-        taken.add(found.id);
-        if (out.length >= count) return out;
-      }
-    }
-    if (out.length > 0) return out;
-  }
-
-  const effStrategy: RankStrategy = strategy === "pinned" ? "most_left" : strategy;
-  const eligible = (a: AccountQuota) => {
-    if (taken.has(a.id)) return false;
-    if (effStrategy === "risk_first") return true;
-    if (effStrategy === "soonest_reset") return isUsableAccount(a) || a.status === "cooldown";
-    return isUsableAccount(a) && a.effectiveRemaining > 0;
-  };
-
-  const preferLive = (list: AccountQuota[]) => {
-    if (
-      effStrategy === "most_left" ||
-      effStrategy === "use_before_reset_weekly" ||
-      effStrategy === "use_before_reset_5h"
-    ) {
-      const live = list.filter((a) => a.status !== "expired");
-      return live.length ? live : list;
-    }
-    return list;
-  };
-
-  if (scope === "per_provider") {
-    const providers: ProviderKind[] = ["claude", "antigravity", "codex"];
-    // If slot 0 was taken by an active account, rotate other providers first so multi-HUD shows diverse providers.
-    const activeProv = out[0]?.focus.acc.provider;
-    const orderedProvs = activeProv
-      ? [...providers.filter((p) => p !== activeProv), activeProv]
-      : providers;
-    const queues = orderedProvs
-      .map((p) => sortByStrategy(preferLive(visible.filter((a) => a.provider === p && eligible(a))), effStrategy, snap.forecasts, nowSec))
-      .filter((q) => q.length > 0);
-    let idx = 0;
-    while (out.length < count && queues.some((q) => q.length > 0)) {
-      const q = queues[idx % queues.length];
-      idx++;
-      const next = q.shift();
-      if (!next || taken.has(next.id)) continue;
-      out.push(makeHudItem(next, s, effStrategy, false, snap.forecasts, nowSec));
-      taken.add(next.id);
-    }
-  } else {
-    const ranked = sortByStrategy(preferLive(visible.filter(eligible)), effStrategy, snap.forecasts, nowSec);
-    for (const acc of ranked) {
-      if (out.length >= count) break;
-      out.push(makeHudItem(acc, s, effStrategy, false, snap.forecasts, nowSec));
-      taken.add(acc.id);
-    }
-  }
-
-  // Last-resort fallback if every account is exhausted/error under a positive strategy.
-  if (out.length === 0) {
-    const fallback = visible.find((a) => !taken.has(a.id));
-    if (fallback) {
-      out.push(makeHudItem(fallback, s, "risk_first", false, snap.forecasts, nowSec));
-    }
-  }
-
-  return out;
+  const entries = selectHudPicks(
+    visible,
+    snap.forecasts,
+    {
+      strategy: s.hudStrategy,
+      scope: s.hudScope,
+      count: s.hudCount ?? 1,
+      pinActive: s.hudPinActive !== false,
+      activeId,
+      pinnedIds: s.hudPinnedIds ?? [],
+    },
+    nowSec,
+  );
+  return entries.map((e) => makeHudItem(e, s, snap.forecasts, nowSec));
 }
 
 export function focusOf(snap: DashboardSnapshot | null, activeId: string | null): Focus | null {

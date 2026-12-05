@@ -100,7 +100,7 @@ function fingerprint(path) {
 }
 
 const REAL_STATE_DIR = join(process.env.APPDATA || join(process.env.USERPROFILE || "", "AppData", "Roaming"), "t3-deskcat");
-const REAL_FILES = ["omnikit_dispositions.json", "mobile_action_pairing.json", "settings.json", "web-server.pid"].map((f) =>
+const REAL_FILES = ["omnikit_dispositions.json", "mobile_action_pairing.json", "settings.json", "web-server.pid", "auto-relay-switch.json"].map((f) =>
   join(REAL_STATE_DIR, f),
 );
 
@@ -248,6 +248,9 @@ async function main() {
   cpSync(join(repo, "shared"), join(APP, "shared"), { recursive: true });
   symlinkSync(join(repo, "node_modules"), join(APP, "node_modules"), "junction");
   writeFixtureSnapshot();
+  // 自動接力只放「已設定但關閉、沒有任何執行器」的最小設定：開關可切，但永遠不會對外派工（P2-1 驗證用）。
+  writeFileSync(join(STATE_DIR, "auto-relay.json"), JSON.stringify({ enabled: false }), "utf8");
+  const relaySwitch = join(STATE_DIR, "auto-relay-switch.json");
   // 讓假 snapshot 一直新鮮：週期 collector 判 fresh 就不跑（隔離家目錄也找不到 collector.py，雙保險）。
   toucher = setInterval(() => {
     const t = new Date();
@@ -296,6 +299,12 @@ async function main() {
   check("Tailscale 未配對：寫入回 403", remoteWrite.status === 403, `status=${remoteWrite.status}`);
   const remotePair = await invoke(TS, "create_mobile_action_pairing");
   check("Tailscale 不能自己產生配對（403）", remotePair.status === 403, `status=${remotePair.status}`);
+  const remoteRelayStatus = await invoke(TS, "get_auto_relay_status");
+  check("Tailscale 未配對：自動接力 canToggle=false", remoteRelayStatus.status === 200 && remoteRelayStatus.body?.canToggle === false, `canToggle=${remoteRelayStatus.body?.canToggle}`);
+  const remoteRelay = await invoke(TS, "set_auto_relay_enabled", { enabled: true });
+  check("Tailscale 未配對：切換自動接力回 403 且開關檔未建立（P2-1）", remoteRelay.status === 403 && !existsSync(relaySwitch), `status=${remoteRelay.status} switch=${existsSync(relaySwitch)}`);
+  const localRelayStatus = await invoke(LOCAL, "get_auto_relay_status");
+  check("桌機 loopback：自動接力 canToggle=true", localRelayStatus.status === 200 && localRelayStatus.body?.canToggle === true);
 
   // 4) 桌機 Chromium：產生配對連結
   const chrome = await chromium.launch();
@@ -320,9 +329,9 @@ async function main() {
   check("桌機：配對 QR 有畫出來", (await pageD.locator("[data-pair-box] svg").count()) === 1);
   const pairStatus = await invoke(LOCAL, "get_mobile_action_pairing");
   check(
-    "配對狀態只放行白名單動作（處置＋官方額度刷新）",
+    "配對狀態只放行白名單動作（處置＋官方額度刷新＋自動接力開關）",
     pairStatus.body?.paired === true &&
-      JSON.stringify(pairStatus.body?.scope) === '["set_omnikit_disposition","refresh_official_agy_quota"]',
+      JSON.stringify(pairStatus.body?.scope) === '["set_omnikit_disposition","refresh_official_agy_quota","set_auto_relay_enabled"]',
     JSON.stringify(pairStatus.body?.scope),
   );
   const mD1 = await layoutMetrics(pageD);
@@ -395,6 +404,28 @@ async function main() {
   }, { it: ITEM_CLAIM });
   check("冪等：已認領再認領 changed=false；同 requestId 重送 replayed=true 且同回執", replay.aChanged === false && replay.aReplayed === false && replay.bReplayed === true && replay.same, JSON.stringify(replay));
 
+  // 6b) 已配對手機切自動接力（只用自己頁面內的 token，token 不出頁面）：開 → 關，最後一定停在關
+  const relayPaired = await pageM.evaluate(async () => {
+    const token = localStorage.getItem("deskcat.mobileActionToken") || "";
+    const call = (cmd, args) =>
+      fetch(`/api/invoke/${cmd}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-DeskCat-Invoke": "1", "X-DeskCat-Action-Token": token },
+        body: JSON.stringify(args ?? {}),
+      }).then(async (r) => ({ status: r.status, body: r.ok ? await r.json() : null }));
+    const st = await call("get_auto_relay_status");
+    const on = await call("set_auto_relay_enabled", { enabled: true });
+    const off = await call("set_auto_relay_enabled", { enabled: false });
+    return { canToggle: st.body?.canToggle, on: [on.status, on.body?.enabled], off: [off.status, off.body?.enabled] };
+  });
+  check(
+    "已配對手機：可切自動接力（開→關皆 200，最後為關）",
+    relayPaired.canToggle === true && relayPaired.on[0] === 200 && relayPaired.on[1] === true && relayPaired.off[0] === 200 && relayPaired.off[1] === false,
+    JSON.stringify(relayPaired),
+  );
+  const relayDisk = JSON.parse(readFileSync(relaySwitch, "utf8"));
+  check("讀回磁碟：自動接力開關檔停在 enabled=false", relayDisk.enabled === false, JSON.stringify({ enabled: relayDisk.enabled, rev: relayDisk.rev }));
+
   // 7) 讀回：API 與磁碟上的處置紀錄
   const conflict = await invoke(LOCAL, "set_omnikit_disposition", {
     kind: ITEM_CLAIM.kind, projectId: ITEM_CLAIM.project_id, threadId: ITEM_CLAIM.thread_id,
@@ -443,6 +474,8 @@ async function main() {
   check("撤銷配對後：手機沒有處置按鈕且提示配對已失效", (await pageM.locator("[data-disp-action]").count()) === 0 && /配對已失效/.test(await pageM.locator(rowSel(ITEM_CLAIM)).innerText()));
   const revokedWrite = await invoke(TS, "set_omnikit_disposition", { kind: ITEM_CLAIM.kind, projectId: ITEM_CLAIM.project_id, threadId: ITEM_CLAIM.thread_id, action: "follow_up", requestId: "journeyRevoked001" }, { "X-DeskCat-Action-Token": tokenMatch[1] });
   check("撤銷配對後：舊 token 寫入回 403", revokedWrite.status === 403, `status=${revokedWrite.status}`);
+  const revokedRelay = await invoke(TS, "set_auto_relay_enabled", { enabled: true }, { "X-DeskCat-Action-Token": tokenMatch[1] });
+  check("撤銷配對後：舊 token 切自動接力回 403", revokedRelay.status === 403 && JSON.parse(readFileSync(relaySwitch, "utf8")).enabled === false, `status=${revokedRelay.status}`);
   await pageM.screenshot({ path: join(OUT, "03-mobile-revoked.png"), fullPage: true });
   await pageD.screenshot({ path: join(OUT, "04-desktop-final.png"), fullPage: true });
 

@@ -9,7 +9,15 @@ import { arch, homedir, networkInterfaces, platform } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
 import QRCode from "qrcode";
 
-import { compareRiskDesc, isUsableAccount } from "../shared/account-health.mjs";
+import { isUsableAccount } from "../shared/account-health.mjs";
+import {
+  accountDisplayName,
+  describePick,
+  formatReason,
+  prepareRankableAccounts,
+  selectHudPicks,
+  selectRankedPicks,
+} from "../shared/ranking.mjs";
 import {
   buildIsolatedEnv,
   clearAgyProfileLogin,
@@ -22,7 +30,8 @@ import {
 import { credStamp, discoverAccounts, recentActivityTs, t3DisabledInstanceIds } from "./discovery.mjs";
 import { decodeInvokeCommand, validateInvokeRequest, wrapSafeRequestHandler } from "./http-guard.mjs";
 import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
-import { DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
+import { applySettingsPatch, DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
+import { DEFAULT_RETRY_DELAYS_MS, isTransientFsError, withFileLock, writeFileAtomic, writeFileAtomicSync } from "./atomic-write.mjs";
 import {
   fetchAntigravityQuota,
   fetchClaudeQuota,
@@ -71,6 +80,7 @@ const ICON_PATH = join(REPO_ROOT, "src-tauri", "icons", "touch-icon.png");
 const FALLBACK_MOBILE_HTML = join(REPO_ROOT, "src-tauri", "src", "mobile.html");
 const CONFIG_DIR = observationConfigDir();
 const SETTINGS_PATH = join(CONFIG_DIR, "settings.json");
+const SETTINGS_LOCK_PATH = `${SETTINGS_PATH}.lock`;
 const CACHE_PATH = join(CONFIG_DIR, "quota_cache.json");
 const HISTORY_PATH = join(CONFIG_DIR, "history.json");
 const NOTIFY_STATE_PATH = join(CONFIG_DIR, "notify_state.json");
@@ -101,10 +111,6 @@ const SHORT_AVG_MIN_USED_PCT = 5;
 const LONG_WINDOW_SECS = 2 * 86400;
 const LONG_MIN_ELAPSED = 12 * 3600;
 const LONG_MIN_USED_PCT = 15;
-const WEEKLY_IMMINENT_SECS = 48 * 3600;
-const SHORT_IMMINENT_SECS = 90 * 60;
-const WEEKLY_TIME_BUCKET_SECS = 12 * 3600;
-const SHORT_TIME_BUCKET_SECS = 30 * 60;
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -142,13 +148,13 @@ function logLine(msg) {
   } catch {}
 }
 
+/** Best-effort writer for caches/history/contract: never throws, but logs failures (P2-4). */
 function writeJsonAtomic(filePath, obj, pretty = false) {
   try {
-    mkdirSync(CONFIG_DIR, { recursive: true });
-    const tmp = `${filePath}.tmp`;
-    writeFileSync(tmp, pretty ? JSON.stringify(obj, null, 2) : JSON.stringify(obj), "utf8");
-    renameSync(tmp, filePath);
-  } catch {}
+    writeFileAtomicSync(filePath, pretty ? JSON.stringify(obj, null, 2) : JSON.stringify(obj));
+  } catch (err) {
+    logLine(`write ${filePath} failed (${err?.code || err?.message || err}); keeping previous file`);
+  }
 }
 
 // ============================================================================
@@ -182,22 +188,148 @@ function getTailscaleIp() {
 // Settings
 // ============================================================================
 
-function loadSettings() {
-  if (!existsSync(SETTINGS_PATH)) {
-    return { ...DEFAULT_SETTINGS };
+function settingsFileStamp() {
+  try {
+    const st = statSync(SETTINGS_PATH);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads settings.json. A missing file yields defaults; a file that is temporarily locked
+ * (antivirus, another reader) or unparsable yields `fallback` — the settings already in memory —
+ * instead of defaults, so a later write can never persist "defaults + one change" over the user's
+ * real settings (P2-4). `locked` = the file exists but could not be read this time.
+ */
+function readSettings(fallback = null) {
+  const keep = () => (fallback ? fallback : { ...DEFAULT_SETTINGS });
+  let raw;
+  try {
+    raw = readFileSync(SETTINGS_PATH, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return { settings: { ...DEFAULT_SETTINGS }, locked: false };
+    logLine(`settings.json unreadable (${err?.code || err?.message || err}); keeping ${fallback ? "in-memory settings" : "defaults"}`);
+    return { settings: keep(), locked: true };
   }
   try {
-    const parsed = JSON.parse(readFileSync(SETTINGS_PATH, "utf8"));
-    const { settings, repaired } = sanitizeSettings(parsed, DEFAULT_SETTINGS);
+    const { settings, repaired } = sanitizeSettings(JSON.parse(raw), DEFAULT_SETTINGS);
     if (repaired) {
       logLine("settings.json contained invalid or non-schema fields; auto-repaired");
       writeJsonAtomic(SETTINGS_PATH, settings, true);
     }
-    return settings;
+    return { settings, locked: false };
   } catch (err) {
-    logLine(`settings.json unreadable (${err?.message || err}); falling back to defaults`);
-    return { ...DEFAULT_SETTINGS };
+    logLine(`settings.json unparsable (${err?.message || err}); keeping ${fallback ? "in-memory settings" : "defaults"}`);
+    return { settings: keep(), locked: false };
   }
+}
+
+function loadSettings(fallback = null) {
+  return readSettings(fallback).settings;
+}
+
+/** Picks up external edits to settings.json (bumps `settingsRev` so open panels resync). */
+function reloadSettingsIfChanged() {
+  const stamp = settingsFileStamp();
+  if (stamp !== null && stamp === state.settingsStamp) return;
+  const { settings: next, locked } = readSettings(state.settings);
+  // A locked read keeps the old stamp, so the edit is picked up on the next refresh once unlocked.
+  if (locked) return;
+  const changed = JSON.stringify(next) !== JSON.stringify(state.settings);
+  state.settings = next;
+  state.settingsStamp = settingsFileStamp();
+  if (changed) state.settingsRev += 1;
+}
+
+let settingsLock = Promise.resolve();
+/** Serializes read-modify-write of settings so concurrent requests never merge onto the same stale base. */
+function withSettingsLock(fn) {
+  const run = settingsLock.then(fn, fn);
+  settingsLock = run.catch(() => {});
+  return run;
+}
+
+/**
+ * Reads settings.json for a read-modify-write cycle.
+ * Unlike `readSettings` (which falls back to memory during passive polls), transient lock errors
+ * are thrown so `updateSettingsAtomically` retries and never merges onto a stale in-memory base
+ * while another process is editing the file (P2-3 / P2-4).
+ */
+function readSettingsForWrite() {
+  let raw;
+  try {
+    raw = readFileSync(SETTINGS_PATH, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return { settings: { ...DEFAULT_SETTINGS }, raw: null };
+    throw err;
+  }
+  try {
+    const { settings } = sanitizeSettings(JSON.parse(raw), DEFAULT_SETTINGS);
+    return { settings, raw };
+  } catch (err) {
+    logLine(`settings.json unparsable before write (${err?.message || err}); using in-memory settings`);
+    return { settings: state.settings, raw };
+  }
+}
+
+/**
+ * Serialized read-merge-write for settings.json (P2-3 / P2-4).
+ * Every attempt re-reads the current file from disk, computes the next settings from that fresh
+ * base, and verifies the disk content has not changed before atomically renaming into place.
+ * On transient lock errors (or concurrent external edits), retries with fresh reads up to the
+ * bounded delay budget; throws 503 (locked) / 500 (other) without mutating memory on failure.
+ */
+async function updateSettingsAtomically(computeNext) {
+  return withSettingsLock(async () => {
+    const delays = DEFAULT_RETRY_DELAYS_MS;
+    let attempts = 0;
+    try {
+      return await withFileLock(SETTINGS_LOCK_PATH, async () => {
+        for (;;) {
+          attempts += 1;
+          try {
+            const { settings: diskBase, raw: rawBefore } = readSettingsForWrite();
+            const next = computeNext(diskBase);
+            await writeFileAtomic(SETTINGS_PATH, JSON.stringify(next, null, 2), {
+              delays: [],
+              beforeRename: () => {
+                let currentRaw;
+                try {
+                  currentRaw = readFileSync(SETTINGS_PATH, "utf8");
+                } catch (err) {
+                  if (err?.code === "ENOENT") currentRaw = null;
+                  else throw err;
+                }
+                if (currentRaw !== rawBefore) {
+                  throw Object.assign(new Error("settings.json changed on disk before rename"), { code: "EAGAIN" });
+                }
+              },
+            });
+            state.settings = next;
+            state.settingsStamp = settingsFileStamp();
+            state.settingsRev += 1;
+            return next;
+          } catch (err) {
+            if (isTransientFsError(err) && attempts <= delays.length) {
+              await new Promise((r) => setTimeout(r, delays[attempts - 1]));
+              continue;
+            }
+            throw Object.assign(err, { attempts });
+          }
+        }
+      });
+    } catch (err) {
+      const locked = isTransientFsError(err);
+      const totalAttempts = err?.attempts ?? Math.max(1, attempts);
+      logLine(`settings write failed after ${totalAttempts} attempt(s): ${err?.code || err?.message || err}`);
+      throw Object.assign(
+        new Error(locked ? "設定檔暫時被其他程式鎖定，這次變更沒有存檔，請稍後再試" : "設定寫入失敗，這次變更沒有存檔"),
+        { code: locked ? 503 : 500 },
+      );
+    }
+  });
 }
 
 function isHidden(settings, id) {
@@ -205,8 +337,7 @@ function isHidden(settings, id) {
 }
 
 function displayName(settings, acc) {
-  const alias = settings?.accountPrefs?.[acc.id]?.alias;
-  return typeof alias === "string" && alias.trim() ? alias.trim() : acc.name;
+  return accountDisplayName(acc, settings?.accountPrefs);
 }
 
 // ============================================================================
@@ -529,126 +660,25 @@ function computeBurnRate(acc, history, now) {
   return rate != null ? Math.round(rate * 3600 * 10) / 10 : null;
 }
 
-function bindingWindow(acc) {
-  const plain = (acc.primaryWindows ?? []).filter((w) => !w.label.includes(" "));
-  const pool = plain.length ? plain : (acc.primaryWindows ?? []);
-  return pool.length ? pool.reduce((a, b) => (b.remainingPercent < a.remainingPercent ? b : a)) : null;
-}
-
-function formatCountdown(secs) {
-  const s = Math.max(60, secs);
-  if (s < 3600) return `${Math.ceil(s / 60)} 分鐘後`;
-  if (s < 48 * 3600) return `${Math.round(s / 3600)} 小時後`;
-  return `${Math.round(s / 86400)} 天後`;
-}
-
-function evalResetWindow(acc, isWeekly, now) {
-  const eff = Math.max(0, Math.min(100, acc.effectiveRemaining));
-  const w = (acc.primaryWindows ?? [])
-    .filter((x) => !x.label.includes(" "))
-    .find((x) => {
-      const d = windowSecs(x.label);
-      return d != null && (isWeekly ? d >= 2 * 86400 : d < 2 * 86400);
-    });
-  if (!w || !w.resetAt || w.resetAt <= now) {
-    return { hasWindow: false, imminent: false, urgency: 0, resetAt: null, leftSecs: Number.MAX_SAFE_INTEGER, windowPct: eff, spendablePct: 0 };
-  }
-  const leftSecs = w.resetAt - now;
-  const windowPct = Math.max(0, Math.min(100, w.remainingPercent));
-  const spendablePct = Math.min(windowPct, eff);
-  const imminentCap = isWeekly ? WEEKLY_IMMINENT_SECS : SHORT_IMMINENT_SECS;
-  const imminent = spendablePct >= 10 && leftSecs <= imminentCap;
-  const urgency = imminent ? spendablePct / Math.max(0.1, leftSecs / 3600) : 0;
-  return { hasWindow: true, imminent, urgency, resetAt: w.resetAt, leftSecs, windowPct, spendablePct };
-}
-
-function compareResetStrategy(a, b, isWeekly, now) {
-  const ea = evalResetWindow(a, isWeekly, now);
-  const eb = evalResetWindow(b, isWeekly, now);
-  const aOk = ea.hasWindow && ea.spendablePct >= 10 ? 1 : 0;
-  const bOk = eb.hasWindow && eb.spendablePct >= 10 ? 1 : 0;
-  if (bOk !== aOk) return bOk - aOk;
-  const aImm = ea.imminent ? 1 : 0;
-  const bImm = eb.imminent ? 1 : 0;
-  if (bImm !== aImm) return bImm - aImm;
-  if (ea.imminent && eb.imminent) {
-    if (eb.urgency !== ea.urgency) return eb.urgency - ea.urgency;
-  } else if (aOk && bOk) {
-    const bucket = isWeekly ? WEEKLY_TIME_BUCKET_SECS : SHORT_TIME_BUCKET_SECS;
-    const ba = Math.floor(ea.leftSecs / bucket);
-    const bb = Math.floor(eb.leftSecs / bucket);
-    if (ba !== bb) return ba - bb;
-    if (eb.spendablePct !== ea.spendablePct) return eb.spendablePct - ea.spendablePct;
-    if (ea.leftSecs !== eb.leftSecs) return ea.leftSecs - eb.leftSecs;
-  }
-  return 0;
-}
-
-function buildPick(acc, strategy, forecasts, now, isActive = false) {
-  let resetAt = bindingWindow(acc)?.resetAt ?? null;
-  if (resetAt != null && resetAt <= now) resetAt = null;
-  let useBeforeReset = false;
-  const note = acc.status === "expired"
-    ? "憑證過期 · 上次額度"
-    : null;
-  const defaultReason = () => {
-    const plain = (acc.primaryWindows ?? []).filter((w) => !w.label.includes(" "));
-    return plain.length ? plain.map((w) => `${w.label} ${w.remainingPercent}%`).join(" / ") : `剩餘 ${acc.effectiveRemaining}%`;
-  };
-  let tag = "充裕";
-  let reason = defaultReason();
-  const s = strategy === "use_before_reset" ? "use_before_reset_weekly" : strategy;
-  if (isActive) {
-    tag = "使用中";
-    reason = defaultReason();
-  } else if (s === "use_before_reset_weekly") {
-    const ev = evalResetWindow(acc, true, now);
-    if (ev.hasWindow && ev.spendablePct >= 10) {
-      resetAt = ev.resetAt;
-      if (ev.imminent) {
-        useBeforeReset = true;
-        tag = "週將重設";
-      } else {
-        tag = "較早重設";
-      }
-      reason = `週額度剩 ${ev.windowPct}%，${formatCountdown(ev.resetAt - now)}重設`;
-    }
-  } else if (s === "use_before_reset_5h") {
-    const ev = evalResetWindow(acc, false, now);
-    if (ev.hasWindow && ev.spendablePct >= 10) {
-      resetAt = ev.resetAt;
-      if (ev.imminent) {
-        useBeforeReset = true;
-        tag = "5h 將重設";
-      } else {
-        tag = "較早重設";
-      }
-      reason = `5 小時剩 ${ev.windowPct}%，${formatCountdown(ev.resetAt - now)}重設`;
-    }
-  } else if (s === "soonest_reset") {
-    const resets = (acc.primaryWindows ?? []).filter((w) => !w.label.includes(" ") && w.resetAt > now).map((w) => w.resetAt);
-    const soon = resets.length ? Math.min(...resets) : null;
-    resetAt = soon;
-    tag = "最快重設";
-    reason = soon ? `${formatCountdown(soon - now)}重設` : defaultReason();
-  } else if (s === "risk_first") {
-    if (acc.status === "cooldown") { tag = "受限"; reason = "限流冷卻中"; }
-    else if (acc.status === "expired") { tag = "過期"; reason = "憑證過期（用一次即更新）"; }
-    else if (acc.effectiveRemaining === 0) { tag = "用盡"; reason = "已用完"; }
-    else if (forecasts[acc.id]) { tag = "偏低"; reason = `預計 ${formatCountdown(forecasts[acc.id].exhaustAt - now)} 用完`; }
-    else { tag = "偏低"; reason = `剩 ${acc.effectiveRemaining}%`; }
-  }
+/** Shapes one shared-ranking selection into the snapshot's `SmartPick` JSON (zh-TW text). */
+function toSmartPick(settings, entry, forecasts, now) {
+  const acc = { ...entry.acc, name: displayName(settings, entry.acc) };
+  const d = describePick(acc, entry.strategy, entry.isActive, forecasts, now);
   return {
     provider: acc.provider,
     accountId: acc.id,
     accountName: acc.name,
     effectiveRemaining: acc.effectiveRemaining,
-    reason,
-    tag,
-    resetAt,
-    useBeforeReset,
-    note,
+    reason: formatReason(d.reason, { now }),
+    tag: d.tag,
+    resetAt: d.resetAt,
+    useBeforeReset: d.useBeforeReset,
+    note: d.note,
   };
+}
+
+function rankableAccounts(accounts, settings) {
+  return prepareRankableAccounts(accounts, settings);
 }
 
 function detectActiveAccountId(discovered, now) {
@@ -664,93 +694,18 @@ function detectActiveAccountId(discovered, now) {
   return bestId;
 }
 
+/** Panel recommendations: same selection, order, and tags as Rust `ranking::compute_ranked_picks` (P2-6). */
 function computeRankedPicks(accounts, settings, forecasts, now, opts) {
-  const providerFilter = ["claude", "antigravity", "codex"].includes(opts.providerFilter) ? opts.providerFilter : null;
-  const visible = accounts.filter((a) => !a.t3Disabled && !isHidden(settings, a.id) && (!providerFilter || a.provider === providerFilter));
-  const strategy = opts.strategy ?? "use_before_reset_weekly";
-  const scope = providerFilter ? "global" : (opts.scope ?? "per_provider");
-  const limit = Math.max(1, Math.min(6, Number(opts.count ?? 1)));
-  const pinActive = Boolean(opts.pinActive);
-  const pinnedIds = Array.isArray(opts.pinnedIds) ? opts.pinnedIds : [];
-  const activeId = opts.activeId ?? null;
-  const out = [];
-  const taken = new Set();
-
-  if (strategy === "pinned") {
-    const byId = new Map(visible.map((a) => [a.id, a]));
-    for (const id of pinnedIds) {
-      if (out.length >= limit) break;
-      const acc = byId.get(id);
-      if (!acc || taken.has(acc.id)) continue;
-      const pk = buildPick({ ...acc, name: displayName(settings, acc) }, "most_left", forecasts, now);
-      pk.tag = "已釘選";
-      out.push(pk);
-      taken.add(acc.id);
-    }
-    return out;
-  }
-
-  if (pinActive && activeId) {
-    const activeAcc = visible.find((a) => a.id === activeId);
-    if (activeAcc && isUsableAccount(activeAcc)) {
-      const pk = buildPick({ ...activeAcc, name: displayName(settings, activeAcc) }, strategy, forecasts, now, true);
-      out.push(pk);
-      taken.add(activeAcc.id);
-    }
-  }
-
-  const rankList = (pool) => {
-    const s = strategy === "use_before_reset" ? "use_before_reset_weekly" : strategy;
-    const cmpMostLeft = (a, b) => b.effectiveRemaining - a.effectiveRemaining || a.name.toLowerCase().localeCompare(b.name.toLowerCase());
-    return [...pool].sort((a, b) => {
-      if (s === "use_before_reset_weekly") {
-        const d = compareResetStrategy(a, b, true, now);
-        return d || cmpMostLeft(a, b);
-      }
-      if (s === "use_before_reset_5h") {
-        const d = compareResetStrategy(a, b, false, now);
-        return d || cmpMostLeft(a, b);
-      }
-      if (s === "soonest_reset") {
-        const minR = (x) => {
-          const rs = (x.primaryWindows ?? []).filter((w) => !w.label.includes(" ") && w.resetAt > now).map((w) => w.resetAt);
-          return rs.length ? Math.min(...rs) : Number.MAX_SAFE_INTEGER;
-        };
-        return minR(a) - minR(b) || cmpMostLeft(a, b);
-      }
-      if (s === "risk_first") {
-        return compareRiskDesc(a, b, forecasts, now);
-      }
-      return cmpMostLeft(a, b);
-    });
-  };
-
-  const eligible = (a) => strategy === "risk_first" ? true : (isUsableAccount(a) && a.effectiveRemaining > 0);
-  const pickFrom = (pool, cap) => {
-    const nonExp = pool.filter((a) => a.status !== "expired");
-    const chosen = rankList(nonExp.length ? nonExp : pool).slice(0, cap);
-    for (const acc of chosen) {
-      out.push(buildPick({ ...acc, name: displayName(settings, acc) }, strategy, forecasts, now));
-      taken.add(acc.id);
-    }
-  };
-
-  if (scope === "per_provider") {
-    for (const prov of ["claude", "antigravity", "codex"]) {
-      const alreadyForProv = out.filter((p) => p.provider === prov).length;
-      const need = Math.max(0, limit - alreadyForProv);
-      if (need <= 0) continue;
-      const pool = visible.filter((a) => a.provider === prov && !taken.has(a.id) && eligible(a));
-      if (pool.length) pickFrom(pool, need);
-    }
-  } else {
-    const need = Math.max(0, limit - out.length);
-    if (need > 0) {
-      const pool = visible.filter((a) => !taken.has(a.id) && eligible(a));
-      if (pool.length) pickFrom(pool, need);
-    }
-  }
-  return out;
+  const entries = selectRankedPicks(rankableAccounts(accounts, settings), forecasts, {
+    strategy: opts.strategy ?? "use_before_reset_weekly",
+    scope: opts.scope ?? "per_provider",
+    count: opts.count ?? 1,
+    pinActive: Boolean(opts.pinActive),
+    activeId: opts.activeId ?? null,
+    pinnedIds: Array.isArray(opts.pinnedIds) ? opts.pinnedIds : [],
+    providerFilter: opts.providerFilter,
+  }, now);
+  return entries.map((e) => toSmartPick(settings, e, forecasts, now));
 }
 
 function computePicks(accounts, settings, forecasts, now) {
@@ -765,38 +720,17 @@ function computePicks(accounts, settings, forecasts, now) {
   });
 }
 
+/** Web HUD slots: the exact selection the Tauri pet makes in `src/focus.ts` (shared `selectHudPicks`). */
 function computeHudPicks(accounts, settings, forecasts, now) {
-  const hudCount = Math.max(1, Math.min(4, Number(settings.hudCount ?? 2)));
-  const hudScope = hudCount < 2 ? "global" : (settings.hudScope ?? "per_provider");
-  const countArg = hudScope === "per_provider" ? 1 : hudCount;
-  const picks = computeRankedPicks(accounts, settings, forecasts, now, {
+  const entries = selectHudPicks(rankableAccounts(accounts, settings), forecasts, {
     strategy: settings.hudStrategy ?? "use_before_reset_weekly",
-    scope: hudScope,
-    count: countArg,
+    scope: settings.hudScope ?? "per_provider",
+    count: settings.hudCount ?? 2,
     pinActive: settings.hudPinActive !== false,
-    pinnedIds: settings.hudPinnedIds ?? [],
     activeId: state.activeAccountId,
-  });
-  if (hudScope === "per_provider" && picks.length < hudCount) {
-    // Top up remaining slots across all providers if fewer providers than hudCount
-    const taken = new Set(picks.map((p) => p.accountId));
-    const extra = computeRankedPicks(accounts, settings, forecasts, now, {
-      strategy: settings.hudStrategy ?? "use_before_reset_weekly",
-      scope: "global",
-      count: hudCount,
-      pinActive: false,
-      pinnedIds: settings.hudPinnedIds ?? [],
-      activeId: null,
-    });
-    for (const pk of extra) {
-      if (picks.length >= hudCount) break;
-      if (!taken.has(pk.accountId)) {
-        picks.push(pk);
-        taken.add(pk.accountId);
-      }
-    }
-  }
-  return picks.slice(0, hudCount);
+    pinnedIds: settings.hudPinnedIds ?? [],
+  }, now);
+  return entries.map((e) => toSmartPick(settings, e, forecasts, now));
 }
 
 function computeOverallScore(accounts, settings) {
@@ -1001,6 +935,9 @@ class NotifyStateStore {
 
 const state = {
   settings: loadSettings(),
+  settingsStamp: null,
+  // Starts at boot time so a restarted server never reports a lower rev than an open panel saw.
+  settingsRev: Date.now(),
   cache: new QuotaCache(),
   history: new HistoryStore(),
   notifyState: new NotifyStateStore(),
@@ -1455,8 +1392,8 @@ async function runRefresh(reason = "scheduled") {
 
 async function _doRefresh(reason) {
   const now = nowSec();
-  // Reload settings if edited externally while running.
-  state.settings = loadSettings();
+  // Reload settings if edited externally while running (a locked/corrupt file keeps the in-memory copy).
+  reloadSettingsIfChanged();
   setPriceOverrides(state.settings.modelPrices);
 
   const allDiscovered = discoverAccounts(state.settings.extraAccountDirs);
@@ -1739,9 +1676,13 @@ async function handleInvoke(cmd, args, ctx = {}) {
   const decorateSnapshot = (snap) => {
     if (!snap) return snap;
     const canRefreshOfficialAgy = dispositions.canRefreshQuota({ isLoopback, headers: ctx.headers });
+    // `settings` and `settingsRev` always describe the same saved state (a snapshot built before an
+    // external settings.json edit was picked up must not pair old settings with the new rev).
+    const settingsRev = state.settingsRev;
+    const settings = state.settings;
     return isLoopback
-      ? { ...snap, canRefreshOfficialAgy, petPrivacyShield: Date.now() < (state.petPrivacyShieldUntil ?? 0) }
-      : { ...snap, canRefreshOfficialAgy };
+      ? { ...snap, settings, settingsRev, canRefreshOfficialAgy, petPrivacyShield: Date.now() < (state.petPrivacyShieldUntil ?? 0) }
+      : { ...snap, settings, settingsRev, canRefreshOfficialAgy };
   };
 
   if (cmd === "get_snapshot") {
@@ -1960,8 +1901,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
   if (cmd === "set_panel_pinned") {
     requireLoopback();
     const pinned = Boolean(args?.pinned);
-    state.settings = { ...state.settings, panelPinned: pinned };
-    writeJsonAtomic(SETTINGS_PATH, state.settings, true);
+    await updateSettingsAtomically((cur) => ({ ...cur, panelPinned: pinned }));
     if (state.snapshot) state.snapshot = buildSnapshot(state.snapshot.accounts, nowSec());
     return null;
   }
@@ -1971,13 +1911,12 @@ async function handleInvoke(cmd, args, ctx = {}) {
   }
   if (cmd === "clear_custom_images") {
     requireLoopback();
-    state.settings = {
-      ...state.settings,
+    await updateSettingsAtomically((cur) => ({
+      ...cur,
       customImageWorking: null,
       customImageSweating: null,
       customImageSleeping: null,
-    };
-    writeJsonAtomic(SETTINGS_PATH, state.settings, true);
+    }));
     if (state.snapshot) state.snapshot = buildSnapshot(state.snapshot.accounts, nowSec());
     return decorateSnapshot(state.snapshot ?? (await runRefresh("startup")));
   }
@@ -2109,19 +2048,26 @@ async function handleInvoke(cmd, args, ctx = {}) {
     };
   }
   if (cmd === "update_settings") {
+    // Preferred: `{ patch }` = only the keys this client changed (P2-3). Legacy: `{ newSettings }`
+    // (partial objects merge the same way; full objects from old clients still replace every key).
+    const patch = args?.patch;
     const next = args?.newSettings;
-    if (!isPlainObject(next)) {
-      throw Object.assign(new Error("missing or invalid newSettings"), { code: 400 });
+    if (!isPlainObject(patch) && !isPlainObject(next)) {
+      throw Object.assign(new Error("missing or invalid patch / newSettings"), { code: 400 });
     }
-    const prevAutostart = Boolean(state.settings.launchAtStartup);
-    const prevMobile = state.settings.mobileEnabled !== false;
-    const prevPort = validPort(state.settings.mobilePort, currentPort);
-    const prevAgyRefreshSecs = normalizeAgyActiveRefreshSecs(state.settings.agyActiveRefreshSecs);
-    const prevIgnored = new Set(Array.isArray(state.settings.ignoredAccounts) ? state.settings.ignoredAccounts : []);
-    const merged = mergeSettingsUpdate(state.settings, next, { isLoopback, defaultPort: prevPort });
-    state.settings = merged;
+    let prevAutostart, prevMobile, prevPort, prevAgyRefreshSecs, prevIgnored;
+    const merged = await updateSettingsAtomically((diskBase) => {
+      prevAutostart = Boolean(state.settings.launchAtStartup);
+      prevMobile = state.settings.mobileEnabled !== false;
+      prevPort = validPort(state.settings.mobilePort, currentPort);
+      prevAgyRefreshSecs = normalizeAgyActiveRefreshSecs(state.settings.agyActiveRefreshSecs);
+      prevIgnored = new Set(Array.isArray(state.settings.ignoredAccounts) ? state.settings.ignoredAccounts : []);
+      const basePort = validPort(diskBase.mobilePort, currentPort);
+      return isPlainObject(patch)
+        ? applySettingsPatch(diskBase, patch, { isLoopback, defaultPort: basePort }).settings
+        : mergeSettingsUpdate(diskBase, next, { isLoopback, defaultPort: basePort });
+    });
     setPriceOverrides(merged.modelPrices);
-    writeJsonAtomic(SETTINGS_PATH, merged, true);
     if (isLoopback) {
       if (Boolean(merged.launchAtStartup) !== prevAutostart) {
         syncAutostartShortcut(Boolean(merged.launchAtStartup));
@@ -2159,10 +2105,13 @@ async function handleInvoke(cmd, args, ctx = {}) {
     return decorateSnapshot(state.snapshot ?? (await runRefresh("startup")));
   }
   if (cmd === "get_auto_relay_status") {
-    return autoRelay.getStatus();
+    return { ...autoRelay.getStatus(), canToggle: dispositions.canToggleAutoRelay({ isLoopback, headers: ctx.headers }) };
   }
   if (cmd === "set_auto_relay_enabled") {
-    return autoRelay.setEnabled(Boolean(args?.enabled));
+    // Turning auto-relay on makes DeskCat dispatch work to executor webhooks: loopback, or a phone
+    // paired with the dedicated `set_auto_relay_enabled` scope only (P2-1).
+    dispositions.authorizeAutoRelayToggle({ isLoopback, headers: ctx.headers });
+    return { ...autoRelay.setEnabled(Boolean(args?.enabled)), canToggle: true };
   }
   if (cmd === "scan_auto_relay_now") {
     if (!isLoopback) throw Object.assign(new Error("loopback only"), { code: 403 });

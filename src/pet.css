@@ -290,7 +290,8 @@ body {
   background: color-mix(in srgb, var(--ag) 14%, transparent);
 }
 
-.hud-pill.pin {
+.hud-pill.pin,
+.hud-pill.local {
   color: var(--label-2);
   background: var(--fill);
 }

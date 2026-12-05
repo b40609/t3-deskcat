@@ -295,35 +295,15 @@ async fn remote_invoke(
         }
         "account_sources" => json(serde_json::to_value(account_sources())),
         "update_settings" => {
-            let mut next: AppSettings = serde_json::from_value(args.get("newSettings").cloned().unwrap_or_default())
-                .map_err(|e| (400u16, e.to_string()))?;
-            let cur = state.0.lock().map(|g| g.settings.clone()).map_err(|_| (500u16, "state".to_string()))?;
-            next.launch_at_startup = cur.launch_at_startup;
-            next.show_pet = cur.show_pet;
-            next.hotkey = cur.hotkey.clone();
-            next.drawer_hotkey = cur.drawer_hotkey.clone();
-            next.pet_privacy_mask = cur.pet_privacy_mask;
-            next.panel_position = cur.panel_position.clone();
-            next.panel_pinned = cur.panel_pinned;
-            next.panel_x = cur.panel_x;
-            next.panel_y = cur.panel_y;
-            next.panel_width = cur.panel_width;
-            next.panel_height = cur.panel_height;
-            next.pet_x = cur.pet_x;
-            next.pet_y = cur.pet_y;
-            next.hud_count = cur.hud_count;
-            next.hud_layout = cur.hud_layout.clone();
-            next.hud_strategy = cur.hud_strategy.clone();
-            next.hud_scope = cur.hud_scope.clone();
-            next.hud_pin_active = cur.hud_pin_active;
-            next.hud_pinned_ids = cur.hud_pinned_ids.clone();
-            next.extra_account_dirs = cur.extra_account_dirs.clone();
-            next.mobile_enabled = cur.mobile_enabled;
-            next.mobile_port = cur.mobile_port;
-            next.custom_image_working = cur.custom_image_working.clone();
-            next.custom_image_sweating = cur.custom_image_sweating.clone();
-            next.custom_image_sleeping = cur.custom_image_sleeping.clone();
-            let snap = update_settings(app.clone(), app.state::<SharedState>(), next).map_err(|e| (400u16, e))?;
+            // Preferred `{ patch }`: only the keys the phone changed (P2-3); legacy `{ newSettings }`.
+            // The phone's change is computed from the settings read under the same lock that saves
+            // them, so a desktop save in between (e.g. ignored accounts) is never rolled back (P2-7).
+            let patch = args.get("patch").and_then(|p| p.as_object()).cloned();
+            let legacy = args.get("newSettings").cloned().unwrap_or_default();
+            let snap = apply_settings_update(&app, &app.state::<SharedState>(), |cur| {
+                remote_settings_from(cur, patch.as_ref(), legacy)
+            })
+            .map_err(|e| (400u16, e))?;
             let _ = app.emit("snapshot-updated", &snap);
             json(serde_json::to_value(snap))
         }
@@ -461,11 +441,49 @@ async fn rescan_accounts(
     Ok(run_refresh(&app, &state, RefreshReason::DiscoverOnly).await)
 }
 
+/// Phone settings write: patch (or legacy full object) applied to `cur`, desktop-only keys kept.
+fn remote_settings_from(
+    cur: &AppSettings,
+    patch: Option<&serde_json::Map<String, serde_json::Value>>,
+    legacy: serde_json::Value,
+) -> Result<AppSettings, String> {
+    let mut next: AppSettings = match patch {
+        Some(patch) => settings::apply_patch(cur, patch)?,
+        None => serde_json::from_value(legacy).map_err(|e| e.to_string())?,
+    };
+    settings::keep_desktop_only(&mut next, cur);
+    Ok(next)
+}
+
 #[tauri::command]
 fn update_settings(
     app: AppHandle,
     state: tauri::State<SharedState>,
     new_settings: AppSettings,
+) -> Result<DashboardSnapshot, String> {
+    apply_settings_update(&app, &state, move |_| Ok(new_settings))
+}
+
+/// Adopts all persisted settings from disk (typed fields and unknown `extra` keys alike) while
+/// preserving live window geometry/pin state owned by Tauri window handlers, so a concurrent Node
+/// write is never overwritten by a stale in-memory Tauri copy (P2-3 / R3-2).
+fn merge_disk_settings_into(mem: &mut AppSettings, mut disk: AppSettings, panel_pinned: bool) {
+    disk.panel_pinned = panel_pinned;
+    disk.panel_x = mem.panel_x.or(disk.panel_x);
+    disk.panel_y = mem.panel_y.or(disk.panel_y);
+    disk.panel_width = mem.panel_width.or(disk.panel_width);
+    disk.panel_height = mem.panel_height.or(disk.panel_height);
+    disk.pet_x = mem.pet_x.or(disk.pet_x);
+    disk.pet_y = mem.pet_y.or(disk.pet_y);
+    *mem = disk;
+}
+
+/// Saves the settings `build` derives from the current ones. `build` runs while the state lock is
+/// held, so read-modify-write callers (the phone) can never base their change on a stale copy.
+fn apply_settings_update(
+    app: &AppHandle,
+    state: &SharedState,
+    build: impl FnOnce(&AppSettings) -> Result<AppSettings, String>,
 ) -> Result<DashboardSnapshot, String> {
     let old_startup;
     let new_startup;
@@ -487,12 +505,24 @@ fn update_settings(
     let mut updated_snapshot;
     {
         let mut guard = state.0.lock().map_err(|_| "State poisoned".to_string())?;
+        // Hold the shared cross-process lockfile (`settings.json.lock`) across read-merge-save so
+        // Tauri and the Node web server never interleave and clobber each other's writes (P2-3).
+        let _file_lock = settings::acquire_settings_lock()?;
+        if let Some(disk) = settings::load_settings_if_exists() {
+            let panel_pinned = guard.panel_pinned;
+            merge_disk_settings_into(&mut guard.settings, disk, panel_pinned);
+        }
         old_startup = guard.settings.launch_at_startup;
         old_hotkey = guard.settings.hotkey.clone();
         old_drawer_hotkey = guard.settings.drawer_hotkey.clone();
         old_panel_position = guard.settings.panel_position.clone();
-        let mut clean = new_settings;
+        let mut clean = build(&guard.settings)?;
         settings::sanitize(&mut clean);
+        // Keep fields this build does not model (the web edition's keys) even when the caller's
+        // object omitted them, so a Tauri save never drops them from the shared file (P2-7).
+        for (k, v) in &guard.settings.extra {
+            clean.extra.entry(k.clone()).or_insert_with(|| v.clone());
+        }
 
         // Keep window bounds and pin state owned by the backend window event handlers
         // so stale coordinates cached in the frontend settings object never clobber recent drags/resizes.
@@ -513,7 +543,7 @@ fn update_settings(
             clean.custom_image_sleeping = guard.settings.custom_image_sleeping.clone();
         }
 
-        settings::save_settings(&clean)?;
+        settings::save_settings_unlocked(&clean)?;
         guard.settings = clean.clone();
         usage_stats::set_price_overrides(&clean.model_prices);
         lang_changed = i18n::set_lang(&clean.language);
@@ -910,10 +940,15 @@ fn clear_custom_images(
 ) -> Result<DashboardSnapshot, String> {
     let snap_clone = {
         let mut guard = state.0.lock().map_err(|_| "State poisoned".to_string())?;
+        let _file_lock = settings::acquire_settings_lock()?;
+        if let Some(disk) = settings::load_settings_if_exists() {
+            let panel_pinned = guard.panel_pinned;
+            merge_disk_settings_into(&mut guard.settings, disk, panel_pinned);
+        }
         guard.settings.custom_image_working = None;
         guard.settings.custom_image_sweating = None;
         guard.settings.custom_image_sleeping = None;
-        settings::save_settings(&guard.settings)?;
+        settings::save_settings_unlocked(&guard.settings)?;
         let clean_settings = guard.settings.clone();
         if let Some(ref mut snap) = guard.snapshot {
             snap.settings = clean_settings;
@@ -4196,6 +4231,79 @@ mod live_probe_tests {
         );
         assert_eq!(total_false_stale, 0, "must never emit false stale without error");
         assert_eq!(total_429, 0, "soak test must not trigger any 429 rate limits");
+    }
+
+    #[test]
+    fn remote_settings_update_under_single_lock_preserves_desktop_ignored_accounts() {
+        let shared = Mutex::new(AppSettings {
+            ignored_accounts: vec!["c:old".into()],
+            language: "zh-TW".into(),
+            ..Default::default()
+        });
+        // Desktop writes a new ignored_accounts list before the phone enters the settings lock.
+        {
+            let mut cur = shared.lock().unwrap();
+            cur.ignored_accounts = vec!["c:desktop-hidden".into()];
+        }
+        // Phone computes its patch against the latest state inside the same lock (mirroring
+        // `remote_invoke` -> `apply_settings_update` -> `remote_settings_from`).
+        let patch = serde_json::json!({ "language": "en", "ignoredAccounts": [] });
+        {
+            let mut cur = shared.lock().unwrap();
+            let next = remote_settings_from(&cur, patch.as_object(), serde_json::Value::Null).unwrap();
+            *cur = next;
+        }
+        let final_settings = shared.lock().unwrap();
+        assert_eq!(final_settings.language, "en");
+        assert_eq!(
+            final_settings.ignored_accounts,
+            vec!["c:desktop-hidden".to_string()],
+            "phone update must never roll back a desktop ignored_accounts change"
+        );
+    }
+
+    #[test]
+    fn remote_invoke_update_settings_computes_and_saves_in_one_lock() {
+        let src = include_str!("lib.rs");
+        let start = src.find("\"update_settings\" => {").expect("remote update_settings arm");
+        let end = src[start..].find("_ => Err((403").expect("end of remote_invoke match");
+        let arm = &src[start..start + end];
+        assert!(
+            arm.contains("apply_settings_update(") && arm.contains("remote_settings_from("),
+            "remote update_settings must compute under apply_settings_update's single lock"
+        );
+        assert!(
+            !arm.contains("state.0.lock()"),
+            "remote update_settings must not pre-read settings in a separate lock before saving"
+        );
+    }
+
+    #[test]
+    fn merge_disk_settings_preserves_node_typed_fields_and_live_window_geometry() {
+        let mut mem = AppSettings {
+            account_sort: "smart".into(),
+            language: "zh-TW".into(),
+            panel_x: Some(420),
+            panel_y: Some(180),
+            ..Default::default()
+        };
+        // Node concurrently updated both a typed field (`account_sort`) and an extra field on disk.
+        let mut disk = AppSettings {
+            account_sort: "name".into(),
+            language: "zh-TW".into(),
+            ..Default::default()
+        };
+        disk.extra.insert("agyActiveRefreshSecs".into(), serde_json::json!(300));
+
+        merge_disk_settings_into(&mut mem, disk, true);
+        let patch = serde_json::json!({ "language": "en" });
+        let next = remote_settings_from(&mem, patch.as_object(), serde_json::Value::Null).unwrap();
+        assert_eq!(next.account_sort, "name", "Node's typed account_sort survives Tauri phone patch");
+        assert_eq!(next.language, "en", "phone language change applies");
+        assert_eq!(next.extra.get("agyActiveRefreshSecs"), Some(&serde_json::json!(300)));
+        assert!(next.panel_pinned, "live pin state preserved");
+        assert_eq!(next.panel_x, Some(420), "live window X preserved");
+        assert_eq!(next.panel_y, Some(180), "live window Y preserved");
     }
 }
 

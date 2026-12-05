@@ -1,4 +1,4 @@
-import { call, isRemote } from "./bridge";
+import { call, isRemote, saveSettings } from "./bridge";
 import { applyI18n, locale, setLang, t } from "./i18n";
 import { buildAccountLabelMap, prettyModelName } from "./modelFormat";
 import type { AppSettings, Cost, DashboardSnapshot, Price, ProviderKind, ReportRow, UsageReport } from "./types";
@@ -349,7 +349,7 @@ async function commitPrices(modelPrices: Record<string, Price>) {
   const latest = await call<AppSettings>("get_settings").catch(() => settings);
   if (!latest) return;
   settings = { ...latest, modelPrices };
-  await call("update_settings", { newSettings: settings });
+  await saveSettings({ modelPrices }, settings as unknown as Record<string, unknown>);
   await load();
 }
 

@@ -1,39 +1,181 @@
 use crate::models::{AccountPref, AppSettings};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const RETRY_DELAYS_MS: &[u64] = &[20, 40, 80, 160, 320, 640];
+const STALE_LOCK_MS: u64 = 10_000;
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub fn config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("t3-deskcat").join("settings.json"))
 }
 
-pub fn load_settings() -> AppSettings {
-    let Some(path) = config_path() else {
-        return AppSettings::default();
-    };
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return AppSettings::default();
-    };
-    let mut parsed: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
-    sanitize(&mut parsed);
-    parsed
+pub fn lock_path_for(settings_path: &Path) -> PathBuf {
+    let mut os = settings_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
 }
 
-pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
+/// Cross-process advisory lockfile guard (`settings.json.lock`), shared with Node `withFileLock`
+/// so Node and Tauri never interleave read-merge-write on the shared `settings.json` (P2-3).
+pub struct SettingsFileLock {
+    path: PathBuf,
+}
+
+impl Drop for SettingsFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn is_transient_io_err(err: &std::io::Error) -> bool {
+    if matches!(err.kind(), ErrorKind::PermissionDenied | ErrorKind::WouldBlock | ErrorKind::Interrupted) {
+        return true;
+    }
+    // Windows ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+pub fn acquire_file_lock_at(
+    lock_path: &Path,
+    delays_ms: &[u64],
+    stale_ms: u64,
+) -> Result<SettingsFileLock, String> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Failed to create settings directory: {err}"))?;
+    }
+    let mut reclaim_os = lock_path.as_os_str().to_os_string();
+    reclaim_os.push(".reclaim");
+    let reclaim_path = PathBuf::from(reclaim_os);
+
+    let create_lock = |p: &Path| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(p)?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let _ = write!(f, r#"{{"pid":{},"ts":{}}}"#, std::process::id(), ts);
+        Ok(())
+    };
+    let is_stale = |p: &Path, limit_ms: u64| -> bool {
+        fs::metadata(p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .is_some_and(|age| age >= Duration::from_millis(limit_ms))
+    };
+
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        match create_lock(lock_path) {
+            Ok(()) => return Ok(SettingsFileLock { path: lock_path.to_path_buf() }),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                if is_stale(lock_path, stale_ms) {
+                    // Serialize stale-lock reclamation through a dedicated reclaim lockfile (matches Node).
+                    match create_lock(&reclaim_path) {
+                        Ok(()) => {
+                            let _reclaim_guard = SettingsFileLock { path: reclaim_path.clone() };
+                            if is_stale(lock_path, stale_ms) {
+                                let _ = fs::remove_file(lock_path);
+                                if create_lock(lock_path).is_ok() {
+                                    return Ok(SettingsFileLock { path: lock_path.to_path_buf() });
+                                }
+                            }
+                        }
+                        Err(r_err) if r_err.kind() == ErrorKind::AlreadyExists => {
+                            if is_stale(&reclaim_path, stale_ms.saturating_mul(2).max(1000)) {
+                                let _ = fs::remove_file(&reclaim_path);
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if attempts > delays_ms.len() {
+                    return Err(format!("settings.json is temporarily locked ({})", lock_path.display()));
+                }
+                std::thread::sleep(Duration::from_millis(delays_ms[attempts - 1]));
+            }
+            Err(err) if is_transient_io_err(&err) && attempts <= delays_ms.len() => {
+                std::thread::sleep(Duration::from_millis(delays_ms[attempts - 1]));
+            }
+            Err(err) => return Err(format!("Failed to acquire settings lock: {err}")),
+        }
+    }
+}
+
+pub fn acquire_settings_lock() -> Result<SettingsFileLock, String> {
+    let path = config_path().ok_or_else(|| "Unable to resolve config directory".to_string())?;
+    acquire_file_lock_at(&lock_path_for(&path), RETRY_DELAYS_MS, STALE_LOCK_MS)
+}
+
+pub fn load_settings_from(path: &Path) -> Option<AppSettings> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut parsed: AppSettings = serde_json::from_str(&raw).ok()?;
+    sanitize(&mut parsed);
+    Some(parsed)
+}
+
+pub fn load_settings_if_exists() -> Option<AppSettings> {
+    let path = config_path()?;
+    load_settings_from(&path)
+}
+
+pub fn load_settings() -> AppSettings {
+    load_settings_if_exists().unwrap_or_default()
+}
+
+pub fn save_settings_to_unlocked(path: &Path, settings: &AppSettings) -> Result<(), String> {
     let mut clean = settings.clone();
     sanitize(&mut clean);
 
-    let path = config_path().ok_or_else(|| "Unable to resolve config directory".to_string())?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("Failed to create settings directory: {err}"))?;
     }
     let body = serde_json::to_string_pretty(&clean)
         .map_err(|err| format!("Failed to serialize settings: {err}"))?;
-    // Write to a temp file then rename, so a crash or shutdown mid-write cannot
-    // leave a truncated settings.json (which would silently reset everything).
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, body).map_err(|err| format!("Failed to write settings: {err}"))?;
-    fs::rename(&tmp, &path).map_err(|err| format!("Failed to replace settings: {err}"))
+    // Unique temp path per write + fsync + bounded retry on transient Windows locks, never leaving strays.
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_os);
+
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, path)
+        })();
+        match write_res {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_io_err(&err) && attempts <= RETRY_DELAYS_MS.len() => {
+                std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempts - 1]));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Failed to replace settings: {err}"));
+            }
+        }
+    }
+}
+
+pub fn save_settings_unlocked(settings: &AppSettings) -> Result<(), String> {
+    let path = config_path().ok_or_else(|| "Unable to resolve config directory".to_string())?;
+    save_settings_to_unlocked(&path, settings)
+}
+
+pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
+    let _lock = acquire_settings_lock()?;
+    save_settings_unlocked(settings)
 }
 
 pub fn sanitize(s: &mut AppSettings) {
@@ -136,6 +278,75 @@ pub fn sanitize(s: &mut AppSettings) {
     }
     let mut seen_ign = std::collections::HashSet::new();
     s.ignored_accounts.retain(|id| !id.trim().is_empty() && seen_ign.insert(id.clone()));
+}
+
+/// Settings a phone may never change, whatever it sends (mirrors Node `DESKTOP_ONLY_KEYS`):
+/// start with Windows, hotkeys, window/pet geometry, the HUD, account folders, ignored
+/// accounts, the phone server itself, custom pet images, and every field this build does not
+/// model (`extra`, e.g. the web edition's `agyActiveRefreshSecs`).
+pub fn keep_desktop_only(next: &mut AppSettings, cur: &AppSettings) {
+    next.launch_at_startup = cur.launch_at_startup;
+    next.show_pet = cur.show_pet;
+    next.hotkey = cur.hotkey.clone();
+    next.drawer_hotkey = cur.drawer_hotkey.clone();
+    next.pet_privacy_mask = cur.pet_privacy_mask;
+    next.panel_position = cur.panel_position.clone();
+    next.panel_pinned = cur.panel_pinned;
+    next.panel_x = cur.panel_x;
+    next.panel_y = cur.panel_y;
+    next.panel_width = cur.panel_width;
+    next.panel_height = cur.panel_height;
+    next.pet_x = cur.pet_x;
+    next.pet_y = cur.pet_y;
+    next.hud_count = cur.hud_count;
+    next.hud_layout = cur.hud_layout.clone();
+    next.hud_strategy = cur.hud_strategy.clone();
+    next.hud_scope = cur.hud_scope.clone();
+    next.hud_pin_active = cur.hud_pin_active;
+    next.hud_pinned_ids = cur.hud_pinned_ids.clone();
+    next.extra_account_dirs = cur.extra_account_dirs.clone();
+    next.ignored_accounts = cur.ignored_accounts.clone();
+    next.mobile_enabled = cur.mobile_enabled;
+    next.mobile_port = cur.mobile_port;
+    next.custom_image_working = cur.custom_image_working.clone();
+    next.custom_image_sweating = cur.custom_image_sweating.clone();
+    next.custom_image_sleeping = cur.custom_image_sleeping.clone();
+    next.extra = cur.extra.clone();
+}
+
+/// Applies a phone's partial settings patch (P2-3): only keys the current settings already have
+/// are accepted (unknown junk is ignored), top-level values replace, and `accountPrefs` merges per
+/// account id (`null` removes that account's prefs). Desktop-only keys still need
+/// `keep_desktop_only` afterwards.
+pub fn apply_patch(
+    cur: &AppSettings,
+    patch: &serde_json::Map<String, serde_json::Value>,
+) -> Result<AppSettings, String> {
+    let mut base = serde_json::to_value(cur).map_err(|e| e.to_string())?;
+    let obj = base.as_object_mut().ok_or_else(|| "settings are not an object".to_string())?;
+    for (k, v) in patch {
+        if !obj.contains_key(k) {
+            continue;
+        }
+        if k == "accountPrefs" {
+            let Some(incoming) = v.as_object() else { continue };
+            if let Some(prefs) = obj.get_mut(k).and_then(|p| p.as_object_mut()) {
+                for (id, pref) in incoming {
+                    if pref.is_null() {
+                        prefs.remove(id);
+                    } else if pref.is_object() {
+                        prefs.insert(id.clone(), pref.clone());
+                    }
+                }
+            }
+        } else {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    let mut next: AppSettings =
+        serde_json::from_value(base).map_err(|e| format!("invalid settings patch: {e}"))?;
+    sanitize(&mut next);
+    Ok(next)
 }
 
 #[cfg(test)]
@@ -283,5 +494,118 @@ mod tests {
         let custom_raw = raw.replace("\"desk_cat\"", "\"custom\"");
         let custom_parsed: AppSettings = serde_json::from_str(&custom_raw).unwrap();
         assert_eq!(custom_parsed.pet_theme, PetTheme::Custom);
+    }
+
+    /// P2-7: the Node web edition shares settings.json; fields Tauri does not model (e.g.
+    /// `agyActiveRefreshSecs`) must survive a Tauri load -> save round trip.
+    #[test]
+    fn unknown_node_fields_survive_a_tauri_round_trip() {
+        let mut v = serde_json::to_value(AppSettings::default()).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.insert("agyActiveRefreshSecs".into(), serde_json::json!(300));
+        obj.insert("futureNodeFlag".into(), serde_json::json!({"nested": [1, 2]}));
+        let parsed: AppSettings = serde_json::from_value(v).unwrap();
+        assert_eq!(parsed.extra.get("agyActiveRefreshSecs"), Some(&serde_json::json!(300)));
+        let mut clean = parsed.clone();
+        sanitize(&mut clean);
+        let out = serde_json::to_value(&clean).unwrap();
+        assert_eq!(out["agyActiveRefreshSecs"], serde_json::json!(300));
+        assert_eq!(out["futureNodeFlag"], serde_json::json!({"nested": [1, 2]}));
+        // Known fields are never duplicated into `extra`.
+        assert!(!clean.extra.contains_key("petSize"));
+        assert!(out["petSize"].is_number());
+    }
+
+    #[test]
+    fn remote_patch_only_touches_sent_keys_and_merges_prefs_per_account() {
+        let mut cur = AppSettings::default();
+        cur.account_sort = "name".into();
+        cur.language = "zh-TW".into();
+        cur.account_prefs.insert("a".into(), AccountPref { alias: Some("Work".into()), ..Default::default() });
+        cur.account_prefs.insert("b".into(), AccountPref { hidden: true, ..Default::default() });
+        cur.extra.insert("agyActiveRefreshSecs".into(), serde_json::json!(300));
+
+        // A stale phone changes only the language: the desktop's fresh accountSort must survive.
+        let patch = serde_json::json!({
+            "language": "en",
+            "accountPrefs": { "c": { "alias": "New" }, "b": null },
+            "bogusKey": 1
+        });
+        let next = apply_patch(&cur, patch.as_object().unwrap()).unwrap();
+        assert_eq!(next.language, "en");
+        assert_eq!(next.account_sort, "name", "keys the patch did not name stay as they are");
+        assert_eq!(next.account_prefs["a"].alias.as_deref(), Some("Work"), "untouched account kept");
+        assert!(!next.account_prefs.contains_key("b"), "null removes that account's prefs");
+        assert_eq!(next.account_prefs["c"].alias.as_deref(), Some("New"));
+        assert!(!next.extra.contains_key("bogusKey"), "unknown junk is ignored");
+        assert_eq!(next.extra.get("agyActiveRefreshSecs"), Some(&serde_json::json!(300)));
+
+        let bad = serde_json::json!({ "petSize": "huge" });
+        assert!(apply_patch(&cur, bad.as_object().unwrap()).is_err(), "wrong types are rejected (400)");
+    }
+
+    #[test]
+    fn phone_can_never_change_desktop_only_keys_including_ignored_accounts() {
+        let mut cur = AppSettings::default();
+        cur.ignored_accounts = vec!["ag:old".into()];
+        cur.hotkey = "Ctrl+Alt+Q".into();
+        cur.mobile_port = 8765;
+        cur.extra.insert("agyActiveRefreshSecs".into(), serde_json::json!(300));
+        let mut next = cur.clone();
+        next.ignored_accounts = vec![];
+        next.hotkey = "Ctrl+X".into();
+        next.mobile_port = 9999;
+        next.extra.insert("agyActiveRefreshSecs".into(), serde_json::json!(60));
+        next.extra.insert("injected".into(), serde_json::json!(true));
+        next.language = "ja".into();
+        keep_desktop_only(&mut next, &cur);
+        assert_eq!(next.ignored_accounts, vec!["ag:old".to_string()]);
+        assert_eq!(next.hotkey, "Ctrl+Alt+Q");
+        assert_eq!(next.mobile_port, 8765);
+        assert_eq!(next.extra, cur.extra);
+        assert_eq!(next.language, "ja", "phone-editable keys still apply");
+    }
+
+    #[test]
+    fn cross_process_lockfile_blocks_concurrent_writer_and_reclaims_stale_locks() {
+        let dir = std::env::temp_dir().join(format!(
+            "deskcat-settings-lock-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        let lock_path = lock_path_for(&settings_path);
+        assert!(
+            lock_path.file_name().unwrap().to_str().unwrap() == "settings.json.lock",
+            "must match Node's settings.json.lock"
+        );
+
+        // Fresh lock held by another writer blocks a second acquire until timeout.
+        {
+            let _held = acquire_file_lock_at(&lock_path, &[5, 10], 10_000).unwrap();
+            assert!(lock_path.exists());
+            let busy = acquire_file_lock_at(&lock_path, &[5, 10], 10_000);
+            assert!(busy.is_err(), "active lock must block concurrent writer");
+        }
+        assert!(!lock_path.exists(), "Drop must remove lockfile");
+
+        // Stale lockfile (stale_ms = 0) is reclaimed automatically and save leaves zero stray tmp files.
+        fs::write(&lock_path, r#"{"pid":999999,"ts":0}"#).unwrap();
+        {
+            let _reclaimed = acquire_file_lock_at(&lock_path, &[5], 0).unwrap();
+            let s = AppSettings { language: "en".into(), ..Default::default() };
+            save_settings_to_unlocked(&settings_path, &s).unwrap();
+        }
+        assert!(!lock_path.exists());
+        let loaded = load_settings_from(&settings_path).unwrap();
+        assert_eq!(loaded.language, "en");
+        let strays: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(strays.is_empty(), "no stray .tmp files left behind");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

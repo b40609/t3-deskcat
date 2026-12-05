@@ -1,4 +1,4 @@
-import { call } from "./bridge";
+import { call, saveSettings } from "./bridge";
 import { locale, t } from "./i18n";
 import { buildAccountLabelMap, prettyModelName } from "./modelFormat";
 import type { AppSettings, Cost, DashboardSnapshot, Price, ProviderKind, ReportRow, UsageReport } from "./types";
@@ -437,7 +437,7 @@ export function createAnalyticsView(opts: AnalyticsViewOptions = {}): AnalyticsV
     const latest = await call<AppSettings>("get_settings").catch(() => settings);
     if (!latest) return;
     settings = { ...latest, modelPrices };
-    const snap = await call<DashboardSnapshot>("update_settings", { newSettings: settings });
+    const snap = await saveSettings<DashboardSnapshot>({ modelPrices }, settings as unknown as Record<string, unknown>);
     opts.onSettingsSaved?.(snap);
     await load();
   }

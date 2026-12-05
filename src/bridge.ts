@@ -115,7 +115,9 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     cmd === "update_settings" ||
     cmd === "clear_custom_images" ||
     cmd === "refresh_official_agy_quota" ||
-    cmd === "logout_agy_profile"
+    cmd === "logout_agy_profile" ||
+    cmd === "get_auto_relay_status" ||
+    cmd === "set_auto_relay_enabled"
   ) {
     const token = getActionToken();
     if (token) headers["X-DeskCat-Action-Token"] = token;
@@ -135,6 +137,16 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     postHostMessage({ type: "settings_updated" });
   }
   return data;
+}
+
+/**
+ * Saves a settings change. Web, WebView2 host, and phone send only the changed keys (`patch`) so a
+ * stale window or the phone can never roll back fields another device just edited (P2-3); the
+ * server merges them (per account id for `accountPrefs`). The native Tauri command still takes the
+ * whole object (`full`), which Tauri windows keep fresh through `snapshot-updated` events.
+ */
+export function saveSettings<T>(patch: Record<string, unknown>, full: Record<string, unknown>): Promise<T> {
+  return isTauri ? call<T>("update_settings", { newSettings: full }) : call<T>("update_settings", { patch });
 }
 
 /**

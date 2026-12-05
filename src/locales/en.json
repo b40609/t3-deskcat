@@ -721,5 +721,9 @@
   "15 分鐘": "15 min",
   "30 分鐘": "30 min",
   "停用（僅手動）": "Off (manual only)",
-  "只在使用中的帳號有新對話時更新，閒置帳號不查詢": "Only probes active accounts after new conversation activity; idle accounts are skipped"
+  "只在使用中的帳號有新對話時更新，閒置帳號不查詢": "Only probes active accounts after new conversation activity; idle accounts are skipped",
+  "本機統計": "Local stats",
+  "設定沒有存檔：{e}": "Settings not saved: {e}",
+  "請稍後再試": "Please try again later",
+  "需先在桌機配對才能切換": "Pair this phone on the desktop first to switch"
 }
