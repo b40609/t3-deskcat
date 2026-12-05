@@ -105,31 +105,75 @@ export async function withFileLock(
   { delays = DEFAULT_RETRY_DELAYS_MS, staleMs = DEFAULT_STALE_LOCK_MS, fs = realFs, sleep = sleepAsync, now = Date.now } = {},
 ) {
   fs.mkdirSync(dirname(lockPath), { recursive: true });
+  const reclaimPath = `${lockPath}.reclaim`;
+  const createLock = (path) => {
+    const fd = fs.openSync(path, "wx");
+    try {
+      const body = Buffer.from(JSON.stringify({ pid: process.pid, ts: now() }), "utf8");
+      fs.writeSync(fd, body, 0, body.length);
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
   let attempts = 0;
   let acquired = false;
   for (;;) {
     attempts += 1;
     try {
-      const fd = fs.openSync(lockPath, "wx");
-      try {
-        const body = Buffer.from(JSON.stringify({ pid: process.pid, ts: now() }), "utf8");
-        fs.writeSync(fd, body, 0, body.length);
-      } finally {
-        fs.closeSync(fd);
-      }
+      createLock(lockPath);
       acquired = true;
       break;
     } catch (err) {
       if (err?.code === "EEXIST") {
-        let reclaimed = false;
+        let sawStale = false;
         try {
           const st = fs.statSync(lockPath);
-          if (now() - st.mtimeMs >= staleMs) {
-            fs.unlinkSync(lockPath);
-            reclaimed = true;
+          if (now() - st.mtimeMs >= staleMs) sawStale = true;
+        } catch {
+          // Lock vanished between open and stat: retry immediately.
+          continue;
+        }
+        if (sawStale) {
+          // Serialize stale-lock reclamation through a dedicated reclaim lockfile so two concurrent
+          // reclaimers can never both unlink and enter the critical section (R3-3).
+          let gotReclaim = false;
+          try {
+            createLock(reclaimPath);
+            gotReclaim = true;
+          } catch (rErr) {
+            if (rErr?.code === "EEXIST") {
+              try {
+                const rst = fs.statSync(reclaimPath);
+                if (now() - rst.mtimeMs >= Math.max(staleMs * 2, 1000)) {
+                  cleanup(fs, reclaimPath);
+                }
+              } catch {}
+            }
           }
-        } catch {}
-        if (reclaimed) continue;
+          if (gotReclaim) {
+            try {
+              // Re-check staleness inside the reclaim lock: if another writer already replaced it
+              // with a fresh lock, leave that fresh lock untouched.
+              let stillStale = false;
+              try {
+                const st2 = fs.statSync(lockPath);
+                stillStale = now() - st2.mtimeMs >= staleMs;
+              } catch {
+                stillStale = false;
+              }
+              if (stillStale) {
+                fs.unlinkSync(lockPath);
+                try {
+                  createLock(lockPath);
+                  acquired = true;
+                } catch {}
+              }
+            } finally {
+              cleanup(fs, reclaimPath);
+            }
+            if (acquired) break;
+          }
+        }
         if (attempts > delays.length) {
           throw Object.assign(new Error(`lock busy: ${lockPath}`), { code: "EBUSY", attempts });
         }

@@ -276,3 +276,80 @@ test("R2-1: queued image upload never overwrites a subsequent Clear custom image
   assert.equal(reuploaded.disk, image, "upload after Clear must run after Clear");
   assert.equal(reuploaded.panel, image);
 });
+
+test("R3-1: delayed FileReader completion after Clear is discarded and never re-uploads", async () => {
+  const image = "data:image/png;base64,cGljdHVyZQ==";
+  const second = panelSrc.slice(
+    panelSrc.indexOf("function handleImageUpload("),
+    panelSrc.indexOf("inpPetSize.addEventListener("),
+  );
+  const fullJs = ts.transpileModule(panelSrc.slice(startIdx, endIdx) + "\n" + second, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+  const init = {
+    workingThreshold: 50,
+    sleepingThreshold: 20,
+    customImageWorking: null,
+    customImageSweating: null,
+    customImageSleeping: null,
+  };
+  const sink = () => ({ files: [{}], value: "", addEventListener(_, fn) { this.listener = fn; } });
+  let disk = { ...init };
+  let rev = 0;
+  let finishReading;
+  const order = [];
+  const snapshot = () => ({ settings: { ...disk }, settingsRev: ++rev });
+  const s = {
+    currentSettings: { ...init },
+    serverSettings: { ...init },
+    currentSnapshot: { settings: { ...init }, settingsRev: 0 },
+    settingsRevSeen: 0,
+    pendingSettings: {},
+    pendingPrefs: {},
+    inflightPatches: [],
+    window: { setTimeout, clearTimeout },
+    syncSettingsForm() {},
+    renderPicks() {},
+    renderAccounts() {},
+    fileWorking: sink(),
+    fileSweating: sink(),
+    fileSleeping: sink(),
+    btnClearCustom: sink(),
+    FileReader: class {
+      readAsDataURL() {
+        finishReading = () => {
+          this.result = image;
+          this.onload();
+        };
+      }
+    },
+    renderDashboard(response) {
+      s.currentSnapshot = s.withSyncedSettings(response);
+      s.currentSettings = s.currentSnapshot.settings;
+    },
+    async saveSettings(patch) {
+      order.push("upload");
+      disk = { ...disk, ...patch };
+      return snapshot();
+    },
+    async invoke(cmd) {
+      assert.equal(cmd, "clear_custom_images");
+      order.push("clear");
+      disk = { ...disk, customImageWorking: null, customImageSweating: null, customImageSleeping: null };
+      return snapshot();
+    },
+  };
+  vm.runInNewContext(fullJs, s);
+  s.showSaveFailed = () => {};
+
+  s.fileWorking.listener();
+  s.btnClearCustom.listener();
+  await tick();
+  finishReading();
+  await tick();
+
+  assert.deepEqual(order, ["clear"]);
+  assert.equal(disk.customImageWorking, null);
+  assert.equal(s.currentSettings.customImageWorking, null);
+});

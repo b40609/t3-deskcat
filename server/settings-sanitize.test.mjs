@@ -262,4 +262,14 @@ test("R2-3 / P2-6: Unicode alias truncation counts scalar values (matches Rust .
   const cfg = { strategy: "most_left", scope: "global", count: 1 };
   const nodePick = selectRankedPicks(prepareRankableAccounts(accounts, cleaned), {}, cfg, 1000)[0].acc.id;
   assert.equal(nodePick, "b", "preserved trailing 'a' beats 'z' identically to Rust");
+
+  // R3-4: U+0085 (NEL) is Unicode White_Space (stripped by Rust str::trim, kept by JS String.prototype.trim).
+  const nelPrefix = "A".repeat(39);
+  const nelCleaned = sanitizeSettings({
+    ...DEFAULT_SETTINGS,
+    accountPrefs: { a: { alias: `\u0085${nelPrefix}a` }, b: { alias: `${nelPrefix}z` } },
+  }).settings;
+  assert.equal(nelCleaned.accountPrefs.a.alias, `${nelPrefix}a`);
+  const nelPick = selectRankedPicks(prepareRankableAccounts(accounts, nelCleaned), {}, cfg, 1000)[0].acc.id;
+  assert.equal(nelPick, "a", "U+0085 stripped before 40-char limit so trailing 'a' beats 'z' like Rust");
 });

@@ -216,9 +216,83 @@ test("withFileLock serializes cross-process writers, reclaims stale locks, and f
     await withFileLock(lockPath, async () => { ran = true; }, { delays: [5], staleMs: 0 });
     assert.equal(ran, true);
     assert.equal(readdirSync(dir).includes("settings.json.lock"), false);
+    assert.equal(readdirSync(dir).includes("settings.json.lock.reclaim"), false);
   } finally {
     cleanup();
   }
+});
+
+test("R3-3: two concurrent stale-lock reclaimers never enter the critical section simultaneously", async () => {
+  const { DEFAULT_STALE_LOCK_MS } = await import("./atomic-write.mjs");
+  const now = () => DEFAULT_STALE_LOCK_MS + 1;
+  const lock = "mock/settings.json.lock";
+  const files = new Map([[lock, { owner: "crashed", mtimeMs: 0 }]]);
+  let bPromise;
+  let releaseB;
+  let inside = 0;
+  let highWater = 0;
+  let preempted = false;
+  const busy = () => Object.assign(new Error("exists"), { code: "EEXIST" });
+  const noent = () => Object.assign(new Error("missing"), { code: "ENOENT" });
+
+  function fsFor(owner) {
+    return {
+      mkdirSync() {},
+      closeSync() {},
+      writeSync() {},
+      openSync(path, flags) {
+        assert.equal(flags, "wx");
+        if (files.has(path)) throw busy();
+        files.set(path, { owner, mtimeMs: now() });
+        return 0;
+      },
+      statSync(path) {
+        if (!files.has(path)) throw noent();
+        const entry = files.get(path);
+        // Preempt A right after its initial stale check so B runs reclaim + acquires fresh lock.
+        if (owner === "A" && path === lock && entry.owner === "crashed" && !preempted) {
+          preempted = true;
+          bPromise = withFileLock(
+            lock,
+            async () => {
+              highWater = Math.max(highWater, ++inside);
+              await new Promise((resolve) => { releaseB = resolve; });
+              --inside;
+            },
+            { fs: fsFor("B"), now, delays: [1, 1], sleep: async () => {} },
+          );
+        }
+        return { mtimeMs: entry.mtimeMs };
+      },
+      unlinkSync(path) {
+        files.delete(path);
+      },
+    };
+  }
+
+  const aPromise = withFileLock(
+    lock,
+    async () => {
+      highWater = Math.max(highWater, ++inside);
+      --inside;
+    },
+    {
+      fs: fsFor("A"),
+      now,
+      delays: [1, 1, 1],
+      sleep: async () => {
+        if (releaseB) {
+          const r = releaseB;
+          releaseB = null;
+          r();
+          await bPromise;
+        }
+      },
+    },
+  );
+  await Promise.all([aPromise, bPromise]);
+  assert.equal(highWater, 1, "at most one writer may hold the lock at any time");
+  assert.equal(files.size, 0, "both lock and reclaim lock cleaned up");
 });
 
 test("index.mjs persists settings through cross-process lock + read-merge-write atomic retries", () => {

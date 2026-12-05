@@ -464,6 +464,20 @@ fn update_settings(
     apply_settings_update(&app, &state, move |_| Ok(new_settings))
 }
 
+/// Adopts all persisted settings from disk (typed fields and unknown `extra` keys alike) while
+/// preserving live window geometry/pin state owned by Tauri window handlers, so a concurrent Node
+/// write is never overwritten by a stale in-memory Tauri copy (P2-3 / R3-2).
+fn merge_disk_settings_into(mem: &mut AppSettings, mut disk: AppSettings, panel_pinned: bool) {
+    disk.panel_pinned = panel_pinned;
+    disk.panel_x = mem.panel_x.or(disk.panel_x);
+    disk.panel_y = mem.panel_y.or(disk.panel_y);
+    disk.panel_width = mem.panel_width.or(disk.panel_width);
+    disk.panel_height = mem.panel_height.or(disk.panel_height);
+    disk.pet_x = mem.pet_x.or(disk.pet_x);
+    disk.pet_y = mem.pet_y.or(disk.pet_y);
+    *mem = disk;
+}
+
 /// Saves the settings `build` derives from the current ones. `build` runs while the state lock is
 /// held, so read-modify-write callers (the phone) can never base their change on a stale copy.
 fn apply_settings_update(
@@ -495,9 +509,8 @@ fn apply_settings_update(
         // Tauri and the Node web server never interleave and clobber each other's writes (P2-3).
         let _file_lock = settings::acquire_settings_lock()?;
         if let Some(disk) = settings::load_settings_if_exists() {
-            for (k, v) in disk.extra {
-                guard.settings.extra.insert(k, v);
-            }
+            let panel_pinned = guard.panel_pinned;
+            merge_disk_settings_into(&mut guard.settings, disk, panel_pinned);
         }
         old_startup = guard.settings.launch_at_startup;
         old_hotkey = guard.settings.hotkey.clone();
@@ -927,10 +940,15 @@ fn clear_custom_images(
 ) -> Result<DashboardSnapshot, String> {
     let snap_clone = {
         let mut guard = state.0.lock().map_err(|_| "State poisoned".to_string())?;
+        let _file_lock = settings::acquire_settings_lock()?;
+        if let Some(disk) = settings::load_settings_if_exists() {
+            let panel_pinned = guard.panel_pinned;
+            merge_disk_settings_into(&mut guard.settings, disk, panel_pinned);
+        }
         guard.settings.custom_image_working = None;
         guard.settings.custom_image_sweating = None;
         guard.settings.custom_image_sleeping = None;
-        settings::save_settings(&guard.settings)?;
+        settings::save_settings_unlocked(&guard.settings)?;
         let clean_settings = guard.settings.clone();
         if let Some(ref mut snap) = guard.snapshot {
             snap.settings = clean_settings;
@@ -4258,6 +4276,34 @@ mod live_probe_tests {
             !arm.contains("state.0.lock()"),
             "remote update_settings must not pre-read settings in a separate lock before saving"
         );
+    }
+
+    #[test]
+    fn merge_disk_settings_preserves_node_typed_fields_and_live_window_geometry() {
+        let mut mem = AppSettings {
+            account_sort: "smart".into(),
+            language: "zh-TW".into(),
+            panel_x: Some(420),
+            panel_y: Some(180),
+            ..Default::default()
+        };
+        // Node concurrently updated both a typed field (`account_sort`) and an extra field on disk.
+        let mut disk = AppSettings {
+            account_sort: "name".into(),
+            language: "zh-TW".into(),
+            ..Default::default()
+        };
+        disk.extra.insert("agyActiveRefreshSecs".into(), serde_json::json!(300));
+
+        merge_disk_settings_into(&mut mem, disk, true);
+        let patch = serde_json::json!({ "language": "en" });
+        let next = remote_settings_from(&mem, patch.as_object(), serde_json::Value::Null).unwrap();
+        assert_eq!(next.account_sort, "name", "Node's typed account_sort survives Tauri phone patch");
+        assert_eq!(next.language, "en", "phone language change applies");
+        assert_eq!(next.extra.get("agyActiveRefreshSecs"), Some(&serde_json::json!(300)));
+        assert!(next.panel_pinned, "live pin state preserved");
+        assert_eq!(next.panel_x, Some(420), "live window X preserved");
+        assert_eq!(next.panel_y, Some(180), "live window Y preserved");
     }
 }
 

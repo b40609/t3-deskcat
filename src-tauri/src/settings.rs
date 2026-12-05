@@ -48,32 +48,52 @@ pub fn acquire_file_lock_at(
         fs::create_dir_all(parent)
             .map_err(|err| format!("Failed to create settings directory: {err}"))?;
     }
+    let mut reclaim_os = lock_path.as_os_str().to_os_string();
+    reclaim_os.push(".reclaim");
+    let reclaim_path = PathBuf::from(reclaim_os);
+
+    let create_lock = |p: &Path| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(p)?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let _ = write!(f, r#"{{"pid":{},"ts":{}}}"#, std::process::id(), ts);
+        Ok(())
+    };
+    let is_stale = |p: &Path, limit_ms: u64| -> bool {
+        fs::metadata(p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .is_some_and(|age| age >= Duration::from_millis(limit_ms))
+    };
+
     let mut attempts = 0usize;
     loop {
         attempts += 1;
-        match OpenOptions::new().write(true).create_new(true).open(lock_path) {
-            Ok(mut f) => {
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let _ = write!(f, r#"{{"pid":{},"ts":{}}}"#, std::process::id(), ts);
-                return Ok(SettingsFileLock { path: lock_path.to_path_buf() });
-            }
+        match create_lock(lock_path) {
+            Ok(()) => return Ok(SettingsFileLock { path: lock_path.to_path_buf() }),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                let mut reclaimed = false;
-                if let Ok(meta) = fs::metadata(lock_path) {
-                    if let Ok(modified) = meta.modified() {
-                        if let Ok(age) = SystemTime::now().duration_since(modified) {
-                            if age >= Duration::from_millis(stale_ms) {
+                if is_stale(lock_path, stale_ms) {
+                    // Serialize stale-lock reclamation through a dedicated reclaim lockfile (matches Node).
+                    match create_lock(&reclaim_path) {
+                        Ok(()) => {
+                            let _reclaim_guard = SettingsFileLock { path: reclaim_path.clone() };
+                            if is_stale(lock_path, stale_ms) {
                                 let _ = fs::remove_file(lock_path);
-                                reclaimed = true;
+                                if create_lock(lock_path).is_ok() {
+                                    return Ok(SettingsFileLock { path: lock_path.to_path_buf() });
+                                }
                             }
                         }
+                        Err(r_err) if r_err.kind() == ErrorKind::AlreadyExists => {
+                            if is_stale(&reclaim_path, stale_ms.saturating_mul(2).max(1000)) {
+                                let _ = fs::remove_file(&reclaim_path);
+                            }
+                        }
+                        Err(_) => {}
                     }
-                }
-                if reclaimed {
-                    continue;
                 }
                 if attempts > delays_ms.len() {
                     return Err(format!("settings.json is temporarily locked ({})", lock_path.display()));

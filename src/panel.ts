@@ -1978,6 +1978,8 @@ const CLEAR_CUSTOM_IMAGES_PATCH = Object.freeze({
   customImageSleeping: null,
 });
 let pendingClearCustomImages = false;
+/** Monotonic generation invalidating in-flight FileReader reads superseded by Clear or a newer pick. */
+let customImageGen = 0;
 
 function hasPendingPatchKeys(): boolean {
   return Object.keys(pendingSettings).length > 0 || Object.keys(pendingPrefs).length > 0;
@@ -2167,6 +2169,7 @@ async function flushSettingsQueue() {
  */
 function queueClearCustomImages() {
   if (!currentSettings) return;
+  customImageGen += 1;
   delete pendingSettings.customImageWorking;
   delete pendingSettings.customImageSweating;
   delete pendingSettings.customImageSleeping;
@@ -2723,8 +2726,12 @@ function handleImageUpload(
   input.addEventListener("change", () => {
     const file = input.files?.[0];
     if (!file) return;
+    const gen = ++customImageGen;
     const reader = new FileReader();
-    reader.onload = () => commitSettings({ [key]: reader.result as string }, true);
+    reader.onload = () => {
+      if (gen !== customImageGen) return;
+      commitSettings({ [key]: reader.result as string }, true);
+    };
     reader.readAsDataURL(file);
     input.value = "";
   });

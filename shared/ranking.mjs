@@ -45,10 +45,14 @@ function cmpStr(a, b) {
   return a.length - i - (b.length - j);
 }
 
-/** Display name (trimmed alias when set, otherwise original name), mirroring Rust `AppSettings::display_name`. */
+/** Display name (Unicode-trimmed alias when set, otherwise original name), mirroring Rust `AppSettings::display_name`. */
 export function accountDisplayName(acc, accountPrefs) {
   const alias = accountPrefs?.[acc?.id]?.alias;
-  return typeof alias === "string" && alias.trim() ? alias.trim() : acc?.name ?? "";
+  if (typeof alias === "string") {
+    const trimmed = alias.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    if (trimmed) return trimmed;
+  }
+  return acc?.name ?? "";
 }
 
 /**
