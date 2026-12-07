@@ -725,10 +725,12 @@ function renderTopChrome() {
     ovBadge.hidden = true;
   }
 
-  // Previews tab badge
+  // Previews tab visibility & badge (Node Web :8765 hosts `/previews/**` & write commands; Tauri desktop hides unsupported controls)
+  const pvTabBtn = document.querySelector<HTMLButtonElement>('.ctab[data-tab="previews"]');
+  if (pvTabBtn) pvTabBtn.hidden = isTauri;
   const pvPending = countPendingPreviews();
   const pvBadge = $("badge-previews");
-  if (pvPending > 0) {
+  if (!isTauri && pvPending > 0) {
     pvBadge.textContent = String(pvPending);
     pvBadge.hidden = false;
   } else {
@@ -1078,7 +1080,7 @@ function renderOverviewPane() {
               : ""
           }
           ${
-            !isRemote && tid
+            !isRemote && !isTauri && tid
               ? `<button type="button" class="btn btn-subtle btn-sm" data-defer-thread="${esc(tid)}" data-defer-project="${esc(pid)}" data-defer-title="${esc(title)}" ${deferBusy ? "disabled" : ""} title="移入稍後處理抽屜（不封存、不觸發收尾提醒）">${deferBusy ? "暫緩中…" : "暫緩"}</button>`
               : ""
           }
@@ -1114,7 +1116,7 @@ function renderOverviewPane() {
               : ""
           }
           ${
-            !isRemote && tid && isManual
+            !isRemote && !isTauri && tid && isManual
               ? `<button type="button" class="btn btn-subtle btn-sm" data-resume-thread="${esc(tid)}" data-defer-project="${esc(pid)}" ${busy ? "disabled" : ""}>${busy ? "恢復中…" : "恢復"}</button>`
               : ""
           }
@@ -1137,7 +1139,7 @@ function renderOverviewPane() {
       </details>`
     : "";
 
-  const pendingPreviewPacks = allPreviewEntries().filter((e) => e.pack.status === "pending");
+  const pendingPreviewPacks = isTauri ? [] : allPreviewEntries().filter((e) => e.pack.status === "pending");
   const previewCalloutHtml = pendingPreviewPacks.length
     ? `<div class="pv-callout">
         <div class="pv-callout-main">
@@ -1191,11 +1193,11 @@ function renderOverviewPane() {
             ${p.lane_label ? `<span class="pill">${esc(p.lane_label)}</span>` : ""}
             ${branch ? `<span class="pill mono">${esc(branch)}</span>` : ""}
             ${!localOk ? `<span class="pill pill-warn">僅遠端狀態</span>` : ""}
-            ${pvPending > 0 ? `<span class="pill pill-accent">${pvPending} 組樣品待選</span>` : ""}
+            ${!isTauri && pvPending > 0 ? `<span class="pill pill-accent">${pvPending} 組樣品待選</span>` : ""}
           </div>
           <div class="row-actions">
             ${
-              pvPending > 0
+              !isTauri && pvPending > 0
                 ? `<button type="button" class="btn btn-subtle btn-sm" data-jump-previews="${esc(pid)}">查看樣品</button>`
                 : ""
             }
@@ -1387,7 +1389,7 @@ function renderPreviewPackCard(proj: NonNullable<CockpitSnapshot["projects"]>[nu
       : "";
   const pickedCount = draft.picked.size;
   const rejectedCount = draft.rejected.size;
-  const writable = !isRemote;
+  const writable = !isRemote && !isTauri;
   const saveKey = pvKey(pid, pack.id);
   const isBusy = previewSaving.has(saveKey);
 
@@ -1504,6 +1506,10 @@ function renderPreviewPackCard(proj: NonNullable<CockpitSnapshot["projects"]>[nu
 
 function renderPreviewsPane() {
   const host = $("previews-content");
+  if (isTauri) {
+    host.innerHTML = `<section class="surface"><div class="empty-hint">樣品預覽畫廊與沙盒託管由 Web 版指揮中心（<code>:8765</code>）提供；請由瀏覽器開啟 Web 版指揮中心檢視與拍板。</div></section>`;
+    return;
+  }
   if (!cockpitSnap || !cockpitSnap.exists || cockpitSnap.corrupted) {
     host.innerHTML = `<div class="surface"><div class="empty-hint">目前無可用快照資料，請先刷新快照。</div></div>`;
     return;
@@ -2926,8 +2932,12 @@ function applyUrlRoute() {
     pendingLaunch = { projectId: proj, specId: spec, nextAc: ac };
   }
   if (t && ["overview", "previews", "memory", "workbench", "dispatch", "doctor"].includes(t)) {
-    if (t === "previews" && proj) previewProjectFilter = proj;
-    switchTab(t);
+    if (t === "previews" && isTauri) {
+      switchTab("overview");
+    } else {
+      if (t === "previews" && proj) previewProjectFilter = proj;
+      switchTab(t);
+    }
   }
   if (proj) {
     requestAnimationFrame(() => {
@@ -2964,8 +2974,12 @@ async function init() {
   await subscribe<{ tab?: string; projectId?: string; specId?: string; nextAc?: string }>("cockpit-navigate", (nav) => {
     if (nav?.projectId) focusProjectId = nav.projectId;
     if (nav?.tab && ["overview", "previews", "memory", "workbench", "dispatch", "doctor"].includes(nav.tab)) {
-      if (nav.tab === "previews" && nav.projectId) previewProjectFilter = nav.projectId;
-      switchTab(nav.tab as TabKey);
+      if (nav.tab === "previews" && isTauri) {
+        switchTab("overview");
+      } else {
+        if (nav.tab === "previews" && nav.projectId) previewProjectFilter = nav.projectId;
+        switchTab(nav.tab as TabKey);
+      }
     } else {
       renderOverviewPane();
     }

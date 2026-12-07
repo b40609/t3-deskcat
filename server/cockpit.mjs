@@ -807,7 +807,8 @@ const PY_SET_THREAD_DEFERRED = `
 import json, os, sys
 sys.path.insert(0, os.getcwd())
 from engine.cockpit import collector, threads_gov
-payload = json.loads(sys.stdin.read() or "{}")
+raw = sys.stdin.buffer.read().decode("utf-8")
+payload = json.loads(raw or "{}")
 state_dir = collector.default_state_dir()
 res = threads_gov.set_thread_deferred(
     state_dir,
@@ -817,7 +818,8 @@ res = threads_gov.set_thread_deferred(
     title=str(payload.get("title") or ""),
     note=str(payload.get("note") or ""),
 )
-print(json.dumps(res, ensure_ascii=False))
+sys.stdout.buffer.write((json.dumps(res, ensure_ascii=False) + "\\n").encode("utf-8"))
+sys.stdout.buffer.flush()
 `.trim();
 
 const PY_SAVE_PREVIEW_DECISION = `
@@ -825,7 +827,8 @@ import json, os, sys
 from pathlib import Path
 sys.path.insert(0, os.getcwd())
 from engine.cockpit import previews
-payload = json.loads(sys.stdin.read() or "{}")
+raw = sys.stdin.buffer.read().decode("utf-8")
+payload = json.loads(raw or "{}")
 res = previews.save_preview_decision(
     Path(payload["project_root"]),
     str(payload["project_id"]),
@@ -833,7 +836,8 @@ res = previews.save_preview_decision(
     str(payload["pack_id"]),
     payload.get("decision") or {},
 )
-print(json.dumps(res, ensure_ascii=False))
+sys.stdout.buffer.write((json.dumps(res, ensure_ascii=False) + "\\n").encode("utf-8"))
+sys.stdout.buffer.flush()
 `.trim();
 
 const PY_OPEN_PREVIEW_WINDOWS = `
@@ -841,7 +845,8 @@ import json, os, sys
 from pathlib import Path
 sys.path.insert(0, os.getcwd())
 from engine.cockpit import previews
-payload = json.loads(sys.stdin.read() or "{}")
+raw = sys.stdin.buffer.read().decode("utf-8")
+payload = json.loads(raw or "{}")
 res = previews.open_chrome_windows(
     Path(payload["project_root"]),
     str(payload["project_id"]),
@@ -851,8 +856,17 @@ res = previews.open_chrome_windows(
     item_ids=payload.get("item_ids") or None,
     layout=str(payload.get("layout") or "phone_row"),
 )
-print(json.dumps(res, ensure_ascii=False))
+sys.stdout.buffer.write((json.dumps(res, ensure_ascii=False) + "\\n").encode("utf-8"))
+sys.stdout.buffer.flush()
 `.trim();
+
+function utf8PythonEnv(extraEnv = null) {
+  return {
+    ...(extraEnv || process.env),
+    PYTHONUTF8: "1",
+    PYTHONIOENCODING: "utf-8",
+  };
+}
 
 /**
  * Mark or unmark a single T3 thread as deferred (稍後處理) via OmniKit's canonical `threads.json` + `threads.lock`,
@@ -866,6 +880,7 @@ export async function setOmniKitThreadDeferred(
     reader = cockpitReader,
     collectorOpts = {},
     previewSecret = getPreviewSecret(),
+    env = null,
   } = {},
 ) {
   const cleanTid = String(threadId ?? "").trim();
@@ -885,6 +900,7 @@ export async function setOmniKitThreadDeferred(
 
   const res = await run(findUv(), ["run", "python", "-c", PY_SET_THREAD_DEFERRED], {
     cwd: omnikitRoot,
+    env: utf8PythonEnv(env),
     stdinText: JSON.stringify({
       thread_id: cleanTid,
       deferred,
@@ -898,7 +914,7 @@ export async function setOmniKitThreadDeferred(
     throw Object.assign(new Error(res.error || "更新暫緩狀態失敗"), { code: 500 });
   }
   const cockpit = await refreshOmniKitCockpit({ reader, collectorOpts, omnikitRoot, previewSecret });
-  return { ...res.data, cockpit };
+  return { ok: true, ...res.data, cockpit };
 }
 
 /**
@@ -913,6 +929,7 @@ export async function saveOmniKitPreviewDecision(
     reader = cockpitReader,
     collectorOpts = {},
     previewSecret = getPreviewSecret(),
+    env = null,
   } = {},
 ) {
   const cleanPid = String(projectId ?? "").trim();
@@ -934,6 +951,7 @@ export async function saveOmniKitPreviewDecision(
 
   const res = await run(findUv(), ["run", "python", "-c", PY_SAVE_PREVIEW_DECISION], {
     cwd: omnikitRoot,
+    env: utf8PythonEnv(env),
     stdinText: JSON.stringify({
       project_root: resolved.projRoot,
       project_id: resolved.canonPid,
@@ -953,7 +971,7 @@ export async function saveOmniKitPreviewDecision(
     throw Object.assign(new Error(res.error || "儲存預覽拍板失敗"), { code: 500 });
   }
   const cockpit = await refreshOmniKitCockpit({ reader, collectorOpts, omnikitRoot, previewSecret });
-  return { ...res.data, cockpit };
+  return { ok: true, ...res.data, cockpit };
 }
 
 /**
@@ -967,6 +985,7 @@ export async function openOmniKitPreviewWindows(
     run = runProcessJson,
     reader = cockpitReader,
     previewSecret = getPreviewSecret(),
+    env = null,
   } = {},
 ) {
   const cleanPid = String(projectId ?? "").trim();
@@ -992,6 +1011,7 @@ export async function openOmniKitPreviewWindows(
   const cap = previewCapability(previewSecret, resolved.canonPid, cleanPack);
   const res = await run(findUv(), ["run", "python", "-c", PY_OPEN_PREVIEW_WINDOWS], {
     cwd: omnikitRoot,
+    env: utf8PythonEnv(env),
     stdinText: JSON.stringify({
       project_root: resolved.projRoot,
       project_id: resolved.canonPid,
