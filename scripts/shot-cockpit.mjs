@@ -38,6 +38,8 @@ const ORIGIN = "http://cockpit.fixture";
 let contractMode = "v2.1";
 const shieldEvents = [];
 let lastLaunchedPayload = null;
+let lastDeferredPayload = null;
+let lastPreviewDecisionPayload = null;
 
 const COCKPIT_V21 = {
   exists: true,
@@ -80,6 +82,24 @@ const COCKPIT_V21 = {
     },
   ],
   sick_threads: [],
+  deferred_threads: [
+    {
+      kind: "deferred",
+      project_id: "OmniKit",
+      project_name: "OmniKit",
+      thread_id: "th-def-1",
+      title: "OpenCode 重構評估（稍後處理）",
+      is_mainline: false,
+      status_tag: "【進行中】",
+      reason: "手動暫緩",
+      manual_deferred: true,
+      provider_instance_id: "ag_main",
+      model: "gemini-4-neon",
+      updated_at: "2026-12-07T02:00:00Z",
+      open_url: "t3://thread/th-def-1",
+    },
+  ],
+  previews_summary: { pending_count: 1, total_count: 1 },
   projects: [
     {
       id: "OmniKit",
@@ -90,6 +110,47 @@ const COCKPIT_V21 = {
       local_available: true,
       primary_t3_url: "t3://thread/main-omnikit",
       git: { branch: "main", dirty: false },
+      previews: {
+        pending_count: 1,
+        total_count: 1,
+        packs: [
+          {
+            id: "ui-comps",
+            project_id: "OmniKit",
+            title: "範例改版樣品 2 版",
+            summary: "基準版與新方案並排比較",
+            question: "偏好哪一版的資訊密度？",
+            kind: "variants",
+            status: "pending",
+            default_viewport: "phone",
+            baseline: "v1",
+            rel_dir: "outputs/ui-comps",
+            index_url: "/previews/0123456789abcdef01234567/OmniKit/ui-comps/index.html",
+            item_count: 2,
+            items: [
+              {
+                id: "v1",
+                label: "基準版 V1",
+                group: "基準",
+                entry: "v1/index.html",
+                url: "/previews/0123456789abcdef01234567/OmniKit/ui-comps/v1/index.html",
+                desc: "既有排版基準。",
+                is_baseline: true,
+              },
+              {
+                id: "v2",
+                label: "精簡版 V2",
+                group: "新方案",
+                entry: "v2/index.html",
+                url: "/previews/0123456789abcdef01234567/OmniKit/ui-comps/v2/index.html",
+                desc: "強化數字階層與卡片留白。",
+                is_baseline: false,
+              },
+            ],
+            decision: null,
+          },
+        ],
+      },
     },
     {
       id: "t3-deskcat",
@@ -334,10 +395,28 @@ async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=
           collector_ok: true,
           message: "已卸載舊看門狗排程、停止 :3780 伺服器，並由本指揮中心接管定期快照採集",
         };
+      } else if (cmd === "set_omnikit_thread_deferred") {
+        lastDeferredPayload = payload;
+        body = { ok: true, thread_id: payload.threadId, deferred: payload.deferred, cockpit: COCKPIT_V21 };
+      } else if (cmd === "save_omnikit_preview_decision") {
+        lastPreviewDecisionPayload = payload;
+        body = { ok: true, copy_prompt: "【OmniKit 預覽拍板】OK", cockpit: COCKPIT_V21 };
+      } else if (cmd === "open_omnikit_preview_windows") {
+        body = { ok: true, opened: 2 };
       } else if (cmd === "update_settings" || cmd === "open_omnikit_url") {
         body = { ok: true };
       }
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    }
+    if (url.pathname.startsWith("/previews/")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        headers: {
+          "Content-Security-Policy": `sandbox allow-scripts allow-forms allow-modals; default-src 'none'; style-src 'unsafe-inline'; connect-src 'none'; frame-ancestors ${ORIGIN}`,
+        },
+        body: `<!doctype html><html><body style="font-family:sans-serif;padding:16px"><h1>Mock Sample</h1><p>${url.pathname}</p></body></html>`,
+      });
     }
     const rel = url.pathname === "/" ? "cockpit.html" : decodeURIComponent(url.pathname).replace(/^\/+/, "");
     const file = join(dist, rel);
@@ -402,6 +481,59 @@ let failed = false;
     launchedSpec: lastLaunchedPayload?.specId ?? null,
   };
   if (!stillOpenAfterBackdrop || !closedAfterSubmit || lastLaunchedPayload?.specId !== "S-2026-12-02-wave3-b3-cockpit") {
+    failed = true;
+  }
+
+  // Verify PR #65 Deferred Drawer & Defer Action on Overview
+  await page.click("#deferred-drawer summary");
+  await page.waitForSelector("[data-deferred-row='th-def-1']");
+  await page.click("[data-defer-thread='th-1']");
+  await page.waitForTimeout(150);
+  report.checks.deferredDrawer = {
+    hasDeferredRow: (await page.locator("[data-deferred-row='th-def-1']").count()) === 1,
+    deferredCallThreadId: lastDeferredPayload?.threadId ?? null,
+    deferredCallFlag: lastDeferredPayload?.deferred ?? null,
+  };
+  if (!report.checks.deferredDrawer.hasDeferredRow || lastDeferredPayload?.threadId !== "th-1" || lastDeferredPayload?.deferred !== true) {
+    failed = true;
+  }
+
+  // Tab 1.5: Preview Gallery (PR #61) + Compare Dialog + Decision Save
+  await page.click('.ctab[data-tab="previews"]');
+  await page.waitForSelector(".pv-pack");
+  await page.click('[data-pv-pick="OmniKit"][data-item="v2"]');
+  await page.click('[data-pv-open-dlg="OmniKit"][data-mode="compare"]');
+  await page.waitForSelector("#dlg-preview[open] iframe.pv-frame");
+  await page.waitForTimeout(200);
+  const previewDlgCheck = await page.evaluate(() => {
+    const frames = Array.from(document.querySelectorAll("#dlg-preview iframe.pv-frame"));
+    return {
+      frameCount: frames.length,
+      allSandboxedWithoutSameOrigin: frames.every(
+        (f) => f.getAttribute("sandbox")?.includes("allow-scripts") && !f.getAttribute("sandbox")?.includes("allow-same-origin"),
+      ),
+    };
+  });
+  const shotPreviewsDlg = join(outDir, "cockpit-desktop-preview-compare.png");
+  await page.screenshot({ path: shotPreviewsDlg });
+  report.shots.push(shotPreviewsDlg);
+  await page.click("#btn-pv-dlg-close");
+  await page.click('[data-pv-submit="OmniKit"][data-pack="ui-comps"]');
+  await page.waitForTimeout(150);
+  const shotPreviews = join(outDir, "cockpit-desktop-previews.png");
+  await page.screenshot({ path: shotPreviews, fullPage: true });
+  report.shots.push(shotPreviews);
+  report.checks.previewGallery = {
+    ...previewDlgCheck,
+    savedPackId: lastPreviewDecisionPayload?.packId ?? null,
+    savedPickedIds: lastPreviewDecisionPayload?.picked_ids ?? [],
+  };
+  if (
+    previewDlgCheck.frameCount !== 2 ||
+    !previewDlgCheck.allSandboxedWithoutSameOrigin ||
+    lastPreviewDecisionPayload?.packId !== "ui-comps" ||
+    !lastPreviewDecisionPayload?.picked_ids?.includes("v2")
+  ) {
     failed = true;
   }
 
@@ -496,6 +628,38 @@ let failed = false;
   const shotPhoneMem = join(outDir, "cockpit-phone-memory.png");
   await page.screenshot({ path: shotPhoneMem });
   report.shots.push(shotPhoneMem);
+
+  // Switch to Previews tab on phone (iPhone 15 WebKit) to verify 0 overflow & >= 16px inputs in read-only mode
+  await page.click('.ctab[data-tab="previews"]');
+  await page.waitForSelector(".pv-pack");
+  await page.waitForTimeout(200);
+  const phonePreviewMetrics = await page.evaluate(() => {
+    const de = document.documentElement;
+    const overflowX = Math.max(0, de.scrollWidth - de.clientWidth);
+    const inputs = Array.from(document.querySelectorAll("#pane-previews input, #pane-previews select"))
+      .filter((el) => el.offsetParent !== null)
+      .map((el) => ({ fontPx: Number.parseFloat(getComputedStyle(el).fontSize), heightPx: Math.round(el.getBoundingClientRect().height) }));
+    return {
+      overflowX,
+      hasReadOnlyCopyBtn: Boolean(document.querySelector("#pane-previews [data-pv-copy]")),
+      hasWriteSubmitBtn: Boolean(document.querySelector("#pane-previews [data-pv-submit]")),
+      minInputFontPx: inputs.length ? Math.min(...inputs.map((i) => i.fontPx)) : null,
+      minInputHeightPx: inputs.length ? Math.min(...inputs.map((i) => i.heightPx)) : null,
+    };
+  });
+  const shotPhonePrev = join(outDir, "cockpit-phone-previews.png");
+  await page.screenshot({ path: shotPhonePrev, fullPage: true });
+  report.shots.push(shotPhonePrev);
+  report.checks.phonePreviews = phonePreviewMetrics;
+  if (
+    phonePreviewMetrics.overflowX > 0 ||
+    !phonePreviewMetrics.hasReadOnlyCopyBtn ||
+    phonePreviewMetrics.hasWriteSubmitBtn ||
+    (phonePreviewMetrics.minInputFontPx != null && phonePreviewMetrics.minInputFontPx < 16) ||
+    (phonePreviewMetrics.minInputHeightPx != null && phonePreviewMetrics.minInputHeightPx < 44)
+  ) {
+    failed = true;
+  }
 
   report.checks.phoneWebKit = { ...mobileMetrics, errors };
   // Hold the first settings response until both taps have been delivered.
