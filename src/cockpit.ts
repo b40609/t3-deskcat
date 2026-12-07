@@ -3,7 +3,71 @@ import { setLang } from "./i18n";
 import type { AppSettings, DashboardSnapshot } from "./types";
 import { safeOpenUrl } from "./warroom";
 
-type TabKey = "overview" | "memory" | "workbench" | "dispatch" | "doctor";
+type TabKey = "overview" | "previews" | "memory" | "workbench" | "dispatch" | "doctor";
+
+interface PreviewItem {
+  id: string;
+  label?: string;
+  group?: string;
+  entry?: string;
+  url?: string;
+  desc?: string;
+  is_baseline?: boolean;
+  similar_to?: string[];
+}
+
+interface PreviewDecision {
+  rev?: number;
+  action?: string;
+  status?: string;
+  picked_ids?: string[];
+  rejected_ids?: string[];
+  item_notes?: Record<string, string>;
+  note?: string;
+  decided_at?: string;
+  resolved_at?: string | null;
+}
+
+interface PreviewPack {
+  id: string;
+  project_id?: string;
+  title?: string;
+  summary?: string;
+  question?: string;
+  kind?: string;
+  status?: string;
+  default_viewport?: string;
+  baseline?: string | null;
+  allow_google_fonts?: boolean;
+  updated_at?: string;
+  rel_dir?: string;
+  index_url?: string;
+  items?: PreviewItem[];
+  item_count?: number;
+  decision?: PreviewDecision | null;
+}
+
+interface ProjectPreviews {
+  packs?: PreviewPack[];
+  pending_count?: number;
+  total_count?: number;
+}
+
+interface DeferredThreadItem {
+  kind?: string;
+  project_id?: string;
+  project_name?: string;
+  thread_id?: string;
+  title?: string;
+  is_mainline?: boolean;
+  status_tag?: string;
+  reason?: string;
+  manual_deferred?: boolean;
+  provider_instance_id?: string;
+  model?: string;
+  updated_at?: string;
+  open_url?: string | null;
+}
 
 interface QuotaWindowPair {
   five_hour_remaining_pct?: number | null;
@@ -98,7 +162,9 @@ interface CockpitSnapshot {
   refresh?: { ok: boolean; message: string };
   attention_queue?: Array<Record<string, unknown>>;
   running_threads?: Array<Record<string, unknown>>;
+  deferred_threads?: DeferredThreadItem[];
   sick_threads?: Array<Record<string, unknown>>;
+  previews_summary?: { pending_count?: number; total_count?: number };
   projects?: Array<{
     id?: string;
     name?: string;
@@ -110,6 +176,7 @@ interface CockpitSnapshot {
     primary_t3_reason?: string | null;
     git?: { branch?: string; dirty?: boolean; ahead?: number; behind?: number };
     mainline?: { title?: string; open_url?: string; status_tag?: string };
+    previews?: ProjectPreviews;
   }>;
   b2?: {
     generated_at?: string;
@@ -249,6 +316,54 @@ let workbenchData: WorkbenchPayload | null = null;
 let dispatchData: DispatchStatsPayload | null = null;
 let appSettings: AppSettings | null = null;
 let toastTimer: number | undefined;
+let deferredDrawerOpen = false;
+const deferInflight = new Set<string>();
+
+type PreviewDraft = {
+  picked: Set<string>;
+  rejected: Set<string>;
+  itemNotes: Record<string, string>;
+  note: string;
+  action: string;
+  group: string;
+  hideRejected: boolean;
+};
+
+const PV_ACTION_LABEL: Record<string, string> = {
+  use: "採用選定版本",
+  mix: "混搭多版修改",
+  regenerate: "依備註重產",
+  reject: "全部退回重做",
+  acknowledge: "確認已閱",
+};
+
+const PV_STATUS_LABEL: Record<string, string> = {
+  pending: "待挑選",
+  decided: "已拍板",
+  resolved: "已結案",
+  archived: "已歸檔",
+};
+
+const PV_KIND_LABEL: Record<string, string> = {
+  variants: "多版比較",
+  "before-after": "前後對照",
+  report: "靜態報告",
+  "screenshot-check": "截圖核對",
+};
+
+const previewDrafts = new Map<string, PreviewDraft>();
+const previewArchivedOpen = new Set<string>();
+const previewSaving = new Set<string>();
+let previewProjectFilter = "";
+let previewDialogState: {
+  open: boolean;
+  pid: string;
+  packId: string;
+  mode: "single" | "compare";
+  viewport: "desktop" | "phone";
+  activeId: string;
+  compareIds: string[];
+} = { open: false, pid: "", packId: "", mode: "single", viewport: "desktop", activeId: "", compareIds: [] };
 
 // ------------------------------------------------------------------ 待決處置（認領／待跟進），手機配對單一動作
 type DispositionRecord = {
@@ -609,6 +724,18 @@ function renderTopChrome() {
   } else {
     ovBadge.hidden = true;
   }
+
+  // Previews tab visibility & badge (Node Web :8765 hosts `/previews/**` & write commands; Tauri desktop hides unsupported controls)
+  const pvTabBtn = document.querySelector<HTMLButtonElement>('.ctab[data-tab="previews"]');
+  if (pvTabBtn) pvTabBtn.hidden = isTauri;
+  const pvPending = countPendingPreviews();
+  const pvBadge = $("badge-previews");
+  if (!isTauri && pvPending > 0) {
+    pvBadge.textContent = String(pvPending);
+    pvBadge.hidden = false;
+  } else {
+    pvBadge.hidden = true;
+  }
 }
 
 // ------------------------------------------------------------------ Tab 1: Overview & Projects
@@ -782,6 +909,125 @@ function renderB2ProjectCells(pid: string, localAvailable: boolean): string {
   return `<div class="b2-cells">${specsCell}${nowCell}${memCell}${rbCell}${csCell}</div>${callouts}`;
 }
 
+function safePreviewUrl(raw: unknown): string {
+  const s = String(raw ?? "").trim();
+  if (!s.startsWith("/previews/") || /[\s\\]/.test(s)) return "";
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return "";
+  }
+  return s;
+}
+
+function countPendingPreviews(): number {
+  if (!cockpitSnap) return 0;
+  if (typeof cockpitSnap.previews_summary?.pending_count === "number") {
+    return Math.max(0, cockpitSnap.previews_summary.pending_count);
+  }
+  let total = 0;
+  for (const p of cleanArr<NonNullable<CockpitSnapshot["projects"]>[number]>(cockpitSnap.projects)) {
+    const packs = cleanArr<PreviewPack>(p.previews?.packs);
+    total += packs.filter((pk) => pk.status === "pending").length;
+  }
+  return total;
+}
+
+function allPreviewEntries(): Array<{ project: NonNullable<CockpitSnapshot["projects"]>[number]; pack: PreviewPack }> {
+  const out: Array<{ project: NonNullable<CockpitSnapshot["projects"]>[number]; pack: PreviewPack }> = [];
+  for (const proj of cleanArr<NonNullable<CockpitSnapshot["projects"]>[number]>(cockpitSnap?.projects)) {
+    for (const pack of cleanArr<PreviewPack>(proj.previews?.packs)) {
+      out.push({ project: proj, pack });
+    }
+  }
+  return out;
+}
+
+function findPreviewPack(pid: string, packId: string): { project: NonNullable<CockpitSnapshot["projects"]>[number]; pack: PreviewPack } | null {
+  const lower = pid.toLowerCase();
+  const proj = cleanArr<NonNullable<CockpitSnapshot["projects"]>[number]>(cockpitSnap?.projects).find(
+    (x) => String(x.id || "").toLowerCase() === lower,
+  );
+  if (!proj) return null;
+  const pack = cleanArr<PreviewPack>(proj.previews?.packs).find((pk) => pk.id === packId);
+  return pack ? { project: proj, pack } : null;
+}
+
+function pvKey(pid: string, packId: string): string {
+  return `${pid.toLowerCase()}::${packId}`;
+}
+
+function getPreviewDraft(pid: string, pack: PreviewPack): PreviewDraft {
+  const key = pvKey(pid, pack.id);
+  const existing = previewDrafts.get(key);
+  if (existing) return existing;
+  const dec = pack.decision || {};
+  const defaultAct = pack.kind === "report" ? "acknowledge" : "use";
+  const draft: PreviewDraft = {
+    picked: new Set(Array.isArray(dec.picked_ids) ? dec.picked_ids : []),
+    rejected: new Set(Array.isArray(dec.rejected_ids) ? dec.rejected_ids : []),
+    itemNotes: { ...(dec.item_notes || {}) },
+    note: String(dec.note || ""),
+    action: dec.action && PV_ACTION_LABEL[dec.action] ? dec.action : defaultAct,
+    group: "all",
+    hideRejected: false,
+  };
+  previewDrafts.set(key, draft);
+  return draft;
+}
+
+function buildPreviewCopyPrompt(projectName: string, pack: PreviewPack, draft: PreviewDraft): string {
+  const items = cleanArr<PreviewItem>(pack.items);
+  const labels = Object.fromEntries(items.map((it) => [it.id, it.label || it.id]));
+  const picked = [...draft.picked];
+  const rejected = [...draft.rejected];
+  const lines = [
+    `【OmniKit 預覽拍板】專案「${projectName}」／預覽包「${pack.title || pack.id}」（\`${pack.rel_dir || pack.id}\`）`,
+    `- 決定：${PV_ACTION_LABEL[draft.action] || draft.action}（\`${draft.action}\`）`,
+  ];
+  if (picked.length) {
+    lines.push(`- 選中版本：${picked.map((i) => `${labels[i] || i} (\`${i}\`)`).join("、")}`);
+  }
+  if (rejected.length) {
+    lines.push(`- 淘汰排除：${rejected.map((i) => `\`${i}\``).join("、")}`);
+  }
+  const noteEntries = Object.entries(draft.itemNotes || {}).filter(([, v]) => String(v || "").trim());
+  if (noteEntries.length) {
+    lines.push("- 分版短評：");
+    for (const [iid, txt] of noteEntries) {
+      lines.push(`  - ${labels[iid] || iid} (\`${iid}\`): ${String(txt).trim()}`);
+    }
+  }
+  if (String(draft.note || "").trim()) {
+    lines.push(`- 總體備註：${String(draft.note).trim()}`);
+  }
+  lines.push(`- 決策檔：\`${pack.rel_dir || pack.id}/omnikit.preview.decision.json\``);
+  return lines.join("\n");
+}
+
+async function copyTextSafe(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function renderOverviewPane() {
   const host = $("overview-content");
   if (!cockpitSnap || !cockpitSnap.exists || cockpitSnap.corrupted) {
@@ -791,10 +1037,12 @@ function renderOverviewPane() {
     return;
   }
 
-  // 1. Attention & Running War Room
+  // 1. Attention, Running & Deferred War Room
   const attention = cleanArr<Record<string, unknown>>(cockpitSnap.attention_queue);
   const running = cleanArr<Record<string, unknown>>(cockpitSnap.running_threads);
+  const deferred = cleanArr<DeferredThreadItem>(cockpitSnap.deferred_threads);
   const sick = cleanArr<Record<string, unknown>>(cockpitSnap.sick_threads);
+  const pendingPreviews = countPendingPreviews();
 
   const queueRows = [...attention, ...running.slice(0, 8)]
     .map((item) => {
@@ -810,13 +1058,17 @@ function renderOverviewPane() {
       const safeUrl = safeOpenUrl(typeof item.open_url === "string" ? item.open_url : null);
       const modelInfo = [item.provider_instance_id, item.model].filter(Boolean).join(" · ");
       const dispKey = dispositionKey(item);
+      const tid = typeof item.thread_id === "string" ? item.thread_id.trim() : "";
+      const pid = typeof item.project_id === "string" ? item.project_id.trim() : "";
+      const title = typeof item.title === "string" ? item.title : "";
+      const deferBusy = tid && deferInflight.has(tid);
       return `<li class="data-row" data-disp-row="${esc(dispKey)}">
         <div class="row-main">
           <div class="row-title-line">
             <span class="pill ${kindMeta.cls}">${kindMeta.text}</span>
             <span class="row-title">${esc(item.project_name || item.project_id || "未命名專案")}</span>
             ${item.is_mainline ? `<span class="pill">主線</span>` : ""}
-            ${item.title ? `<span>${esc(item.title)}</span>` : ""}
+            ${title ? `<span>${esc(title)}</span>` : ""}
             ${renderDispositionPill(dispKey)}
           </div>
           <div class="row-sub">${esc([item.reason, modelInfo, fmtShortTime(item.updated_at)].filter(Boolean).join(" · "))}</div>
@@ -827,11 +1079,77 @@ function renderOverviewPane() {
               ? `<button type="button" class="btn btn-subtle btn-sm" data-open-url="${esc(safeUrl)}">開啟對話</button>`
               : ""
           }
+          ${
+            !isRemote && !isTauri && tid
+              ? `<button type="button" class="btn btn-subtle btn-sm" data-defer-thread="${esc(tid)}" data-defer-project="${esc(pid)}" data-defer-title="${esc(title)}" ${deferBusy ? "disabled" : ""} title="移入稍後處理抽屜（不封存、不觸發收尾提醒）">${deferBusy ? "暫緩中…" : "暫緩"}</button>`
+              : ""
+          }
           ${renderDispositionControls(item, dispKey)}
         </div>
       </li>`;
     })
     .join("");
+
+  const deferredRows = deferred
+    .map((it) => {
+      const tid = String(it.thread_id || "").trim();
+      const pid = String(it.project_id || "").trim();
+      const safeUrl = safeOpenUrl(typeof it.open_url === "string" ? it.open_url : null);
+      const modelInfo = [it.provider_instance_id, it.model].filter(Boolean).join(" · ");
+      const reason = String(it.reason || "手動暫緩");
+      const isManual = it.manual_deferred === true || reason.includes("手動暫緩");
+      const busy = tid && deferInflight.has(tid);
+      return `<li class="data-row" data-deferred-row="${esc(tid)}">
+        <div class="row-main">
+          <div class="row-title-line">
+            <span class="pill">${esc(reason)}</span>
+            <span class="row-title">${esc(it.project_name || pid || "未命名專案")}</span>
+            ${it.is_mainline ? `<span class="pill">主線</span>` : ""}
+            ${it.title ? `<span>${esc(it.title)}</span>` : ""}
+          </div>
+          <div class="row-sub">${esc([it.status_tag, modelInfo, fmtShortTime(it.updated_at)].filter(Boolean).join(" · "))}</div>
+        </div>
+        <div class="row-actions">
+          ${
+            safeUrl
+              ? `<button type="button" class="btn btn-subtle btn-sm" data-open-url="${esc(safeUrl)}">開啟對話</button>`
+              : ""
+          }
+          ${
+            !isRemote && !isTauri && tid && isManual
+              ? `<button type="button" class="btn btn-subtle btn-sm" data-resume-thread="${esc(tid)}" data-defer-project="${esc(pid)}" ${busy ? "disabled" : ""}>${busy ? "恢復中…" : "恢復"}</button>`
+              : ""
+          }
+        </div>
+      </li>`;
+    })
+    .join("");
+
+  const deferredBoxHtml = deferred.length
+    ? `<details class="deferred-drawer" id="deferred-drawer"${deferredDrawerOpen || (attention.length === 0 && running.length === 0) ? " open" : ""}>
+        <summary class="deferred-summary">
+          <span class="deferred-summary-main">
+            <svg class="ic"><use href="#i-pause" /></svg>
+            <span>稍後處理（暫緩）</span>
+            <span class="pill num">${deferred.length}</span>
+          </span>
+          <span class="meta-text">不封存、不觸發收尾提醒，有空可開啟或恢復</span>
+        </summary>
+        <ul class="deferred-list">${deferredRows}</ul>
+      </details>`
+    : "";
+
+  const pendingPreviewPacks = isTauri ? [] : allPreviewEntries().filter((e) => e.pack.status === "pending");
+  const previewCalloutHtml = pendingPreviewPacks.length
+    ? `<div class="pv-callout">
+        <div class="pv-callout-main">
+          <svg class="ic" style="color:var(--accent)"><use href="#i-eye" /></svg>
+          <strong>有 ${pendingPreviewPacks.length} 組待挑選樣品預覽</strong>
+          <span class="meta-text">${esc(pendingPreviewPacks.slice(0, 3).map((e) => `${e.project.name || e.project.id}：${e.pack.title || e.pack.id}`).join(" ／ "))}</span>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" data-jump-previews="">前往樣品預覽</button>
+      </div>`
+    : "";
 
   const warRoomHtml = `<section class="surface">
     <div class="surface-head">
@@ -841,15 +1159,19 @@ function renderOverviewPane() {
     <div class="stat-strip">
       <span class="stat-pair"><span>待拍板／可收割</span><strong>${attention.length}</strong></span>
       <span class="stat-pair"><span>背景執行中</span><strong>${running.length}</strong></span>
+      <span class="stat-pair"><span>稍後處理</span><strong>${deferred.length}</strong></span>
       <span class="stat-pair"><span>停滯異常</span><strong>${sick.length}</strong></span>
+      <span class="stat-pair"><span>待挑選樣品</span><strong>${pendingPreviews}</strong></span>
       <span class="stat-pair"><span>納管專案</span><strong>${cleanArr(cockpitSnap.projects).length}</strong></span>
     </div>
+    ${previewCalloutHtml}
     ${renderDispositionNotice()}
     ${
       queueRows
         ? `<ul class="data-list">${queueRows}</ul>`
         : `<div class="empty-hint">目前沒有卡住或等待你拍板的對話。</div>`
     }
+    ${deferredBoxHtml}
   </section>`;
 
   // 2. Projects with B2 5-grid & [立即派工 ↗]
@@ -860,6 +1182,7 @@ function renderOverviewPane() {
       const localOk = Boolean(p.local_available);
       const branch = p.git?.branch ? `${p.git.branch}${p.git.dirty ? " *" : ""}` : "";
       const mainUrl = safeOpenUrl(p.primary_t3_url || p.mainline?.open_url || null);
+      const pvPending = finiteNum(p.previews?.pending_count, 0);
       const highlighted = focusProjectId && pid.toLowerCase() === focusProjectId.toLowerCase();
       return `<article class="project-block" id="proj-${esc(pid.toLowerCase())}" ${
         highlighted ? 'style="border-color:var(--accent)"' : ""
@@ -870,8 +1193,14 @@ function renderOverviewPane() {
             ${p.lane_label ? `<span class="pill">${esc(p.lane_label)}</span>` : ""}
             ${branch ? `<span class="pill mono">${esc(branch)}</span>` : ""}
             ${!localOk ? `<span class="pill pill-warn">僅遠端狀態</span>` : ""}
+            ${!isTauri && pvPending > 0 ? `<span class="pill pill-accent">${pvPending} 組樣品待選</span>` : ""}
           </div>
           <div class="row-actions">
+            ${
+              !isTauri && pvPending > 0
+                ? `<button type="button" class="btn btn-subtle btn-sm" data-jump-previews="${esc(pid)}">查看樣品</button>`
+                : ""
+            }
             ${
               mainUrl
                 ? `<button type="button" class="btn btn-subtle btn-sm" data-open-url="${esc(mainUrl)}">開啟主線</button>`
@@ -1031,6 +1360,426 @@ function renderOverviewPane() {
         ${accBody}
       </section>
     </div>`;
+
+  const defBox = document.getElementById("deferred-drawer") as HTMLDetailsElement | null;
+  if (defBox) {
+    defBox.addEventListener("toggle", () => {
+      deferredDrawerOpen = defBox.open;
+    });
+  }
+}
+
+// ------------------------------------------------------------------ Tab 2: Preview Gallery (PR #61)
+
+function renderPreviewPackCard(proj: NonNullable<CockpitSnapshot["projects"]>[number], pack: PreviewPack): string {
+  const pid = String(proj.id || proj.name || "");
+  const draft = getPreviewDraft(pid, pack);
+  const items = cleanArr<PreviewItem>(pack.items);
+  const groups = [...new Set(items.map((it) => it.group || "").filter(Boolean))];
+  const visibleItems = items.filter((it) => {
+    if (draft.group !== "all" && (it.group || "") !== draft.group) return false;
+    if (draft.hideRejected && draft.rejected.has(it.id)) return false;
+    return true;
+  });
+  const isPending = pack.status === "pending";
+  const statusCls = isPending
+    ? "pill-accent"
+    : pack.status === "decided" || pack.status === "resolved"
+      ? "pill-good"
+      : "";
+  const pickedCount = draft.picked.size;
+  const rejectedCount = draft.rejected.size;
+  const writable = !isRemote && !isTauri;
+  const saveKey = pvKey(pid, pack.id);
+  const isBusy = previewSaving.has(saveKey);
+
+  const groupBar = groups.length
+    ? `<div class="seg-group" role="group" aria-label="樣品分組">
+        <button type="button" class="seg-btn ${draft.group === "all" ? "is-active" : ""}" data-pv-group="${esc(pid)}" data-pack="${esc(pack.id)}" data-val="all" aria-pressed="${draft.group === "all"}">全部 (${items.length})</button>
+        ${groups.map((g) => `<button type="button" class="seg-btn ${draft.group === g ? "is-active" : ""}" data-pv-group="${esc(pid)}" data-pack="${esc(pack.id)}" data-val="${esc(g)}" aria-pressed="${draft.group === g}">${esc(g)}</button>`).join("")}
+      </div>`
+    : "";
+
+  const cardsHtml = visibleItems
+    .map((it) => {
+      const picked = draft.picked.has(it.id);
+      const rejected = draft.rejected.has(it.id);
+      const noteVal = draft.itemNotes[it.id] || "";
+      const simHint =
+        Array.isArray(it.similar_to) && it.similar_to.length
+          ? `<span class="pill pill-warn" title="與 ${esc(it.similar_to.join(", "))} 多項特徵重疊">近似 ${esc(it.similar_to[0])}</span>`
+          : "";
+      const safeU = safePreviewUrl(it.url);
+      return `<article class="pv-card ${picked ? "is-picked" : ""} ${rejected ? "is-rejected" : ""}">
+        <div class="pv-card-top">
+          <div>
+            <div class="pv-card-title">${esc(it.label || it.id)}</div>
+            <div class="pv-card-meta">
+              ${it.is_baseline ? `<span class="pill pill-accent">現行基準</span>` : ""}
+              ${it.group ? `<span class="pill">${esc(it.group)}</span>` : ""}
+              ${simHint}
+            </div>
+          </div>
+          <div class="pv-toolbar-group">
+            <button type="button" class="btn btn-sm ${picked ? "btn-primary" : "btn-subtle"}" data-pv-pick="${esc(pid)}" data-pack="${esc(pack.id)}" data-item="${esc(it.id)}" aria-pressed="${picked}" title="勾選為候選版本">${picked ? "★ 已選" : "☆ 候選"}</button>
+            <button type="button" class="btn btn-sm btn-subtle" data-pv-reject="${esc(pid)}" data-pack="${esc(pack.id)}" data-item="${esc(it.id)}" aria-pressed="${rejected}" title="${rejected ? "取消淘汰" : "淘汰此版"}">${rejected ? "復原" : "淘汰"}</button>
+          </div>
+        </div>
+        ${it.desc ? `<p class="pv-card-desc">${esc(it.desc)}</p>` : ""}
+        <div class="pv-card-actions">
+          ${safeU ? `<button type="button" class="btn btn-sm btn-subtle" data-pv-open-dlg="${esc(pid)}" data-pack="${esc(pack.id)}" data-item="${esc(it.id)}" data-mode="single">預覽</button>` : ""}
+          ${safeU ? `<button type="button" class="btn btn-sm btn-subtle" data-pv-popup="${esc(safeU)}" data-vp="phone" data-title="${esc(it.id)}">手機窗</button>` : ""}
+          ${safeU ? `<button type="button" class="btn btn-sm btn-subtle" data-pv-popup="${esc(safeU)}" data-vp="desktop" data-title="${esc(it.id)}">桌機窗</button>` : ""}
+        </div>
+        <input type="text" class="pv-card-note" data-pv-item-note="${esc(pid)}" data-pack="${esc(pack.id)}" data-item="${esc(it.id)}" value="${esc(noteVal)}" placeholder="這版單獨短評（例：喜歡底部導覽列）" />
+      </article>`;
+    })
+    .join("");
+
+  const decidedBanner =
+    pack.decision && !isPending
+      ? `<div class="pv-decided-summary">
+          <span>上次拍板：<strong>${esc(PV_ACTION_LABEL[pack.decision.action || ""] || pack.decision.action || "已拍板")}</strong>${
+            pack.decision.picked_ids?.length ? ` · 選定 ${esc(pack.decision.picked_ids.join("、"))}` : ""
+          }${pack.decision.note ? ` · ${esc(pack.decision.note)}` : ""}</span>
+          <div class="pv-toolbar-group">
+            <button type="button" class="btn btn-sm btn-subtle" data-pv-copy="${esc(pid)}" data-pack="${esc(pack.id)}">複製拍板指令</button>
+            ${writable ? `<button type="button" class="btn btn-sm btn-subtle" data-pv-quick-act="${esc(pid)}" data-pack="${esc(pack.id)}" data-act="reopen" ${isBusy ? "disabled" : ""}>重新打開待選</button>` : ""}
+            ${writable && pack.status !== "archived" ? `<button type="button" class="btn btn-sm btn-subtle" data-pv-quick-act="${esc(pid)}" data-pack="${esc(pack.id)}" data-act="archive" ${isBusy ? "disabled" : ""}>歸檔</button>` : ""}
+          </div>
+        </div>`
+      : "";
+
+  const actionOptions = Object.entries(PV_ACTION_LABEL)
+    .map(([k, lbl]) => `<option value="${k}" ${draft.action === k ? "selected" : ""}>${esc(lbl)}</option>`)
+    .join("");
+
+  const safeIndexUrl = safePreviewUrl(pack.index_url);
+
+  return `<article class="pv-pack ${isPending ? "is-pending" : ""}" data-pv-pack-root="${esc(pid)}::${esc(pack.id)}">
+    <div class="pv-pack-head">
+      <div>
+        <div class="pv-pack-title-row">
+          <span class="pill">${esc(proj.name || pid)}</span>
+          <h3 class="pv-pack-title">${esc(pack.title || pack.id)}</h3>
+          <span class="pill ${statusCls}">${esc(PV_STATUS_LABEL[pack.status || ""] || pack.status || "待挑選")}</span>
+          <span class="pill">${esc(PV_KIND_LABEL[pack.kind || ""] || pack.kind || "多版比較")}</span>
+          <span class="pill num">${items.length} 項</span>
+          ${pickedCount ? `<span class="pill pill-good num">已選 ${pickedCount}</span>` : ""}
+          ${rejectedCount ? `<span class="pill num">已淘汰 ${rejectedCount}</span>` : ""}
+        </div>
+        <p class="pv-pack-sub">${pack.summary ? `${esc(pack.summary)} · ` : ""}<code class="mono">${esc(pack.rel_dir || pack.id)}</code></p>
+        ${pack.question ? `<p class="pv-question">${esc(pack.question)}</p>` : ""}
+      </div>
+      <div class="pv-toolbar-group">
+        ${items.length >= 2 ? `<button type="button" class="btn btn-sm btn-subtle" data-pv-open-dlg="${esc(pid)}" data-pack="${esc(pack.id)}" data-mode="compare">同頁雙欄並排</button>` : ""}
+        ${writable && items.length >= 1 ? `<button type="button" class="btn btn-sm btn-subtle" data-pv-chrome="${esc(pid)}" data-pack="${esc(pack.id)}" data-layout="phone_row" title="用本機 Chrome 獨立視窗並排開啟">Chrome 手機列${pickedCount ? ` (${pickedCount})` : ""}</button>` : ""}
+        ${writable && items.length >= 1 ? `<button type="button" class="btn btn-sm btn-subtle" data-pv-chrome="${esc(pid)}" data-pack="${esc(pack.id)}" data-layout="side_by_side" title="用本機 Chrome 雙欄獨立視窗並排開啟">Chrome 雙欄</button>` : ""}
+        ${safeIndexUrl ? `<a class="btn btn-sm btn-subtle" href="${esc(safeIndexUrl)}" target="_blank" rel="noopener noreferrer">原啟動頁</a>` : ""}
+      </div>
+    </div>
+
+    <div class="pv-toolbar">
+      ${groupBar || `<span class="meta-text">先點「預覽」或「同頁雙欄並排」比對，再勾選候選與留備註拍板</span>`}
+      <div class="pv-toolbar-group">
+        ${rejectedCount ? `<button type="button" class="btn btn-sm btn-subtle" data-pv-hide-rej="${esc(pid)}" data-pack="${esc(pack.id)}">${draft.hideRejected ? `顯示已淘汰 (${rejectedCount})` : `隱藏已淘汰 (${rejectedCount})`}</button>` : ""}
+      </div>
+    </div>
+
+    <div class="pv-grid">${cardsHtml || `<div class="empty-hint">此篩選條件下沒有項目</div>`}</div>
+
+    ${decidedBanner}
+
+    <div class="pv-decision-bar">
+      <div class="pv-decision-row">
+        <select class="ctrl-select" aria-label="拍板動作" data-pv-action="${esc(pid)}" data-pack="${esc(pack.id)}">${actionOptions}</select>
+        <input type="text" class="ctrl-input pv-note-input" data-pv-note="${esc(pid)}" data-pack="${esc(pack.id)}" value="${esc(draft.note)}" placeholder="總體拍板／混搭備註（例：主採 OKX 版，卡片間距改採 Neon-3）" />
+        ${
+          writable
+            ? `<button type="button" class="btn btn-sm btn-primary" data-pv-submit="${esc(pid)}" data-pack="${esc(pack.id)}" ${isBusy ? "disabled" : ""}>${isBusy ? "儲存中…" : "儲存拍板並複製指令"}</button>`
+            : `<button type="button" class="btn btn-sm btn-primary" data-pv-copy="${esc(pid)}" data-pack="${esc(pack.id)}">複製拍板回覆（唯讀模式）</button>`
+        }
+      </div>
+    </div>
+  </article>`;
+}
+
+function renderPreviewsPane() {
+  const host = $("previews-content");
+  if (isTauri) {
+    host.innerHTML = `<section class="surface"><div class="empty-hint">樣品預覽畫廊與沙盒託管由 Web 版指揮中心（<code>:8765</code>）提供；請由瀏覽器開啟 Web 版指揮中心檢視與拍板。</div></section>`;
+    return;
+  }
+  if (!cockpitSnap || !cockpitSnap.exists || cockpitSnap.corrupted) {
+    host.innerHTML = `<div class="surface"><div class="empty-hint">目前無可用快照資料，請先刷新快照。</div></div>`;
+    return;
+  }
+  const entries = allPreviewEntries();
+  const projectNames = [...new Map(entries.map((e) => [String(e.project.id || ""), String(e.project.name || e.project.id || "")])).entries()];
+  const filtered = previewProjectFilter
+    ? entries.filter((e) => String(e.project.id || "").toLowerCase() === previewProjectFilter.toLowerCase())
+    : entries;
+  const pending = filtered.filter((e) => e.pack.status === "pending");
+  const others = filtered.filter((e) => e.pack.status !== "pending");
+
+  const filterBar = projectNames.length > 1
+    ? `<div class="seg-group" role="group" aria-label="依專案篩選預覽包">
+        <button type="button" class="seg-btn ${!previewProjectFilter ? "is-active" : ""}" data-pv-proj-filter="">全部專案 (${entries.length})</button>
+        ${projectNames.map(([id, name]) => `<button type="button" class="seg-btn ${previewProjectFilter.toLowerCase() === id.toLowerCase() ? "is-active" : ""}" data-pv-proj-filter="${esc(id)}">${esc(name)}</button>`).join("")}
+      </div>`
+    : "";
+
+  const bodyHtml = !filtered.length
+    ? `<div class="empty-hint">目前沒有跨專案樣品預覽包。於專案內輸出靜態頁至 <code>.omnikit/previews/&lt;pack&gt;/</code> 或執行 <code>cockpit.py preview init</code> 後刷新快照即可顯示。</div>`
+    : `
+      ${pending.length ? `<div class="stack-lg">${pending.map((e) => renderPreviewPackCard(e.project, e.pack)).join("")}</div>` : `<div class="empty-hint">目前沒有待挑選的預覽包。</div>`}
+      ${
+        others.length
+          ? `<details class="pv-archived-details" id="pv-archived-global"${previewArchivedOpen.has("__all__") || pending.length === 0 ? " open" : ""}>
+              <summary>已拍板／歸檔預覽包（${others.length} 組）</summary>
+              <div class="pv-archived-list">${others.map((e) => renderPreviewPackCard(e.project, e.pack)).join("")}</div>
+            </details>`
+          : ""
+      }`;
+
+  host.innerHTML = `<section class="surface">
+    <div class="surface-head">
+      <div>
+        <h2>跨專案待挑選樣品與靜態預覽</h2>
+        <span class="meta-text">單埠 :8765 沙盒隔離託管 · 拍板同步寫入 omnikit.preview.decision.json 供 Agent 接續</span>
+      </div>
+      ${filterBar}
+    </div>
+    ${bodyHtml}
+  </section>`;
+
+  const archBox = document.getElementById("pv-archived-global") as HTMLDetailsElement | null;
+  if (archBox) {
+    archBox.addEventListener("toggle", () => {
+      if (archBox.open) previewArchivedOpen.add("__all__");
+      else previewArchivedOpen.delete("__all__");
+    });
+  }
+}
+
+function openPreviewDialog(pid: string, packId: string, opts: { mode?: "single" | "compare"; itemId?: string; viewport?: "desktop" | "phone" } = {}) {
+  const found = findPreviewPack(pid, packId);
+  if (!found) return;
+  const { pack } = found;
+  const items = cleanArr<PreviewItem>(pack.items);
+  if (!items.length) return;
+  const draft = getPreviewDraft(pid, pack);
+  const mode: "single" | "compare" = opts.mode === "compare" && items.length >= 2 ? "compare" : "single";
+  const vp: "desktop" | "phone" = opts.viewport || (pack.default_viewport === "phone" ? "phone" : "desktop");
+  const activeId = opts.itemId && items.some((x) => x.id === opts.itemId) ? opts.itemId : items[0].id;
+  const compareIds = [...draft.picked].filter((id) => items.some((x) => x.id === id)).slice(0, 2);
+  for (const it of items) {
+    if (compareIds.length >= 2) break;
+    if (!compareIds.includes(it.id)) compareIds.push(it.id);
+  }
+  previewDialogState = { open: true, pid, packId, mode, viewport: vp, activeId, compareIds };
+  renderPreviewDialog();
+  const dlg = $("dlg-preview") as HTMLDialogElement;
+  if (dlg && !dlg.open) dlg.showModal();
+}
+
+function closePreviewDialog() {
+  previewDialogState.open = false;
+  const dlg = $("dlg-preview") as HTMLDialogElement;
+  if (dlg?.open) dlg.close();
+}
+
+function renderPreviewDialog() {
+  const d = previewDialogState;
+  if (!d.open) return;
+  const found = findPreviewPack(d.pid, d.packId);
+  if (!found) return;
+  const { project, pack } = found;
+  const items = cleanArr<PreviewItem>(pack.items);
+  if (!items.length) return;
+  const draft = getPreviewDraft(d.pid, pack);
+  const activeItem = items.find((x) => x.id === d.activeId) || items[0];
+
+  $("pv-dlg-title").textContent = `${project.name || project.id} · ${pack.title || pack.id}`;
+  $("pv-dlg-sub").textContent = d.mode === "compare" ? "同頁雙欄對比（沙盒隔離）" : `${activeItem.label || activeItem.id}（沙盒隔離）`;
+  const extBtn = $("pv-dlg-ext") as HTMLAnchorElement;
+  const extUrl = safePreviewUrl(activeItem.url);
+  extBtn.href = extUrl || "#";
+  extBtn.hidden = !extUrl;
+
+  for (const b of document.querySelectorAll<HTMLButtonElement>("#pv-mode-switch [data-pv-mode]")) {
+    const on = b.dataset.pvMode === d.mode;
+    b.classList.toggle("is-active", on);
+    b.setAttribute("aria-pressed", String(on));
+    if (b.dataset.pvMode === "compare") b.disabled = items.length < 2;
+  }
+  for (const b of document.querySelectorAll<HTMLButtonElement>("#pv-vp-switch [data-pv-vp]")) {
+    const on = b.dataset.pvVp === d.viewport;
+    b.classList.toggle("is-active", on);
+    b.setAttribute("aria-pressed", String(on));
+  }
+
+  $("pv-dlg-chips").innerHTML = items
+    .map((it, idx) => {
+      const isAct = d.mode === "single" ? it.id === d.activeId : d.compareIds.includes(it.id);
+      const cls = [
+        "pv-chip",
+        isAct ? "is-active" : "",
+        draft.picked.has(it.id) ? "is-picked" : "",
+        draft.rejected.has(it.id) ? "is-rejected" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      return `<button type="button" class="${cls}" data-pv-dlg-chip="${esc(it.id)}">${idx < 9 ? `<span class="num">${idx + 1}</span>` : ""}${esc(it.label || it.id)}${it.is_baseline ? " · 基準" : ""}</button>`;
+    })
+    .join("");
+
+  const stage = $("pv-dlg-stage");
+  const desiredSlots =
+    d.mode === "compare"
+      ? [
+          items.find((x) => x.id === d.compareIds[0]) || items[0],
+          items.find((x) => x.id === d.compareIds[1]) || items[1] || items[0],
+        ]
+      : [activeItem];
+  const curPanes = Array.from(stage.querySelectorAll<HTMLElement>("[data-pv-pane-wrap]"));
+  const sameStructure = stage.dataset.pvMode === d.mode && curPanes.length === desiredSlots.length;
+  const vpCls = d.viewport === "phone" ? "vp-phone" : "";
+
+  if (sameStructure) {
+    desiredSlots.forEach((slotItem, idx) => {
+      const wrap = curPanes[idx];
+      wrap.classList.toggle("vp-phone", d.viewport === "phone");
+      const pickBtn = wrap.querySelector<HTMLButtonElement>("[data-pv-dlg-pick]");
+      const rejBtn = wrap.querySelector<HTMLButtonElement>("[data-pv-dlg-rej]");
+      if (pickBtn) {
+        pickBtn.dataset.pvDlgPick = slotItem.id;
+        const isPk = draft.picked.has(slotItem.id);
+        pickBtn.classList.toggle("btn-primary", isPk);
+        pickBtn.classList.toggle("btn-subtle", !isPk);
+        pickBtn.textContent = isPk ? "★ 已選" : "☆ 候選";
+      }
+      if (rejBtn) {
+        rejBtn.dataset.pvDlgRej = slotItem.id;
+        rejBtn.textContent = draft.rejected.has(slotItem.id) ? "復原" : "淘汰";
+      }
+      const sel = wrap.querySelector<HTMLSelectElement>("[data-pv-pane-slot]");
+      if (sel && sel.value !== slotItem.id) sel.value = slotItem.id;
+      const ttl = wrap.querySelector<HTMLElement>("[data-pv-pane-title]");
+      if (ttl) ttl.textContent = slotItem.label || slotItem.id;
+      if (wrap.dataset.itemId !== slotItem.id) {
+        wrap.dataset.itemId = slotItem.id;
+        const fr = wrap.querySelector<HTMLIFrameElement>("iframe.pv-frame");
+        const safeU = safePreviewUrl(slotItem.url);
+        if (fr) {
+          fr.title = slotItem.label || "樣品預覽";
+          fr.src = safeU;
+        }
+      }
+    });
+  } else {
+    stage.dataset.pvMode = d.mode;
+    stage.innerHTML = desiredSlots
+      .map((item, slotIdx) => {
+        const safeU = safePreviewUrl(item.url);
+        const optsHtml = items
+          .map((x) => `<option value="${esc(x.id)}" ${x.id === item.id ? "selected" : ""}>${esc(x.label || x.id)}${x.is_baseline ? "（基準）" : ""}</option>`)
+          .join("");
+        const isPk = draft.picked.has(item.id);
+        return `<div class="pv-pane ${vpCls}" data-pv-pane-wrap="${slotIdx}" data-item-id="${esc(item.id)}">
+          <div class="pv-pane-bar">
+            ${
+              d.mode === "compare"
+                ? `<select class="ctrl-select" aria-label="第 ${slotIdx + 1} 欄版本" data-pv-pane-slot="${slotIdx}">${optsHtml}</select>`
+                : `<strong data-pv-pane-title="${slotIdx}">${esc(item.label || item.id)}</strong>`
+            }
+            <div class="pv-toolbar-group">
+              <button type="button" class="btn btn-sm ${isPk ? "btn-primary" : "btn-subtle"}" data-pv-dlg-pick="${esc(item.id)}">${isPk ? "★ 已選" : "☆ 候選"}</button>
+              <button type="button" class="btn btn-sm btn-subtle" data-pv-dlg-rej="${esc(item.id)}">${draft.rejected.has(item.id) ? "復原" : "淘汰"}</button>
+            </div>
+          </div>
+          <iframe class="pv-frame" title="${esc(item.label || "樣品預覽")}" sandbox="allow-scripts allow-forms allow-modals" src="${esc(safeU)}"></iframe>
+        </div>`;
+      })
+      .join("");
+  }
+
+  const focusItem = d.mode === "compare" ? desiredSlots[1] || desiredSlots[0] : activeItem;
+  const focusUrl = safePreviewUrl(focusItem.url);
+  $("pv-dlg-foot-actions").innerHTML = focusUrl
+    ? `<button type="button" class="btn btn-sm btn-subtle" data-pv-popup="${esc(focusUrl)}" data-vp="phone" data-title="${esc(focusItem.id)}">開手機獨立窗</button>
+       <button type="button" class="btn btn-sm btn-subtle" data-pv-popup="${esc(focusUrl)}" data-vp="desktop" data-title="${esc(focusItem.id)}">開桌機獨立窗</button>`
+    : "";
+}
+
+async function submitThreadDeferred(threadId: string, deferred: boolean, projectId: string, title = "") {
+  if (!threadId || deferInflight.has(threadId)) return;
+  deferInflight.add(threadId);
+  renderOverviewPane();
+  try {
+    const res = await call<{ ok?: boolean; cockpit?: CockpitSnapshot }>("set_omnikit_thread_deferred", {
+      threadId,
+      deferred,
+      projectId,
+      title,
+    });
+    if (res?.cockpit) {
+      cockpitSnap = res.cockpit;
+      renderTopChrome();
+    } else {
+      await loadCockpit(false);
+    }
+    showToast(deferred ? "已移入「稍後處理」抽屜" : "已從「稍後處理」恢復回戰情佇列");
+  } catch (err) {
+    showToast(`更新暫緩狀態失敗：${(err as Error).message}`);
+  } finally {
+    deferInflight.delete(threadId);
+    renderOverviewPane();
+  }
+}
+
+async function submitPreviewDecision(pid: string, packId: string, overrideAction?: string) {
+  const found = findPreviewPack(pid, packId);
+  if (!found) return;
+  const { project, pack } = found;
+  const draft = getPreviewDraft(pid, pack);
+  const action = overrideAction || draft.action || "use";
+  const key = pvKey(pid, packId);
+  if (previewSaving.has(key)) return;
+  previewSaving.add(key);
+  renderPreviewsPane();
+  try {
+    const res = await call<{ ok?: boolean; copy_prompt?: string; cockpit?: CockpitSnapshot }>("save_omnikit_preview_decision", {
+      projectId: pid,
+      packId,
+      action,
+      picked_ids: [...draft.picked],
+      rejected_ids: [...draft.rejected],
+      item_notes: draft.itemNotes,
+      note: draft.note,
+    });
+    if (res?.cockpit) {
+      cockpitSnap = res.cockpit;
+      renderTopChrome();
+    } else {
+      await loadCockpit(false);
+    }
+    if (overrideAction === "reopen") {
+      showToast("已重新開啟為待挑選");
+    } else if (overrideAction === "archive") {
+      showToast("已歸檔預覽包");
+    } else {
+      const prompt = res?.copy_prompt || buildPreviewCopyPrompt(String(project.name || pid), pack, draft);
+      const copied = await copyTextSafe(prompt);
+      showToast(copied ? "已儲存拍板並複製指令到剪貼簿" : "已儲存拍板至決策檔");
+    }
+  } catch (err) {
+    showToast(`儲存拍板失敗：${(err as Error).message}`);
+  } finally {
+    previewSaving.delete(key);
+    renderOverviewPane();
+    renderPreviewsPane();
+  }
 }
 
 // ------------------------------------------------------------------ Tab 2: Rules & Memory Hub
@@ -1639,7 +2388,9 @@ function switchTab(next: TabKey) {
     pane.hidden = pane.dataset.pane !== next;
   }
 
-  if (next === "memory") {
+  if (next === "previews") {
+    renderPreviewsPane();
+  } else if (next === "memory") {
     populateMemProjectSelect();
     renderMemoryGovernance();
     if (!$("mem-results").innerHTML.trim()) {
@@ -1675,6 +2426,7 @@ async function loadCockpit(refresh = false) {
     await loadDispositions();
     renderTopChrome();
     renderOverviewPane();
+    if (activeTab === "previews") renderPreviewsPane();
     populateMemProjectSelect();
     if (activeTab === "memory") renderMemoryGovernance();
     if (activeTab === "doctor") renderDoctorPane();
@@ -1716,6 +2468,10 @@ function bindEvents() {
   // Note: clicking #drawer-backdrop intentionally does NOT close the form (prevents accidental data loss).
   $("btn-drawer-close").addEventListener("click", closeLaunchDrawer);
   $("btn-drawer-cancel").addEventListener("click", closeLaunchDrawer);
+  $("btn-pv-dlg-close").addEventListener("click", closePreviewDialog);
+  ($("dlg-preview") as HTMLDialogElement).addEventListener("close", () => {
+    previewDialogState.open = false;
+  });
 
   $("launch-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -1795,6 +2551,235 @@ function bindEvents() {
       return;
     }
 
+    const jumpPv = target.closest<HTMLElement>("[data-jump-previews]");
+    if (jumpPv) {
+      previewProjectFilter = jumpPv.dataset.jumpPreviews || "";
+      switchTab("previews");
+      return;
+    }
+
+    const deferBtn = target.closest<HTMLElement>("[data-defer-thread]");
+    if (deferBtn) {
+      void submitThreadDeferred(
+        deferBtn.dataset.deferThread || "",
+        true,
+        deferBtn.dataset.deferProject || "",
+        deferBtn.dataset.deferTitle || "",
+      );
+      return;
+    }
+
+    const resumeBtn = target.closest<HTMLElement>("[data-resume-thread]");
+    if (resumeBtn) {
+      void submitThreadDeferred(
+        resumeBtn.dataset.resumeThread || "",
+        false,
+        resumeBtn.dataset.deferProject || "",
+      );
+      return;
+    }
+
+    const pvProjFilter = target.closest<HTMLElement>("[data-pv-proj-filter]");
+    if (pvProjFilter) {
+      previewProjectFilter = pvProjFilter.dataset.pvProjFilter || "";
+      renderPreviewsPane();
+      return;
+    }
+
+    const pvGrp = target.closest<HTMLElement>("[data-pv-group]");
+    if (pvGrp) {
+      const found = findPreviewPack(pvGrp.dataset.pvGroup || "", pvGrp.dataset.pack || "");
+      if (found) {
+        getPreviewDraft(pvGrp.dataset.pvGroup || "", found.pack).group = pvGrp.dataset.val || "all";
+        renderPreviewsPane();
+      }
+      return;
+    }
+
+    const pvHideRej = target.closest<HTMLElement>("[data-pv-hide-rej]");
+    if (pvHideRej) {
+      const found = findPreviewPack(pvHideRej.dataset.pvHideRej || "", pvHideRej.dataset.pack || "");
+      if (found) {
+        const dr = getPreviewDraft(pvHideRej.dataset.pvHideRej || "", found.pack);
+        dr.hideRejected = !dr.hideRejected;
+        renderPreviewsPane();
+      }
+      return;
+    }
+
+    const pvPick = target.closest<HTMLElement>("[data-pv-pick]");
+    if (pvPick) {
+      const pid = pvPick.dataset.pvPick || "";
+      const packId = pvPick.dataset.pack || "";
+      const iid = pvPick.dataset.item || "";
+      const found = findPreviewPack(pid, packId);
+      if (found && iid) {
+        const dr = getPreviewDraft(pid, found.pack);
+        if (dr.picked.has(iid)) {
+          dr.picked.delete(iid);
+        } else {
+          dr.picked.add(iid);
+          dr.rejected.delete(iid);
+        }
+        renderPreviewsPane();
+        if (previewDialogState.open) renderPreviewDialog();
+      }
+      return;
+    }
+
+    const pvRej = target.closest<HTMLElement>("[data-pv-reject]");
+    if (pvRej) {
+      const pid = pvRej.dataset.pvReject || "";
+      const packId = pvRej.dataset.pack || "";
+      const iid = pvRej.dataset.item || "";
+      const found = findPreviewPack(pid, packId);
+      if (found && iid) {
+        const dr = getPreviewDraft(pid, found.pack);
+        if (dr.rejected.has(iid)) {
+          dr.rejected.delete(iid);
+        } else {
+          dr.rejected.add(iid);
+          dr.picked.delete(iid);
+        }
+        renderPreviewsPane();
+        if (previewDialogState.open) renderPreviewDialog();
+      }
+      return;
+    }
+
+    const pvOpenDlg = target.closest<HTMLElement>("[data-pv-open-dlg]");
+    if (pvOpenDlg) {
+      openPreviewDialog(pvOpenDlg.dataset.pvOpenDlg || "", pvOpenDlg.dataset.pack || "", {
+        mode: pvOpenDlg.dataset.mode === "compare" ? "compare" : "single",
+        itemId: pvOpenDlg.dataset.item || undefined,
+      });
+      return;
+    }
+
+    const pvPopup = target.closest<HTMLElement>("[data-pv-popup]");
+    if (pvPopup) {
+      const url = safePreviewUrl(pvPopup.dataset.pvPopup);
+      if (url) {
+        const vp = pvPopup.dataset.vp === "phone";
+        const w = vp ? 420 : 1280;
+        const h = vp ? 880 : 860;
+        window.open(url, `omnikit-pv-${pvPopup.dataset.title || "view"}`, `width=${w},height=${h},noopener,noreferrer`);
+      }
+      return;
+    }
+
+    const pvChrome = target.closest<HTMLButtonElement>("[data-pv-chrome]");
+    if (pvChrome) {
+      const pid = pvChrome.dataset.pvChrome || "";
+      const packId = pvChrome.dataset.pack || "";
+      const layout = pvChrome.dataset.layout || "phone_row";
+      const found = findPreviewPack(pid, packId);
+      const picked = found ? [...getPreviewDraft(pid, found.pack).picked] : [];
+      pvChrome.disabled = true;
+      try {
+        const res = await call<{ ok?: boolean; opened?: number }>("open_omnikit_preview_windows", {
+          projectId: pid,
+          packId,
+          layout,
+          item_ids: picked,
+        });
+        showToast(`已在 Chrome 開啟 ${res?.opened ?? 0} 個並排預覽視窗`);
+      } catch (err) {
+        showToast(`開啟 Chrome 視窗失敗：${(err as Error).message}`);
+      } finally {
+        pvChrome.disabled = false;
+      }
+      return;
+    }
+
+    const pvCopy = target.closest<HTMLElement>("[data-pv-copy]");
+    if (pvCopy) {
+      const pid = pvCopy.dataset.pvCopy || "";
+      const packId = pvCopy.dataset.pack || "";
+      const found = findPreviewPack(pid, packId);
+      if (found) {
+        const draft = getPreviewDraft(pid, found.pack);
+        const copied = await copyTextSafe(buildPreviewCopyPrompt(String(found.project.name || pid), found.pack, draft));
+        showToast(copied ? "已複製拍板指令，可直接貼進 Agent 對話" : "無法存取剪貼簿");
+      }
+      return;
+    }
+
+    const pvSubmit = target.closest<HTMLElement>("[data-pv-submit]");
+    if (pvSubmit) {
+      void submitPreviewDecision(pvSubmit.dataset.pvSubmit || "", pvSubmit.dataset.pack || "");
+      return;
+    }
+
+    const pvQuick = target.closest<HTMLElement>("[data-pv-quick-act]");
+    if (pvQuick) {
+      void submitPreviewDecision(pvQuick.dataset.pvQuickAct || "", pvQuick.dataset.pack || "", pvQuick.dataset.act || "");
+      return;
+    }
+
+    // Preview modal internal buttons
+    const pvModeBtn = target.closest<HTMLElement>("[data-pv-mode]");
+    if (pvModeBtn && previewDialogState.open) {
+      previewDialogState.mode = pvModeBtn.dataset.pvMode === "compare" ? "compare" : "single";
+      renderPreviewDialog();
+      return;
+    }
+
+    const pvVpBtn = target.closest<HTMLElement>("[data-pv-vp]");
+    if (pvVpBtn && previewDialogState.open) {
+      previewDialogState.viewport = pvVpBtn.dataset.pvVp === "phone" ? "phone" : "desktop";
+      renderPreviewDialog();
+      return;
+    }
+
+    const pvChip = target.closest<HTMLElement>("[data-pv-dlg-chip]");
+    if (pvChip && previewDialogState.open) {
+      const iid = pvChip.dataset.pvDlgChip || "";
+      if (iid) {
+        if (previewDialogState.mode === "single") {
+          previewDialogState.activeId = iid;
+        } else if (!previewDialogState.compareIds.includes(iid)) {
+          previewDialogState.compareIds = [previewDialogState.compareIds[0] || iid, iid];
+        }
+        renderPreviewDialog();
+      }
+      return;
+    }
+
+    const pvDlgPick = target.closest<HTMLElement>("[data-pv-dlg-pick]");
+    if (pvDlgPick && previewDialogState.open) {
+      const iid = pvDlgPick.dataset.pvDlgPick || "";
+      const found = findPreviewPack(previewDialogState.pid, previewDialogState.packId);
+      if (found && iid) {
+        const dr = getPreviewDraft(previewDialogState.pid, found.pack);
+        if (dr.picked.has(iid)) dr.picked.delete(iid);
+        else {
+          dr.picked.add(iid);
+          dr.rejected.delete(iid);
+        }
+        renderPreviewDialog();
+        renderPreviewsPane();
+      }
+      return;
+    }
+
+    const pvDlgRej = target.closest<HTMLElement>("[data-pv-dlg-rej]");
+    if (pvDlgRej && previewDialogState.open) {
+      const iid = pvDlgRej.dataset.pvDlgRej || "";
+      const found = findPreviewPack(previewDialogState.pid, previewDialogState.packId);
+      if (found && iid) {
+        const dr = getPreviewDraft(previewDialogState.pid, found.pack);
+        if (dr.rejected.has(iid)) dr.rejected.delete(iid);
+        else {
+          dr.rejected.add(iid);
+          dr.picked.delete(iid);
+        }
+        renderPreviewDialog();
+        renderPreviewsPane();
+      }
+      return;
+    }
+
     if (target.closest("#btn-reload-workbench")) {
       void ensureWorkbenchLoaded(true);
       return;
@@ -1860,8 +2845,45 @@ function bindEvents() {
     }
   });
 
+  document.addEventListener("input", (ev) => {
+    const target = ev.target as HTMLInputElement;
+    if (target.dataset.pvItemNote) {
+      const pid = target.dataset.pvItemNote;
+      const packId = target.dataset.pack || "";
+      const iid = target.dataset.item || "";
+      const found = findPreviewPack(pid, packId);
+      if (found && iid) {
+        getPreviewDraft(pid, found.pack).itemNotes[iid] = target.value;
+      }
+    } else if (target.dataset.pvNote) {
+      const pid = target.dataset.pvNote;
+      const packId = target.dataset.pack || "";
+      const found = findPreviewPack(pid, packId);
+      if (found) {
+        getPreviewDraft(pid, found.pack).note = target.value;
+      }
+    }
+  });
+
   document.addEventListener("change", async (ev) => {
     const target = ev.target as HTMLInputElement;
+    if (target.dataset.pvAction) {
+      const pid = target.dataset.pvAction;
+      const packId = target.dataset.pack || "";
+      const found = findPreviewPack(pid, packId);
+      if (found) {
+        getPreviewDraft(pid, found.pack).action = target.value;
+      }
+      return;
+    }
+    if (target.dataset.pvPaneSlot != null && previewDialogState.open) {
+      const idx = Number(target.dataset.pvPaneSlot);
+      if (idx === 0 || idx === 1) {
+        previewDialogState.compareIds[idx] = target.value;
+        renderPreviewDialog();
+      }
+      return;
+    }
     if (target.id === "chk-deskcat-pet" || target.id === "chk-deskcat-privacy") {
       if (!appSettings) {
         const snap = await call<DashboardSnapshot>("get_snapshot").catch(() => null);
@@ -1909,8 +2931,13 @@ function applyUrlRoute() {
   if (proj && spec && !isRemote) {
     pendingLaunch = { projectId: proj, specId: spec, nextAc: ac };
   }
-  if (t && ["overview", "memory", "workbench", "dispatch", "doctor"].includes(t)) {
-    switchTab(t);
+  if (t && ["overview", "previews", "memory", "workbench", "dispatch", "doctor"].includes(t)) {
+    if (t === "previews" && isTauri) {
+      switchTab("overview");
+    } else {
+      if (t === "previews" && proj) previewProjectFilter = proj;
+      switchTab(t);
+    }
   }
   if (proj) {
     requestAnimationFrame(() => {
@@ -1946,8 +2973,13 @@ async function init() {
 
   await subscribe<{ tab?: string; projectId?: string; specId?: string; nextAc?: string }>("cockpit-navigate", (nav) => {
     if (nav?.projectId) focusProjectId = nav.projectId;
-    if (nav?.tab && ["overview", "memory", "workbench", "dispatch", "doctor"].includes(nav.tab)) {
-      switchTab(nav.tab as TabKey);
+    if (nav?.tab && ["overview", "previews", "memory", "workbench", "dispatch", "doctor"].includes(nav.tab)) {
+      if (nav.tab === "previews" && isTauri) {
+        switchTab("overview");
+      } else {
+        if (nav.tab === "previews" && nav.projectId) previewProjectFilter = nav.projectId;
+        switchTab(nav.tab as TabKey);
+      }
     } else {
       renderOverviewPane();
     }
@@ -1965,6 +2997,11 @@ async function init() {
     cockpitSnap = snap;
     renderTopChrome();
     if (activeTab === "overview") renderOverviewPane();
+    if (activeTab === "previews" && !previewDialogState.open) {
+      const ae = document.activeElement;
+      const typing = ae instanceof HTMLInputElement || ae instanceof HTMLTextAreaElement || ae instanceof HTMLSelectElement;
+      if (!typing) renderPreviewsPane();
+    }
     void loadDispositions().then(() => {
       if (activeTab === "overview") renderOverviewPane();
     });

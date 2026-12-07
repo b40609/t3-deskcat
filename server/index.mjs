@@ -55,12 +55,22 @@ import {
   getOmniKitDispatchStats,
   getOmniKitDoctor,
   getOmniKitWorkbench,
+  getPreviewSecret,
   launchOmniKitWorktree,
   maybeCollectCockpitSnapshot,
+  openOmniKitPreviewWindows,
   refreshOmniKitCockpit,
   retireLegacyCockpitServer,
+  saveOmniKitPreviewDecision,
   searchOmniKitMem,
+  setOmniKitThreadDeferred,
 } from "./cockpit.mjs";
+import {
+  isPreviewPath,
+  isPreviewReferer,
+  sendPreviewError,
+  servePreviewHttpRequest,
+} from "./cockpit-previews.mjs";
 import { getWarRoom, refreshWarRoom, safeOpenUrl } from "./warroom.mjs";
 import { cockpitReader } from "./cockpit.mjs";
 import { DispositionStore } from "./dispositions.mjs";
@@ -1752,6 +1762,18 @@ async function handleInvoke(cmd, args, ctx = {}) {
     requireLoopback();
     return await retireLegacyCockpitServer();
   }
+  if (cmd === "set_omnikit_thread_deferred") {
+    requireLoopback();
+    return await setOmniKitThreadDeferred(args ?? {});
+  }
+  if (cmd === "save_omnikit_preview_decision") {
+    requireLoopback();
+    return await saveOmniKitPreviewDecision(args ?? {});
+  }
+  if (cmd === "open_omnikit_preview_windows") {
+    requireLoopback();
+    return await openOmniKitPreviewWindows(args ?? {}, { serverPort: currentPort });
+  }
   if (cmd === "set_pet_privacy_shield") {
     requireLoopback();
     const active = Boolean(args?.active);
@@ -2128,9 +2150,25 @@ async function handleRequest(req, res) {
 
   const pathname = (req.url ?? "/").split("?")[0];
 
+  if (isPreviewPath(pathname)) {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return sendPreviewError(res, 405, "不支援的預覽請求方法");
+    }
+    return await servePreviewHttpRequest(req, res, {
+      reader: cockpitReader,
+      secret: getPreviewSecret(),
+      port: currentPort,
+      tailscaleIp: boundTsIp,
+      headOnly: req.method === "HEAD",
+    });
+  }
+
   if (req.method === "POST") {
     if (!pathname.startsWith("/api/invoke/")) {
       return send(res, 404, "text/plain", "not found");
+    }
+    if (isPreviewReferer(req.headers)) {
+      return send(res, 403, "text/plain; charset=utf-8", "forbidden: preview sandbox referer blocked");
     }
     const guard = validateInvokeRequest(req.headers, { port: currentPort, tailscaleIp: boundTsIp });
     if (!guard.ok) {

@@ -14,11 +14,15 @@ import {
   isContractAtLeast21,
   launchOmniKitWorktree,
   maybeCollectCockpitSnapshot,
+  openOmniKitPreviewWindows,
   readPatchesSummary,
   resetCockpitCliCachesForTest,
   retireLegacyCockpitServer,
+  saveOmniKitPreviewDecision,
   searchOmniKitMem,
+  setOmniKitThreadDeferred,
 } from "./cockpit.mjs";
+import { previewCapability } from "./cockpit-previews.mjs";
 import { buildView as buildWarRoomView } from "./warroom.mjs";
 
 function makeTmpDir() {
@@ -453,6 +457,216 @@ test("single-flight coalescing, 5s negative caching, mem concurrency cap, and pe
     });
     assert.equal(skippedWhenFresh.ran, false);
     assert.equal(periodicCount, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("setOmniKitThreadDeferred validates inputs, writes via OmniKit stdin bridge, and refreshes cockpit snapshot", async () => {
+  const dir = makeTmpDir();
+  try {
+    const snapPath = join(dir, "snapshot.json");
+    writeFileSync(snapPath, JSON.stringify(SNAPSHOT_V21), "utf8");
+    const reader = new CockpitSnapshotReader({ path: snapPath });
+
+    await assert.rejects(() => setOmniKitThreadDeferred({ threadId: "bad id\n", deferred: true }, { omnikitRoot: dir, reader }), /無效的 T3 thread_id/);
+    await assert.rejects(() => setOmniKitThreadDeferred({ threadId: "th-1", deferred: "yes" }, { omnikitRoot: dir, reader }), /布林值/);
+
+    let capturedStdin = null;
+    const fakeRun = async (_exe, _args, opts) => {
+      capturedStdin = JSON.parse(opts.stdinText);
+      return { ok: true, code: 0, data: { ok: true, thread_id: "th-1", deferred: true, entry: { thread_id: "th-1" } }, error: null };
+    };
+    const res = await setOmniKitThreadDeferred(
+      { threadId: "th-1", deferred: true, projectId: "OmniKit", title: "Demo Thread" },
+      { omnikitRoot: dir, run: fakeRun, reader, collectorOpts: { run: async () => ({ ok: true, message: "ok" }) } },
+    );
+    assert.equal(res.ok, true);
+    assert.equal(capturedStdin.thread_id, "th-1");
+    assert.equal(capturedStdin.deferred, true);
+    assert.equal(capturedStdin.project_id, "OmniKit");
+    assert.equal(res.cockpit.exists, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("saveOmniKitPreviewDecision and openOmniKitPreviewWindows enforce snapshot allowlist and pass :8765 capability", async () => {
+  const dir = makeTmpDir();
+  try {
+    const projDir = join(dir, "CatOS");
+    mkdirSync(join(projDir, "outputs", "redesign-comps"), { recursive: true });
+    const snap = {
+      ...structuredClone(SNAPSHOT_V21),
+      projects: [
+        {
+          id: "CatOS",
+          name: "CatOS",
+          path: projDir,
+          local_available: true,
+          previews: {
+            pending_count: 1,
+            total_count: 1,
+            packs: [
+              {
+                id: "redesign-comps",
+                project_id: "CatOS",
+                status: "pending",
+                rel_dir: "outputs/redesign-comps",
+                index_url: "/previews/CatOS/redesign-comps/index.html",
+                items: [{ id: "v1", url: "/previews/CatOS/redesign-comps/v1/index.html" }],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const snapPath = join(dir, "snapshot.json");
+    writeFileSync(snapPath, JSON.stringify(snap), "utf8");
+    const reader = new CockpitSnapshotReader({ path: snapPath });
+    const secret = Buffer.alloc(32, 9);
+
+    await assert.rejects(
+      () => saveOmniKitPreviewDecision({ projectId: "CatOS", packId: "../evil" }, { omnikitRoot: dir, reader, previewSecret: secret }),
+      /無效的預覽包代號/,
+    );
+    await assert.rejects(
+      () => openOmniKitPreviewWindows({ projectId: "CatOS", packId: "redesign-comps", layout: "bad" }, { omnikitRoot: dir, reader, previewSecret: secret }),
+      /不支援的並排模式/,
+    );
+
+    let decPayload = null;
+    const decRes = await saveOmniKitPreviewDecision(
+      { projectId: "CatOS", packId: "redesign-comps", action: "mix", picked_ids: ["v1"], note: "混搭測試" },
+      {
+        omnikitRoot: dir,
+        reader,
+        previewSecret: secret,
+        collectorOpts: { run: async () => ({ ok: true, message: "ok" }) },
+        run: async (_exe, _args, opts) => {
+          decPayload = JSON.parse(opts.stdinText);
+          return { ok: true, code: 0, data: { ok: true, decision: { status: "decided", action: "mix" }, copy_prompt: "PROMPT" }, error: null };
+        },
+      },
+    );
+    assert.equal(decRes.ok, true);
+    assert.equal(decRes.copy_prompt, "PROMPT");
+    assert.equal(decPayload.project_id, "CatOS");
+    assert.equal(decPayload.decision.action, "mix");
+
+    let winPayload = null;
+    const winRes = await openOmniKitPreviewWindows(
+      { projectId: "CatOS", packId: "redesign-comps", item_ids: ["v1"], layout: "phone_row" },
+      {
+        serverPort: 8765,
+        omnikitRoot: dir,
+        reader,
+        previewSecret: secret,
+        run: async (_exe, _args, opts) => {
+          winPayload = JSON.parse(opts.stdinText);
+          return { ok: true, code: 0, data: { ok: true, opened: 1 }, error: null };
+        },
+      },
+    );
+    assert.equal(winRes.opened, 1);
+    assert.equal(winPayload.server_port, 8765);
+    assert.equal(winPayload.capability, previewCapability(secret, "CatOS", "redesign-comps"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("real Python UTF-8 round-trip for Traditional Chinese thread defer and preview decision (isolated temp dirs)", async () => {
+  const omnikitRoot = findOmniKitRoot();
+  if (!omnikitRoot) return;
+  const dir = makeTmpDir();
+  try {
+    const stateDir = join(dir, "state");
+    const projDir = join(dir, "CatOS");
+    const packDir = join(projDir, "outputs", "redesign-comps");
+    mkdirSync(join(packDir, "v1"), { recursive: true });
+    writeFileSync(join(packDir, "v1", "index.html"), "<h1>樣品一</h1>", "utf8");
+    writeFileSync(
+      join(packDir, "omnikit.preview.json"),
+      JSON.stringify({
+        schema: 1,
+        kind: "variants",
+        title: "CatOS 改版樣品（中文測試）",
+        summary: "繁中 UTF-8 往返回歸驗證",
+        status: "pending",
+        default_viewport: "phone",
+        items: [{ id: "v1", label: "版本一", entry: "v1/index.html" }],
+      }),
+      "utf8",
+    );
+
+    const snapPath = join(dir, "snapshot.json");
+    writeFileSync(
+      snapPath,
+      JSON.stringify({
+        ...structuredClone(SNAPSHOT_V21),
+        projects: [
+          {
+            id: "CatOS",
+            name: "CatOS 專案",
+            path: projDir,
+            local_available: true,
+            previews: {
+              pending_count: 1,
+              total_count: 1,
+              packs: [
+                {
+                  id: "redesign-comps",
+                  project_id: "CatOS",
+                  status: "pending",
+                  rel_dir: "outputs/redesign-comps",
+                  index_url: "/previews/CatOS/redesign-comps/index.html",
+                  items: [{ id: "v1", label: "版本一", url: "/previews/CatOS/redesign-comps/v1/index.html" }],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const reader = new CockpitSnapshotReader({ path: snapPath });
+    const isoEnv = { ...process.env, OMNIKIT_STATE_DIR: stateDir };
+    const noopCollector = { run: async () => ({ ok: true, message: "noop" }) };
+
+    // 1. Traditional Chinese title & note in real Python set_thread_deferred (no cp950 surrogate error)
+    const defRes = await setOmniKitThreadDeferred(
+      {
+        threadId: "th-zh-01",
+        deferred: true,
+        projectId: "CatOS",
+        title: "CatOS 手機真機底欄漂移與捲動修復",
+        note: "先等明天盤中實測再處理",
+      },
+      { omnikitRoot, reader, collectorOpts: noopCollector, env: isoEnv },
+    );
+    assert.equal(defRes.ok, true);
+    assert.equal(defRes.entry.title, "CatOS 手機真機底欄漂移與捲動修復");
+    assert.equal(defRes.entry.note, "先等明天盤中實測再處理");
+
+    // 2. Traditional Chinese note & copy_prompt in real Python save_preview_decision (no mojibake)
+    const decRes = await saveOmniKitPreviewDecision(
+      {
+        projectId: "CatOS",
+        packId: "redesign-comps",
+        action: "mix",
+        picked_ids: ["v1"],
+        item_notes: { v1: "喜歡底部導覽列" },
+        note: "選 A，配色較好",
+      },
+      { omnikitRoot, reader, collectorOpts: noopCollector, env: isoEnv },
+    );
+    assert.equal(decRes.ok, true);
+    assert.equal(decRes.decision.note, "選 A，配色較好");
+    assert.equal(decRes.decision.item_notes.v1, "喜歡底部導覽列");
+    assert.match(decRes.copy_prompt, /【OmniKit 預覽拍板】/);
+    assert.match(decRes.copy_prompt, /選 A，配色較好/);
+    assert.ok(!decRes.copy_prompt.includes("\uFFFD"), "copy_prompt must never contain UTF-8 replacement mojibake");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

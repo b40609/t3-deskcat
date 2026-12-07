@@ -23,6 +23,9 @@
       <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.8-3.8"/></symbol>
       <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
       <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 4l-8 8 8 8"/></symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
     </svg>
 
     <div class="cockpit-shell">
@@ -53,6 +56,11 @@
           <span>戰情與專案看板</span>
           <span id="badge-overview" class="tab-count" hidden></span>
         </button>
+        <button type="button" class="ctab" role="tab" aria-selected="false" data-tab="previews">
+          <svg class="ic"><use href="#i-eye" /></svg>
+          <span>樣品預覽</span>
+          <span id="badge-previews" class="tab-count" hidden></span>
+        </button>
         <button type="button" class="ctab" role="tab" aria-selected="false" data-tab="memory">
           <svg class="ic"><use href="#i-book" /></svg>
           <span>規則與記憶中樞</span>
@@ -76,6 +84,11 @@
         <!-- 1. 戰情與專案看板 -->
         <section class="tab-pane" id="pane-overview" data-pane="overview" role="tabpanel">
           <div id="overview-content" class="stack-lg"></div>
+        </section>
+
+        <!-- 2. 樣品預覽畫廊 -->
+        <section class="tab-pane" id="pane-previews" data-pane="previews" role="tabpanel" hidden>
+          <div id="previews-content" class="stack-lg"></div>
         </section>
 
         <!-- 2. 規則與記憶中樞 -->
@@ -171,6 +184,38 @@
         </form>
       </aside>
     </div>
+
+    <!-- 沙盒對比預覽對話框（單版／雙欄並排，支援桌機／手機模擬寬度；iframe 嚴禁 allow-same-origin） -->
+    <dialog id="dlg-preview" class="pv-dialog" aria-labelledby="pv-dlg-title">
+      <div class="pv-dlg-shell">
+        <header class="pv-dlg-head">
+          <div class="pv-dlg-head-main">
+            <h2 id="pv-dlg-title">樣品預覽</h2>
+            <span id="pv-dlg-sub" class="meta-text"></span>
+          </div>
+          <div class="pv-dlg-controls">
+            <div class="seg-group" id="pv-mode-switch" role="group" aria-label="預覽排版模式">
+              <button type="button" class="seg-btn" data-pv-mode="single" aria-pressed="true">單版</button>
+              <button type="button" class="seg-btn" data-pv-mode="compare" aria-pressed="false">雙欄對比</button>
+            </div>
+            <div class="seg-group" id="pv-vp-switch" role="group" aria-label="模擬視口寬度">
+              <button type="button" class="seg-btn" data-pv-vp="desktop" aria-pressed="true">桌機</button>
+              <button type="button" class="seg-btn" data-pv-vp="phone" aria-pressed="false">手機 390px</button>
+            </div>
+            <a id="pv-dlg-ext" class="btn btn-subtle btn-sm" href="#" target="_blank" rel="noopener noreferrer" hidden>新分頁開啟</a>
+            <button type="button" id="btn-pv-dlg-close" class="icon-btn" aria-label="關閉預覽視窗">
+              <svg class="ic"><use href="#i-close" /></svg>
+            </button>
+          </div>
+        </header>
+        <div id="pv-dlg-chips" class="pv-dlg-chips" role="group" aria-label="樣品快速切換"></div>
+        <div id="pv-dlg-stage" class="pv-dlg-stage" data-pv-mode="single"></div>
+        <footer class="pv-dlg-foot">
+          <span class="meta-text">沙盒隔離：禁止存取本機 API 與跨站外連</span>
+          <div id="pv-dlg-foot-actions" class="pv-toolbar-group"></div>
+        </footer>
+      </div>
+    </dialog>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 

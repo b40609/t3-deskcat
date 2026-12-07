@@ -12,6 +12,13 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { resolveT3Launcher } from "./auto-relay.mjs";
+import {
+  attachCapabilitiesToCockpitView,
+  loadOrCreatePreviewSecret,
+  PACK_ID_RE,
+  previewCapability,
+  resolveSnapshotPreviewPack,
+} from "./cockpit-previews.mjs";
 import { defaultSnapshotPath, READ_RETRIES, READ_RETRY_DELAY_MS, runCollector, safeOpenUrl } from "./warroom.mjs";
 
 const TRANSIENT_CODES = new Set(["EBUSY", "EPERM", "EACCES", "EAGAIN"]);
@@ -23,6 +30,16 @@ const MEM_MAX_CONCURRENCY = 2;
 const PERIODIC_COLLECT_MAX_AGE_MS = 90_000;
 const PROJECT_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const BRANCH_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{1,63}$/;
+const THREAD_ID_RE = /^[\w:.-]{2,300}$/;
+const VALID_PREVIEW_LAYOUTS = new Set(["phone_row", "side_by_side", "desktop_cascade"]);
+
+let cachedPreviewSecret = null;
+export function getPreviewSecret() {
+  if (!cachedPreviewSecret) {
+    cachedPreviewSecret = loadOrCreatePreviewSecret();
+  }
+  return cachedPreviewSecret;
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -287,13 +304,15 @@ export async function getOmniKitCockpit({
   omnikitRoot = findOmniKitRoot(),
   probeLegacy = probeLegacyCockpitPort,
   watchdogMarkerPath = defaultWatchdogMarkerPath(),
+  previewSecret = getPreviewSecret(),
 } = {}) {
   const [snap, legacyPort3780] = await Promise.all([
     reader.read(),
     probeLegacy().catch(() => false),
   ]);
+  const decorated = attachCapabilitiesToCockpitView(snap, previewSecret);
   return {
-    ...snap,
+    ...decorated,
     patches: readPatchesSummary(omnikitRoot),
     legacy_server: {
       port: 3780,
@@ -304,9 +323,14 @@ export async function getOmniKitCockpit({
   };
 }
 
-export async function refreshOmniKitCockpit({ reader = cockpitReader, collectorOpts = {}, omnikitRoot = findOmniKitRoot() } = {}) {
+export async function refreshOmniKitCockpit({
+  reader = cockpitReader,
+  collectorOpts = {},
+  omnikitRoot = findOmniKitRoot(),
+  previewSecret = getPreviewSecret(),
+} = {}) {
   const refresh = await runCollector(collectorOpts);
-  const view = await getOmniKitCockpit({ reader, omnikitRoot });
+  const view = await getOmniKitCockpit({ reader, omnikitRoot, previewSecret });
   return { ...view, refresh };
 }
 
@@ -775,4 +799,232 @@ export async function retireLegacyCockpitServer({
       ? "已卸載舊看門狗排程、停止 :3780 伺服器，並由本指揮中心接管定期快照採集"
       : `退役未完全收斂：${reasons.join("；")}`,
   };
+}
+
+// ------------------------------------------------------------------ PR #65 Thread Defer & PR #61 Preview Actions
+
+const PY_SET_THREAD_DEFERRED = `
+import json, os, sys
+sys.path.insert(0, os.getcwd())
+from engine.cockpit import collector, threads_gov
+raw = sys.stdin.buffer.read().decode("utf-8")
+payload = json.loads(raw or "{}")
+state_dir = collector.default_state_dir()
+res = threads_gov.set_thread_deferred(
+    state_dir,
+    str(payload.get("thread_id") or ""),
+    deferred=bool(payload["deferred"]),
+    project_id=str(payload.get("project_id") or ""),
+    title=str(payload.get("title") or ""),
+    note=str(payload.get("note") or ""),
+)
+sys.stdout.buffer.write((json.dumps(res, ensure_ascii=False) + "\\n").encode("utf-8"))
+sys.stdout.buffer.flush()
+`.trim();
+
+const PY_SAVE_PREVIEW_DECISION = `
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.getcwd())
+from engine.cockpit import previews
+raw = sys.stdin.buffer.read().decode("utf-8")
+payload = json.loads(raw or "{}")
+res = previews.save_preview_decision(
+    Path(payload["project_root"]),
+    str(payload["project_id"]),
+    str(payload["project_name"]),
+    str(payload["pack_id"]),
+    payload.get("decision") or {},
+)
+sys.stdout.buffer.write((json.dumps(res, ensure_ascii=False) + "\\n").encode("utf-8"))
+sys.stdout.buffer.flush()
+`.trim();
+
+const PY_OPEN_PREVIEW_WINDOWS = `
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.getcwd())
+from engine.cockpit import previews
+raw = sys.stdin.buffer.read().decode("utf-8")
+payload = json.loads(raw or "{}")
+res = previews.open_chrome_windows(
+    Path(payload["project_root"]),
+    str(payload["project_id"]),
+    str(payload["pack_id"]),
+    server_port=int(payload["server_port"]),
+    capability=str(payload.get("capability") or ""),
+    item_ids=payload.get("item_ids") or None,
+    layout=str(payload.get("layout") or "phone_row"),
+)
+sys.stdout.buffer.write((json.dumps(res, ensure_ascii=False) + "\\n").encode("utf-8"))
+sys.stdout.buffer.flush()
+`.trim();
+
+function utf8PythonEnv(extraEnv = null) {
+  return {
+    ...(extraEnv || process.env),
+    PYTHONUTF8: "1",
+    PYTHONIOENCODING: "utf-8",
+  };
+}
+
+/**
+ * Mark or unmark a single T3 thread as deferred (稍後處理) via OmniKit's canonical `threads.json` + `threads.lock`,
+ * then refresh `snapshot.json` so DeskCat and OmniKit stay in complete sync.
+ */
+export async function setOmniKitThreadDeferred(
+  { threadId, deferred, projectId = "", title = "", note = "" } = {},
+  {
+    omnikitRoot = findOmniKitRoot(),
+    run = runProcessJson,
+    reader = cockpitReader,
+    collectorOpts = {},
+    previewSecret = getPreviewSecret(),
+    env = null,
+  } = {},
+) {
+  const cleanTid = String(threadId ?? "").trim();
+  if (!cleanTid || !THREAD_ID_RE.test(cleanTid)) {
+    throw Object.assign(new Error("無效的 T3 thread_id"), { code: 400 });
+  }
+  if (typeof deferred !== "boolean") {
+    throw Object.assign(new Error("deferred 欄位必須為布林值"), { code: 400 });
+  }
+  const cleanPid = String(projectId ?? "").trim();
+  if (cleanPid && !PROJECT_ID_RE.test(cleanPid)) {
+    throw Object.assign(new Error("無效的專案代號"), { code: 400 });
+  }
+  if (!omnikitRoot) {
+    throw Object.assign(new Error("找不到 OmniKit 倉庫目錄"), { code: 503 });
+  }
+
+  const res = await run(findUv(), ["run", "python", "-c", PY_SET_THREAD_DEFERRED], {
+    cwd: omnikitRoot,
+    env: utf8PythonEnv(env),
+    stdinText: JSON.stringify({
+      thread_id: cleanTid,
+      deferred,
+      project_id: cleanPid,
+      title: String(title ?? "").slice(0, 140),
+      note: String(note ?? "").slice(0, 200),
+    }),
+    timeoutMs: 20_000,
+  });
+  if (!res.ok || !res.data || typeof res.data !== "object") {
+    throw Object.assign(new Error(res.error || "更新暫緩狀態失敗"), { code: 500 });
+  }
+  const cockpit = await refreshOmniKitCockpit({ reader, collectorOpts, omnikitRoot, previewSecret });
+  return { ok: true, ...res.data, cockpit };
+}
+
+/**
+ * Save a human preview gallery decision (`omnikit.preview.decision.json`) through OmniKit's canonical `previews.py`
+ * and refresh the cockpit snapshot so `cockpit.py preview wait` and DeskCat UI stay synchronized.
+ */
+export async function saveOmniKitPreviewDecision(
+  { projectId, packId, action, picked_ids, rejected_ids, item_notes, note } = {},
+  {
+    omnikitRoot = findOmniKitRoot(),
+    run = runProcessJson,
+    reader = cockpitReader,
+    collectorOpts = {},
+    previewSecret = getPreviewSecret(),
+    env = null,
+  } = {},
+) {
+  const cleanPid = String(projectId ?? "").trim();
+  const cleanPack = String(packId ?? "").trim();
+  if (!cleanPid || !PROJECT_ID_RE.test(cleanPid)) {
+    throw Object.assign(new Error("無效的專案代號"), { code: 400 });
+  }
+  if (!cleanPack || !PACK_ID_RE.test(cleanPack)) {
+    throw Object.assign(new Error("無效的預覽包代號"), { code: 400 });
+  }
+  if (!omnikitRoot) {
+    throw Object.assign(new Error("找不到 OmniKit 倉庫目錄"), { code: 503 });
+  }
+  const snap = await reader.read();
+  const resolved = resolveSnapshotPreviewPack(snap, cleanPid, cleanPack);
+  if (!resolved) {
+    throw Object.assign(new Error(`快照中找不到本機預覽包：${cleanPid}/${cleanPack}`), { code: 400 });
+  }
+
+  const res = await run(findUv(), ["run", "python", "-c", PY_SAVE_PREVIEW_DECISION], {
+    cwd: omnikitRoot,
+    env: utf8PythonEnv(env),
+    stdinText: JSON.stringify({
+      project_root: resolved.projRoot,
+      project_id: resolved.canonPid,
+      project_name: resolved.projName,
+      pack_id: cleanPack,
+      decision: {
+        action: String(action ?? "use").trim().toLowerCase(),
+        picked_ids: Array.isArray(picked_ids) ? picked_ids : [],
+        rejected_ids: Array.isArray(rejected_ids) ? rejected_ids : [],
+        item_notes: item_notes && typeof item_notes === "object" && !Array.isArray(item_notes) ? item_notes : {},
+        note: String(note ?? ""),
+      },
+    }),
+    timeoutMs: 20_000,
+  });
+  if (!res.ok || !res.data || typeof res.data !== "object") {
+    throw Object.assign(new Error(res.error || "儲存預覽拍板失敗"), { code: 500 });
+  }
+  const cockpit = await refreshOmniKitCockpit({ reader, collectorOpts, omnikitRoot, previewSecret });
+  return { ok: true, ...res.data, cockpit };
+}
+
+/**
+ * Open side-by-side local Chrome/Edge `--app` windows pointing directly at this DeskCat server (`:8765/previews/<cap>/...`).
+ */
+export async function openOmniKitPreviewWindows(
+  { projectId, packId, item_ids = [], layout = "phone_row" } = {},
+  {
+    serverPort = 8765,
+    omnikitRoot = findOmniKitRoot(),
+    run = runProcessJson,
+    reader = cockpitReader,
+    previewSecret = getPreviewSecret(),
+    env = null,
+  } = {},
+) {
+  const cleanPid = String(projectId ?? "").trim();
+  const cleanPack = String(packId ?? "").trim();
+  const cleanLayout = String(layout ?? "phone_row").trim();
+  if (!cleanPid || !PROJECT_ID_RE.test(cleanPid)) {
+    throw Object.assign(new Error("無效的專案代號"), { code: 400 });
+  }
+  if (!cleanPack || !PACK_ID_RE.test(cleanPack)) {
+    throw Object.assign(new Error("無效的預覽包代號"), { code: 400 });
+  }
+  if (!VALID_PREVIEW_LAYOUTS.has(cleanLayout)) {
+    throw Object.assign(new Error(`不支援的並排模式：${cleanLayout}`), { code: 400 });
+  }
+  if (!omnikitRoot) {
+    throw Object.assign(new Error("找不到 OmniKit 倉庫目錄"), { code: 503 });
+  }
+  const snap = await reader.read();
+  const resolved = resolveSnapshotPreviewPack(snap, cleanPid, cleanPack);
+  if (!resolved) {
+    throw Object.assign(new Error(`快照中找不到本機預覽包：${cleanPid}/${cleanPack}`), { code: 400 });
+  }
+  const cap = previewCapability(previewSecret, resolved.canonPid, cleanPack);
+  const res = await run(findUv(), ["run", "python", "-c", PY_OPEN_PREVIEW_WINDOWS], {
+    cwd: omnikitRoot,
+    env: utf8PythonEnv(env),
+    stdinText: JSON.stringify({
+      project_root: resolved.projRoot,
+      project_id: resolved.canonPid,
+      pack_id: cleanPack,
+      server_port: Number(serverPort) || 8765,
+      capability: cap,
+      item_ids: Array.isArray(item_ids) ? item_ids.map((x) => String(x)).filter(Boolean) : [],
+      layout: cleanLayout,
+    }),
+    timeoutMs: 20_000,
+  });
+  if (!res.ok || !res.data || typeof res.data !== "object") {
+    throw Object.assign(new Error(res.error || "開啟 Chrome 並排預覽視窗失敗"), { code: 500 });
+  }
+  return res.data;
 }
