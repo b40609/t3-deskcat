@@ -1,6 +1,7 @@
 import { call, getActionToken, isDesktop, isRemote, isTauri, RemoteError, saveSettings, setActionToken, subscribe } from "./bridge";
 import { setLang } from "./i18n";
-import type { AppSettings, DashboardSnapshot } from "./types";
+import type { AccountQuota, AppSettings, DashboardSnapshot } from "./types";
+import { quotaRowView, tightestWindow } from "../shared/cockpit-quota.mjs";
 import { safeOpenUrl } from "./warroom";
 
 type TabKey = "overview" | "previews" | "memory" | "workbench" | "dispatch" | "doctor";
@@ -323,6 +324,8 @@ let doctorData: DoctorPayload | null = null;
 let workbenchData: WorkbenchPayload | null = null;
 let dispatchData: DispatchStatsPayload | null = null;
 let appSettings: AppSettings | null = null;
+/** DeskCat 面板快照的帳號（逐視窗額度）；指揮台的 Claude／Codex 額度列用它標出是哪個視窗。 */
+let deskAccounts: AccountQuota[] = [];
 let toastTimer: number | undefined;
 let deferredDrawerOpen = false;
 const deferInflight = new Set<string>();
@@ -1343,23 +1346,37 @@ function renderOverviewPane() {
               <div class="row-sub">最後觀測 ${a.observed_at ? esc(fmtShortTime(a.observed_at)) : "未知"} · 來源 ${esc(a.source || "未知")}</div>
               ${buckets.join("") || '<div class="row-sub">缺少分桶觀測，額度待確認</div>'}</div></li>`;
           }
-          const hasPct = typeof a.used_pct === "number" && Number.isFinite(a.used_pct);
-          const used = hasPct ? Math.max(0, Math.min(100, Math.round(a.used_pct!))) : null;
-          const rem = used != null ? 100 - used : null;
-          const cls = rem == null ? "" : rem <= 15 ? "bad" : rem <= 35 ? "warn" : "good";
-          return `<li class="data-row">
+          const view = quotaRowView(a, deskAccounts, Math.floor(Date.now() / 1000));
+          const tight = tightestWindow(view);
+          const winLabel = (label: string | null) => (label == null ? "視窗未標示" : label === "5h" ? "5 小時" : label === "Wk" ? "週" : label);
+          const resetText = (sec: number | null) => (sec ? fmtShortTime(new Date(sec * 1000).toISOString()) : "");
+          const headline = tight
+            ? `${winLabel(tight.label)} 剩餘 ${tight.remainingPercent}%`
+            : view.windows.some((w) => w.pending)
+              ? "已過重設時間，待更新"
+              : "無快取百分比";
+          const cls = !tight ? "" : tight.remainingPercent! <= 15 ? "bad" : tight.remainingPercent! <= 35 ? "warn" : "good";
+          const windowRows = view.windows
+            .map((w) => {
+              const value = w.pending ? "待更新" : w.remainingPercent != null ? `剩餘 ${w.remainingPercent}%` : "未知";
+              const reset = w.resetAt ? ` · ${w.pending ? "已於" : "重設於"} ${resetText(w.resetAt)}${w.pending ? " 重設" : ""}` : "";
+              return `<div class="row-sub" data-quota-window="${esc(w.label ?? "unlabeled")}"${w.pending ? ' data-quota-pending="1"' : ""}>${esc(winLabel(w.label))} · ${esc(value)}${esc(reset)}</div>`;
+            })
+            .join("");
+          const sourceNote =
+            view.source === "deskcat"
+              ? `最後觀測 ${view.observedAt ? esc(resetText(view.observedAt)) : "未知"} · 來源 DeskCat 面板`
+              : "來源 OmniKit 採集器（各視窗取最大使用率，未標示是哪個視窗）";
+          return `<li class="data-row" data-quota-source="${view.source}">
             <div class="row-main">
               <div class="row-title-line">
                 <span class="pill mono">${esc(a.provider || "agent")}</span>
                 <span class="row-title mono">${esc(a.instance || "default")}</span>
-                <span class="meta-text">${rem != null ? `剩餘 ${rem}%（已用 ${used}%）` : "無快取百分比"}</span>
+                <span class="meta-text">${esc(headline)}</span>
               </div>
-              ${
-                used != null
-                  ? `<div class="meter"><i class="${cls}" style="width:${rem}%"></i></div>`
-                  : ""
-              }
-              ${a.resets_at ? `<div class="row-sub">重設於 ${esc(fmtShortTime(a.resets_at))}</div>` : ""}
+              ${tight ? `<div class="meter"><i class="${cls}" style="width:${tight.remainingPercent}%"></i></div>` : ""}
+              ${windowRows}
+              <div class="row-sub">${sourceNote}</div>
             </div>
           </li>`;
         })
@@ -3093,6 +3110,10 @@ async function init() {
         appSettings = snap.settings;
         applyAppearance(appSettings);
         if (activeTab === "doctor") renderDoctorPane();
+      }
+      if (Array.isArray(snap?.accounts)) {
+        deskAccounts = snap.accounts;
+        if (activeTab === "overview" && cockpitSnap) renderOverviewPane();
       }
     })
     .catch(() => {});

@@ -320,7 +320,17 @@ const DISPATCH_FIXTURE = {
 };
 
 const SNAPSHOT_SETTINGS = {
-  accounts: [],
+  // cl_a 在 DeskCat 面板有逐視窗資料；codex_main 沒有（只剩採集器的單一數字，且重設時間已過）。
+  accounts: [
+    {
+      id: "claude:cl_a", provider: "claude", name: "cl_a", plan: null, effectiveRemaining: 22, extraWindows: [], status: "ok", error: null,
+      updatedAt: Math.floor(Date.now() / 1000) - 120,
+      primaryWindows: [
+        { label: "5h", remainingPercent: 78, resetAt: Math.floor(Date.now() / 1000) + 3600 },
+        { label: "Wk", remainingPercent: 22, resetAt: Math.floor(Date.now() / 1000) + 4 * 86400 },
+      ],
+    },
+  ],
   picks: [],
   overallScore: 80,
   mood: "working",
@@ -466,6 +476,26 @@ let failed = false;
   const evidence = await page.locator("body").innerText();
   report.checks.quotaEvidence = ["T3 用量拒絕紀錄", "gemini-4-carbon", "耗盡視窗待確認", "來源 deskcat", "Gemini · 供應商拒絕 · 上次觀測剩餘"].every((s) => evidence.includes(s));
   if (!report.checks.quotaEvidence) failed = true;
+  // 12-02 驗收「額度取值混桶」：Claude／Codex 列要標出視窗；過了重設時間的舊數字不能當現況。
+  const quotaRows = await page.evaluate(() =>
+    [...document.querySelectorAll("li[data-quota-source]")].map((li) => ({
+      instance: li.querySelector(".row-title")?.textContent?.trim(),
+      source: li.dataset.quotaSource,
+      windows: [...li.querySelectorAll("[data-quota-window]")].map((w) => w.dataset.quotaWindow),
+      pending: [...li.querySelectorAll("[data-quota-pending]")].length,
+      hasMeter: !!li.querySelector(".meter"),
+      text: li.textContent.replace(/\s+/g, " ").trim(),
+    })),
+  );
+  const claudeRow = quotaRows.find((r) => r.instance === "cl_a");
+  const codexRow = quotaRows.find((r) => r.instance === "codex_main");
+  report.checks.quotaWindows = {
+    claudeUsesDeskcatWindows: claudeRow?.source === "deskcat" && claudeRow.windows.join(",") === "5h,Wk",
+    claudeHeadlineIsTightestWindow: !!claudeRow && claudeRow.text.includes("週 剩餘 22%") && claudeRow.text.includes("5 小時 · 剩餘 78%"),
+    codexFallsBackUnlabeled: codexRow?.source === "collector" && codexRow.windows.join(",") === "unlabeled",
+    codexPastResetIsPending: codexRow?.pending === 1 && codexRow.hasMeter === false && !/剩餘 \d+%/.test(codexRow.text),
+  };
+  if (Object.values(report.checks.quotaWindows).some((v) => v !== true)) failed = true;
   if (overviewMetrics.overflowX > 0 || overviewMetrics.projectCount !== 3 || overviewMetrics.specCallouts !== 1 || !overviewMetrics.unavailReasonShown) {
     failed = true;
   }
