@@ -50,7 +50,9 @@ for (const kind of ["claude", "codex"]) {
           const sinceMs = (NOW - sinceAge) * 1000;
           const scan = await scanTranscripts([src]);
           assert.deepEqual(scan.usageFiles(src, sinceMs).sort(), filesOf(src, sinceMs).sort());
-          assert.equal(scan.activityTs(acc.id), recentActivityTs(acc));
+          // Codex 沒有同步版可對照（原本漏了分支、永遠回 0）：規格是「sessions 下算用量的紀錄檔裡最新的那個」。
+          const newest = Math.max(0, ...files.filter((f) => f.name.endsWith(".jsonl") && f.dirs.length < 4).map((f) => NOW - f.ageSecs));
+          assert.equal(scan.activityTs(acc.id), kind === "codex" ? newest : recentActivityTs(acc));
         });
       }),
       { numRuns: 40 },
@@ -121,7 +123,7 @@ test("深度上限的邊界：Claude 用量 6 層、活躍 3 層；Codex 用量 
       const scan = await scanTranscripts([src]);
       assert.deepEqual(scan.usageFiles(src, 0).map((p) => basename(p)), ["l4.jsonl"]);
       assert.deepEqual(filesOf(src, 0).map((p) => basename(p)), ["l4.jsonl"]);
-      assert.equal(scan.activityTs(acc.id), 0, "Codex 的活躍時間沿用現況回 0");
+      assert.equal(scan.activityTs(acc.id), NOW - 100, "Codex 的活躍時間 = 4 層內最新的紀錄檔（第 5 層不算）");
     },
   );
 });

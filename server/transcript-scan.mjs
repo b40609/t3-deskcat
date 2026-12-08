@@ -80,10 +80,14 @@ export class TranscriptScan {
     return (this.byAccount.get(src.accountId)?.files ?? []).filter((f) => f.mtimeMs >= sinceMs).map((f) => f.path);
   }
 
-  /** 等同 discovery.mjs `recentActivityTs(acc)`：最新一筆紀錄的修改時間（秒）；Codex 沿用現況回 0。 */
+  /**
+   * 最新一筆紀錄的修改時間（秒）。Claude／Antigravity 等同 discovery.mjs `recentActivityTs(acc)`。
+   * Codex 取 `sessions/` 下最新的紀錄檔：Rust 端（activity.rs `scan`）一直把 Codex 寫入算作活躍，
+   * Node 端原本漏了這個分支，Codex 帳號永遠被當閒置（600 秒才查一次額度，而不是使用中的 120 秒）。
+   */
   activityTs(accountId) {
     const entry = this.byAccount.get(accountId);
-    if (!entry || entry.kind === "codex") return 0;
+    if (!entry) return 0;
     let latest = 0;
     for (const f of entry.files) {
       if (entry.kind === "claude" && f.level > CLAUDE_ACTIVITY_LEVELS) continue;
