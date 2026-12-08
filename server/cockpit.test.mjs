@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
+  ageCockpitCliCachesForTest,
   buildCockpitSnapshotView,
   CockpitSnapshotReader,
   findOmniKitRoot,
@@ -14,6 +15,7 @@ import {
   isContractAtLeast21,
   launchOmniKitWorktree,
   maybeCollectCockpitSnapshot,
+  noteCockpitActivity,
   openOmniKitPreviewWindows,
   readPatchesSummary,
   resetCockpitCliCachesForTest,
@@ -726,4 +728,127 @@ test("setOmniKitThreadDeferred truncates title/note by Unicode code points witho
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ------------------------------------------------------------------ 2026-12-09：Doctor 結束碼與 stale-while-revalidate
+
+test("runProcessJson：非 0 結束碼但 stdout 是合法 JSON 時帶回 data，ok 仍為 false", async () => {
+  const withJson = await runProcessJson(process.execPath, ["-e", 'console.log(JSON.stringify([{status:"fail",item:"x"}]));process.exit(1)']);
+  assert.equal(withJson.ok, false);
+  assert.equal(withJson.code, 1);
+  assert.deepEqual(withJson.data, [{ status: "fail", item: "x" }]);
+  const noJson = await runProcessJson(process.execPath, ["-e", 'console.error("boom");process.exit(2)']);
+  assert.equal(noJson.ok, false);
+  assert.equal(noJson.data, null);
+  assert.equal(noJson.error, "boom");
+});
+
+test("Doctor：有 FAIL 時 doctor.py exit 1，仍要顯示完整檢查列，且不可每 5 秒重跑", async () => {
+  resetCockpitCliCachesForTest();
+  let spawns = 0;
+  const rows = [
+    { area: "規則", status: "ok", item: "全域規則", detail: "ok" },
+    { area: "T3 健康", status: "fail", item: "備援模型", detail: "漏設思考程度" },
+    { area: "自我迭代", status: "warn", item: "到期巡檢", detail: "即將到期" },
+  ];
+  // 真實 runProcessJson 對 exit 1 的回傳形狀：ok=false、data=完整列、error=stdout 最後一行
+  const run = async () => {
+    spawns += 1;
+    return { ok: false, code: 1, data: rows, error: "]" };
+  };
+  const first = await getOmniKitDoctor({ omnikitRoot: "X:/fake-omnikit", run });
+  assert.equal(first.error, null, "檢查有 FAIL 不是執行失敗，不能把 stdout 最後一行當錯誤訊息");
+  assert.deepEqual(first.counts, { ok: 1, warn: 1, fail: 1, unknown: 0 });
+  assert.equal(first.rows.length, 3);
+  assert.equal(first.ok, false, "有 FAIL 時 ok 維持 false（前端用 counts 與 rows 顯示）");
+  assert.equal(first.self_evolution.length, 1);
+  ageCockpitCliCachesForTest(10_000); // 過了舊版的 5 秒負向快取
+  const second = await getOmniKitDoctor({ omnikitRoot: "X:/fake-omnikit", run });
+  assert.equal(spawns, 1, "成功拿到檢查列就照新鮮期快取，不因為 ok=false 每 5 秒重跑");
+  assert.equal(second.stale, false);
+  assert.equal(second.rows.length, 3);
+});
+
+test("SWR：過了新鮮期先回上一份（stale），背景只重跑一次，跑完下一次讀到新資料", async () => {
+  resetCockpitCliCachesForTest();
+  let spawns = 0;
+  let release;
+  const run = async () => {
+    spawns += 1;
+    const n = spawns;
+    if (n > 1) await new Promise((r) => (release = r));
+    return { ok: true, code: 0, data: { active_profile: `p${n}`, items: [] }, error: null };
+  };
+  const opts = { omnikitRoot: "X:/fake-omnikit", run };
+  const cold = await getOmniKitWorkbench(opts);
+  assert.equal(cold.active_profile, "p1");
+  assert.equal(cold.stale, false);
+  assert.ok(!Number.isNaN(Date.parse(cold.cached_at)), "回應要帶取得時間");
+
+  const fresh = await getOmniKitWorkbench(opts);
+  assert.equal(spawns, 1, "新鮮期內不重跑");
+  assert.equal(fresh.stale, false);
+
+  ageCockpitCliCachesForTest(61_000);
+  const t0 = Date.now();
+  const stale = await getOmniKitWorkbench(opts);
+  assert.ok(Date.now() - t0 < 50, "有舊資料就不等背景重跑");
+  assert.equal(stale.active_profile, "p1");
+  assert.equal(stale.stale, true);
+  assert.equal(stale.refreshing, true);
+  await getOmniKitWorkbench(opts);
+  await getOmniKitWorkbench(opts);
+  assert.equal(spawns, 2, "背景重跑中再讀幾次都只有一支行程");
+
+  release();
+  await new Promise((r) => setTimeout(r, 10));
+  const updated = await getOmniKitWorkbench(opts);
+  assert.equal(updated.active_profile, "p2");
+  assert.equal(updated.stale, false);
+  assert.equal(spawns, 2);
+});
+
+test("SWR：背景重跑失敗不蓋掉上一份成功結果，並回報 refresh_error；force 失敗則直接回錯誤", async () => {
+  resetCockpitCliCachesForTest();
+  let fail = false;
+  let spawns = 0;
+  const run = async () => {
+    spawns += 1;
+    return fail ? { ok: false, code: 1, data: null, error: "simulated crash" } : { ok: true, code: 0, data: { active_profile: "good", items: [] }, error: null };
+  };
+  const opts = { omnikitRoot: "X:/fake-omnikit", run };
+  await getOmniKitWorkbench(opts);
+  fail = true;
+  ageCockpitCliCachesForTest(61_000);
+  await getOmniKitWorkbench(opts); // 觸發背景重跑（失敗）
+  await new Promise((r) => setTimeout(r, 10));
+  const afterFail = await getOmniKitWorkbench(opts);
+  assert.equal(afterFail.ok, true);
+  assert.equal(afterFail.active_profile, "good");
+  assert.equal(afterFail.stale, true);
+  assert.equal(afterFail.refresh_error, "simulated crash");
+  assert.equal(afterFail.refreshing, false, "失敗 5 秒內不再重跑");
+  assert.equal(spawns, 2);
+
+  const forced = await getOmniKitWorkbench({ ...opts, force: true });
+  assert.equal(forced.ok, false);
+  assert.equal(forced.error, "simulated crash");
+  assert.equal(spawns, 3);
+});
+
+test("開指揮台預熱：閒置超過 1 分鐘後第一次活動暖三個慢分頁，持續輪詢不重複觸發", async () => {
+  resetCockpitCliCachesForTest();
+  const scripts = [];
+  const run = async (_bin, args) => {
+    scripts.push(args.find((a) => /\.py$/.test(String(a))).split(/[\\/]/).pop());
+    return { ok: true, code: 0, data: args.some((a) => String(a).endsWith("doctor.py")) ? [] : {}, error: null };
+  };
+  const deps = { omnikitRoot: "X:/fake-omnikit", run };
+  assert.equal(noteCockpitActivity(deps), true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual([...new Set(scripts)].sort(), ["dispatch.py", "dispositions.py", "doctor.py", "kit.py"]);
+  const count = scripts.length;
+  assert.equal(noteCockpitActivity(deps), false, "30 秒輪詢不算重新開啟");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(scripts.length, count);
 });

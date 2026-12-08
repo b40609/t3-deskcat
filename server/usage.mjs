@@ -241,7 +241,7 @@ function collectAgTranscripts(brainDir, sinceMs, out) {
   }
 }
 
-function filesOf(src, sinceMs) {
+export function filesOf(src, sinceMs) {
   const out = [];
   if (src.kind === "claude") collectJsonl(join(src.configDir, "projects"), sinceMs, 6, out);
   else if (src.kind === "codex") collectJsonl(join(src.configDir, "sessions"), sinceMs, 4, out);
@@ -350,14 +350,18 @@ export class UsageLedger {
     this.dirty = true;
   }
 
-  computeSnapshot(sources, nowSec = Math.floor(Date.now() / 1000)) {
+  /**
+   * @param listFiles 預設同步走訪目錄（`filesOf`）。伺服器排程改傳 `TranscriptScan.usageFiles`，
+   *   用事先非同步掃好的結果，不在事件迴圈上做目錄列舉。
+   */
+  computeSnapshot(sources, nowSec = Math.floor(Date.now() / 1000), listFiles = filesOf) {
     const midnightTs = localDayStart(nowSec);
     // Cover the full 7-day rolling window incrementally (unchanged files skip in O(1) via offset).
     const sinceMs = (nowSec - 7 * 24 * HOUR) * 1000;
     const lastFileMtime = new Map();
 
     for (const src of sources) {
-      for (const f of filesOf(src, sinceMs)) {
+      for (const f of listFiles(src, sinceMs)) {
         try {
           const ts = Math.floor(statSync(f).mtimeMs / 1000);
           if (ts > (lastFileMtime.get(src.accountId) ?? 0)) lastFileMtime.set(src.accountId, ts);
