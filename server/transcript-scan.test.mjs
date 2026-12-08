@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fc from "fast-check";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { recentActivityTs } from "./discovery.mjs";
@@ -51,11 +51,16 @@ for (const kind of ["claude", "codex"]) {
           const scan = await scanTranscripts([src]);
           assert.deepEqual(scan.usageFiles(src, sinceMs).sort(), filesOf(src, sinceMs).sort());
           // Codex 沒有同步版可對照（原本漏了分支、永遠回 0）：規格是「sessions 下算用量的紀錄檔裡最新的那個」。
-          const newest = Math.max(0, ...files.filter((f) => f.name.endsWith(".jsonl") && f.dirs.length < 4).map((f) => NOW - f.ageSecs));
+          // 以同步版 filesOf 列出的實際檔案為準（同一路徑可能被產生器寫兩次，後寫的才算數）。
+          const newest = Math.max(0, ...filesOf(src, 0).map((p) => Math.floor(statSync(p).mtimeMs / 1000)));
           assert.equal(scan.activityTs(acc.id), kind === "codex" ? newest : recentActivityTs(acc));
         });
       }),
-      { numRuns: 40 },
+      {
+        numRuns: 40,
+        // CI 找到的反例：同一路徑寫兩次，後寫的（較舊的時間）才是檔案實際的修改時間。
+        examples: [[[{ dirs: ["b"], name: "s2.jsonl", ageSecs: 0 }, { dirs: ["b"], name: "s2.jsonl", ageSecs: 1 }], 0]],
+      },
     );
   });
 }
