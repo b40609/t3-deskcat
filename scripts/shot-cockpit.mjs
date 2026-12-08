@@ -36,6 +36,8 @@ const TYPES = {
 const ORIGIN = "http://cockpit.fixture";
 
 let contractMode = "v2.1";
+// 模擬 server 先回上一份結果（stale）、背景重跑完再回新結果：剩幾次回 stale。
+let workbenchStaleLeft = 0;
 const shieldEvents = [];
 let lastLaunchedPayload = null;
 let lastDeferredPayload = null;
@@ -358,7 +360,12 @@ async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=
       else if (cmd === "get_omnikit_cockpit" || cmd === "refresh_omnikit_cockpit") {
         body = contractMode === "v2.0" ? COCKPIT_DOWNGRADED_V20 : COCKPIT_V21;
       } else if (cmd === "get_omnikit_doctor") body = DOCTOR_FIXTURE;
-      else if (cmd === "get_omnikit_workbench") body = WORKBENCH_FIXTURE;
+      else if (cmd === "get_omnikit_workbench") {
+        if (workbenchStaleLeft > 0) {
+          workbenchStaleLeft -= 1;
+          body = { ...WORKBENCH_FIXTURE, active_profile: "old-profile", cached_at: "2026-12-02T12:00:00Z", stale: true, refreshing: true };
+        } else body = { ...WORKBENCH_FIXTURE, cached_at: "2026-12-02T12:30:00Z", stale: false };
+      }
       else if (cmd === "get_omnikit_dispatch_stats") body = DISPATCH_FIXTURE;
       else if (cmd === "search_omnikit_mem") {
         body = payload.query
@@ -553,6 +560,23 @@ let failed = false;
   const shotWb = join(outDir, "cockpit-desktop-3-workbench.png");
   await page.screenshot({ path: shotWb, fullPage: true });
   report.shots.push(shotWb);
+
+  // 慢指令先回上一份：要標明是哪個時間的結果，並在背景重跑完成後自己換成新資料（不用使用者再按）。
+  workbenchStaleLeft = 1;
+  await page.click('.ctab[data-tab="overview"]');
+  await page.click('.ctab[data-tab="workbench"]');
+  await page.waitForSelector('#workbench-content [data-stale-note="stale"]', { timeout: 5000 });
+  const staleText = await page.locator("#workbench-content").innerText();
+  const noSkeletonWhileStale = (await page.locator("#workbench-content .skeleton-block").count()) === 0;
+  await page.waitForSelector('#workbench-content [data-stale-note="fresh"]', { timeout: 8000 });
+  const freshText = await page.locator("#workbench-content").innerText();
+  report.checks.staleWhileRevalidate = {
+    staleNoteShown: /更新中/.test(staleText),
+    staleShowsOldData: staleText.includes("old-profile"),
+    noSkeletonWhileStale,
+    autoUpdatedToFresh: /結果時間/.test(freshText) && !freshText.includes("old-profile"),
+  };
+  if (Object.values(report.checks.staleWhileRevalidate).some((v) => v !== true)) failed = true;
 
   // Tab 4: Dispatch Stats & Self-Evolution
   await page.click('.ctab[data-tab="dispatch"]');

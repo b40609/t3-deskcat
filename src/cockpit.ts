@@ -216,7 +216,15 @@ interface CockpitSnapshot {
   };
 }
 
-interface DoctorPayload {
+/** server 的慢指令先回上一份結果時會帶這幾個欄位（見 server/cockpit.mjs swrRead）。 */
+interface SwrMeta {
+  cached_at?: string;
+  stale?: boolean;
+  refreshing?: boolean;
+  refresh_error?: string;
+}
+
+interface DoctorPayload extends SwrMeta {
   ok: boolean;
   error: string | null;
   counts: { ok: number; warn: number; fail: number; unknown: number };
@@ -226,7 +234,7 @@ interface DoctorPayload {
   rules_rows?: Array<{ area: string; agent: string; item: string; status: string; detail: string }>;
 }
 
-interface WorkbenchPayload {
+interface WorkbenchPayload extends SwrMeta {
   ok: boolean;
   error?: string | null;
   active_profile?: string;
@@ -239,7 +247,7 @@ interface WorkbenchPayload {
   >;
 }
 
-interface DispatchStatsPayload {
+interface DispatchStatsPayload extends SwrMeta {
   ok: boolean;
   error?: string | null;
   stats?: {
@@ -428,6 +436,7 @@ function newRequestId(): string {
 }
 
 async function loadDispositions() {
+  const pairing = !isRemote && !isTauri ? call<PairingStatus>("get_mobile_action_pairing").catch(() => null) : null;
   try {
     const r = await call<{ effect: string; can_write: boolean; records: DispositionRecord[] }>("get_omnikit_dispositions");
     dispositions = new Map((r.records ?? []).map((x) => [x.key, x]));
@@ -438,13 +447,7 @@ async function loadDispositions() {
     dispositionCanWrite = false;
     dispositionError = (err as Error).message || "讀取處置紀錄失敗";
   }
-  if (!isRemote && !isTauri) {
-    try {
-      pairingStatus = await call<PairingStatus>("get_mobile_action_pairing");
-    } catch {
-      pairingStatus = null;
-    }
-  }
+  if (pairing) pairingStatus = await pairing;
   const badge = document.getElementById("remote-badge");
   if (badge && isRemote) badge.textContent = dispositionCanWrite ? "Tailscale · 已配對，可處置待決" : "Tailscale 唯讀檢視";
 }
@@ -1965,20 +1968,69 @@ function renderMemoryGovernance() {
 
 // ------------------------------------------------------------------ Tab 3: Workbench & Startup Token Budget
 
-async function ensureWorkbenchLoaded(force = false) {
-  const host = $("workbench-content");
-  if (!workbenchData || force) {
-    host.innerHTML = `<div class="surface"><div class="skeleton-block"></div></div>`;
-    const [wb, doc] = await Promise.all([
-      call<WorkbenchPayload>("get_omnikit_workbench", { force }).catch((e) => ({ ok: false, error: (e as Error).message })),
-      doctorData && !force
-        ? Promise.resolve(doctorData)
-        : call<DoctorPayload>("get_omnikit_doctor", { force }).catch(() => null),
-    ]);
-    workbenchData = wb;
-    if (doc) doctorData = doc;
+const STALE_RETRY_MS = 2000;
+const STALE_MAX_TRIES = 15;
+const staleTimers: Partial<Record<TabKey, number>> = {};
+
+/** 結果的取得時間；server 正在背景重跑或重跑失敗時說清楚畫面上是哪一份。 */
+function staleNote(d: SwrMeta | null | undefined): string {
+  if (!d?.cached_at) return "";
+  const at = esc(fmtShortTime(d.cached_at));
+  if (d.refresh_error) return `<span class="pill pill-warn" data-stale-note="error">更新失敗（${esc(d.refresh_error)}），顯示 ${at} 的結果</span>`;
+  if (d.stale) return `<span class="pill pill-warn" data-stale-note="stale">顯示 ${at} 的結果，更新中…</span>`;
+  return `<span class="meta-text" data-stale-note="fresh">結果時間 ${at}</span>`;
+}
+
+/**
+ * 慢分頁（背後是 1–13 秒的 OmniKit 腳本）：手上有資料就先畫，不出現骨架；再向 server 取一次（新鮮期內是瞬回）。
+ * 回來的是上一份（stale）就每 2 秒再取，直到背景重跑完成。資料沒變就不重畫，避免打斷正在操作的控制項。
+ */
+async function loadSlowTab(
+  tab: TabKey,
+  hostId: string,
+  force: boolean,
+  tries: number,
+  current: () => SwrMeta | null,
+  fetchAll: () => Promise<void>,
+  render: () => void,
+  again: (tries: number) => void,
+) {
+  window.clearTimeout(staleTimers[tab]);
+  const before = current();
+  const stamp = (d: SwrMeta | null) => `${d?.cached_at ?? ""}|${d?.stale ? 1 : 0}|${d?.refresh_error ?? ""}`;
+  if (before && !force) {
+    if (tries === 0) render();
+  } else {
+    $(hostId).innerHTML = `<div class="surface"><div class="skeleton-block"></div></div>`;
   }
-  renderWorkbenchPane();
+  await fetchAll();
+  const after = current();
+  if (!before || force || stamp(before) !== stamp(after)) render();
+  if (after?.stale && tries < STALE_MAX_TRIES) {
+    staleTimers[tab] = window.setTimeout(() => {
+      if (activeTab === tab) again(tries + 1);
+    }, STALE_RETRY_MS);
+  }
+}
+
+async function ensureWorkbenchLoaded(force = false, tries = 0) {
+  await loadSlowTab(
+    "workbench",
+    "workbench-content",
+    force,
+    tries,
+    () => workbenchData,
+    async () => {
+      const [wb, doc] = await Promise.all([
+        call<WorkbenchPayload>("get_omnikit_workbench", { force }).catch((e) => ({ ok: false, error: (e as Error).message })),
+        doctorData && !force ? Promise.resolve(doctorData) : call<DoctorPayload>("get_omnikit_doctor", { force }).catch(() => null),
+      ]);
+      workbenchData = wb;
+      if (doc) doctorData = doc;
+    },
+    renderWorkbenchPane,
+    (n) => void ensureWorkbenchLoaded(false, n),
+  );
 }
 
 function renderWorkbenchPane() {
@@ -2053,7 +2105,7 @@ function renderWorkbenchPane() {
     <section class="surface">
       <div class="surface-head">
         <h2>啟動常駐 Token 預算治理</h2>
-        <button type="button" class="btn btn-subtle btn-sm" id="btn-reload-workbench">重新審計</button>
+        <div class="row-actions">${staleNote(workbenchData)}<button type="button" class="btn btn-subtle btn-sm" id="btn-reload-workbench">重新審計</button></div>
       </div>
       <div class="stat-strip">
         <span class="stat-pair"><span>目前 Profile</span><strong>${esc(workbenchData.active_profile || "default")}</strong></span>
@@ -2074,23 +2126,24 @@ function renderWorkbenchPane() {
 
 // ------------------------------------------------------------------ Tab 4: Dispatch Stats & Self-Evolution
 
-async function ensureDispatchLoaded(force = false) {
-  const host = $("dispatch-content");
-  if (!dispatchData || force) {
-    host.innerHTML = `<div class="surface"><div class="skeleton-block"></div></div>`;
-    const [ds, doc] = await Promise.all([
-      call<DispatchStatsPayload>("get_omnikit_dispatch_stats", { force }).catch((e) => ({
-        ok: false,
-        error: (e as Error).message,
-      })),
-      doctorData && !force
-        ? Promise.resolve(doctorData)
-        : call<DoctorPayload>("get_omnikit_doctor", { force }).catch(() => null),
-    ]);
-    dispatchData = ds;
-    if (doc) doctorData = doc;
-  }
-  renderDispatchPane();
+async function ensureDispatchLoaded(force = false, tries = 0) {
+  await loadSlowTab(
+    "dispatch",
+    "dispatch-content",
+    force,
+    tries,
+    () => dispatchData,
+    async () => {
+      const [ds, doc] = await Promise.all([
+        call<DispatchStatsPayload>("get_omnikit_dispatch_stats", { force }).catch((e) => ({ ok: false, error: (e as Error).message })),
+        doctorData && !force ? Promise.resolve(doctorData) : call<DoctorPayload>("get_omnikit_doctor", { force }).catch(() => null),
+      ]);
+      dispatchData = ds;
+      if (doc) doctorData = doc;
+    },
+    renderDispatchPane,
+    (n) => void ensureDispatchLoaded(false, n),
+  );
 }
 
 function renderDispatchPane() {
@@ -2142,7 +2195,7 @@ function renderDispatchPane() {
     <section class="surface">
       <div class="surface-head">
         <h2>跨模型子任務分派與審查統計（Clean View）</h2>
-        <button type="button" class="btn btn-subtle btn-sm" id="btn-reload-dispatch">重新統計</button>
+        <div class="row-actions">${staleNote(dispatchData)}<button type="button" class="btn btn-subtle btn-sm" id="btn-reload-dispatch">重新統計</button></div>
       </div>
       <div class="stat-strip">
         <span class="stat-pair"><span>總委派紀錄</span><strong>${finiteNum(st.total, 0)}</strong></span>
@@ -2184,29 +2237,35 @@ function renderDispatchPane() {
 
 // ------------------------------------------------------------------ Tab 5: Doctor & DeskCat Module
 
-async function ensureDoctorLoaded(force = false) {
-  const host = $("doctor-content");
-  if (!doctorData || force) {
-    host.innerHTML = `<div class="surface"><div class="skeleton-block"></div></div>`;
-    const [doc, snap] = await Promise.all([
-      call<DoctorPayload>("get_omnikit_doctor", { force }).catch((e) => ({
-        ok: false,
-        error: (e as Error).message,
-        counts: { ok: 0, warn: 0, fail: 0, unknown: 0 },
-        rows: [],
-      })),
-      appSettings
-        ? Promise.resolve(null)
-        : call<DashboardSnapshot>("get_snapshot").catch(() => null),
-    ]);
-    doctorData = doc;
-    if (snap?.settings) {
-      appSettings = snap.settings;
-      applyAppearance(appSettings);
-    }
-  }
-  updateDoctorBadge();
-  renderDoctorPane();
+async function ensureDoctorLoaded(force = false, tries = 0) {
+  await loadSlowTab(
+    "doctor",
+    "doctor-content",
+    force,
+    tries,
+    () => doctorData,
+    async () => {
+      const [doc, snap] = await Promise.all([
+        call<DoctorPayload>("get_omnikit_doctor", { force }).catch((e) => ({
+          ok: false,
+          error: (e as Error).message,
+          counts: { ok: 0, warn: 0, fail: 0, unknown: 0 },
+          rows: [],
+        })),
+        appSettings ? Promise.resolve(null) : call<DashboardSnapshot>("get_snapshot").catch(() => null),
+      ]);
+      doctorData = doc;
+      if (snap?.settings) {
+        appSettings = snap.settings;
+        applyAppearance(appSettings);
+      }
+    },
+    () => {
+      updateDoctorBadge();
+      renderDoctorPane();
+    },
+    (n) => void ensureDoctorLoaded(false, n),
+  );
 }
 
 function updateDoctorBadge() {
@@ -2330,7 +2389,7 @@ function renderDoctorPane() {
     <div class="surface-head">
       <h2>OmniKit Doctor 無帳本端到端健檢</h2>
       <div class="row-actions">
-        <button type="button" class="btn btn-subtle btn-sm" id="btn-rerun-doctor">重新檢查</button>
+        ${staleNote(doctorData)}<button type="button" class="btn btn-subtle btn-sm" id="btn-rerun-doctor">重新檢查</button>
         ${
           !isRemote
             ? `<button type="button" class="btn btn-primary btn-sm" id="btn-fix-doctor">執行三家同步修補</button>`
@@ -2447,9 +2506,12 @@ async function loadCockpit(refresh = false) {
     btn.querySelector("span")!.textContent = "採集中…";
   }
   try {
-    const data = await call<CockpitSnapshot>(refresh ? "refresh_omnikit_cockpit" : "get_omnikit_cockpit");
+    // 快照與處置紀錄互不相依，同時發出：首畫只等最慢的那一個，不是三個往返相加。
+    const [data] = await Promise.all([
+      call<CockpitSnapshot>(refresh ? "refresh_omnikit_cockpit" : "get_omnikit_cockpit"),
+      loadDispositions(),
+    ]);
     cockpitSnap = data;
-    await loadDispositions();
     renderTopChrome();
     renderOverviewPane();
     if (activeTab === "previews") renderPreviewsPane();
