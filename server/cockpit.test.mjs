@@ -18,6 +18,7 @@ import {
   readPatchesSummary,
   resetCockpitCliCachesForTest,
   retireLegacyCockpitServer,
+  runProcessJson,
   saveOmniKitPreviewDecision,
   searchOmniKitMem,
   setOmniKitThreadDeferred,
@@ -576,9 +577,12 @@ test("saveOmniKitPreviewDecision and openOmniKitPreviewWindows enforce snapshot 
   }
 });
 
-test("real Python UTF-8 round-trip for Traditional Chinese thread defer and preview decision (isolated temp dirs)", async () => {
+test("real Python UTF-8 round-trip for Traditional Chinese thread defer and preview decision (isolated temp dirs)", async (t) => {
   const omnikitRoot = findOmniKitRoot();
-  if (!omnikitRoot) return;
+  if (!omnikitRoot) {
+    t.skip("找不到 OmniKit 倉庫目錄，略過真實 Python UTF-8 往返測試");
+    return;
+  }
   const dir = makeTmpDir();
   try {
     const stateDir = join(dir, "state");
@@ -667,6 +671,58 @@ test("real Python UTF-8 round-trip for Traditional Chinese thread defer and prev
     assert.match(decRes.copy_prompt, /【OmniKit 預覽拍板】/);
     assert.match(decRes.copy_prompt, /選 A，配色較好/);
     assert.ok(!decRes.copy_prompt.includes("\uFFFD"), "copy_prompt must never contain UTF-8 replacement mojibake");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runProcessJson preserves multibyte UTF-8 characters split across >64KB stdout chunks", async () => {
+  // Build a >70KB UTF-8 JSON payload containing 3-byte Traditional Chinese and 4-byte emoji,
+  // then intentionally split the raw UTF-8 bytes mid-character around the 64KB boundary.
+  const expectedText = `${"繁中測試🚀".repeat(4500)}收尾`;
+  const script = [
+    'const text = `${"繁中測試🚀".repeat(4500)}收尾`;',
+    "const buf = Buffer.from(JSON.stringify({ ok: true, text }), 'utf8');",
+    "const split = 65536;",
+    "process.stdout.write(buf.subarray(0, split));",
+    "setTimeout(() => { process.stdout.write(buf.subarray(split)); }, 20);",
+  ].join(" ");
+  const res = await runProcessJson(process.execPath, ["-e", script], { timeoutMs: 10_000 });
+  assert.equal(res.ok, true);
+  assert.equal(typeof res.data, "object");
+  assert.equal(res.data.ok, true);
+  assert.ok(!res.data.text.includes("\uFFFD"), "split UTF-8 chunk must not produce replacement character");
+  assert.equal(res.data.text, expectedText);
+});
+
+test("setOmniKitThreadDeferred truncates title/note by Unicode code points without splitting emoji surrogate pairs", async () => {
+  const dir = makeTmpDir();
+  try {
+    const snapPath = join(dir, "snapshot.json");
+    writeFileSync(snapPath, JSON.stringify(SNAPSHOT_V21), "utf8");
+    const reader = new CockpitSnapshotReader({ path: snapPath });
+    let captured = null;
+    const rawTitle = `${"a".repeat(139)}🚀尾字`;
+    const rawNote = `${"b".repeat(199)}🔥尾字`;
+    const res = await setOmniKitThreadDeferred(
+      { threadId: "th-emoji-01", deferred: true, projectId: "OmniKit", title: rawTitle, note: rawNote },
+      {
+        omnikitRoot: dir,
+        reader,
+        collectorOpts: { run: async () => ({ ok: true, message: "noop" }) },
+        run: async (_exe, _args, opts) => {
+          captured = JSON.parse(opts.stdinText);
+          return { ok: true, code: 0, data: { ok: true, entry: captured }, error: null };
+        },
+      },
+    );
+    assert.equal(res.ok, true);
+    assert.equal(captured.title, `${"a".repeat(139)}🚀`);
+    assert.equal(captured.note, `${"b".repeat(199)}🔥`);
+    assert.equal(Array.from(captured.title).length, 140);
+    assert.equal(Array.from(captured.note).length, 200);
+    assert.equal(captured.title.isWellFormed(), true, "title must not contain lone UTF-16 surrogates");
+    assert.equal(captured.note.isWellFormed(), true, "note must not contain lone UTF-16 surrogates");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

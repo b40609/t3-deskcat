@@ -318,6 +318,7 @@ let appSettings: AppSettings | null = null;
 let toastTimer: number | undefined;
 let deferredDrawerOpen = false;
 const deferInflight = new Set<string>();
+let tauriPreviewsFallbackNotice: { projectId: string } | null = null;
 
 type PreviewDraft = {
   picked: Set<string>;
@@ -645,6 +646,26 @@ function openSafeLink(rawUrl: string | null | undefined) {
 
 // ------------------------------------------------------------------ Top Chrome & §5 W4 Banner
 
+function renderTauriPreviewsFallbackBanner(banner: HTMLElement) {
+  if (!tauriPreviewsFallbackNotice) {
+    banner.hidden = true;
+    banner.innerHTML = "";
+    return;
+  }
+  const qs = new URLSearchParams({ tab: "previews" });
+  if (tauriPreviewsFallbackNotice.projectId) qs.set("project", tauriPreviewsFallbackNotice.projectId);
+  const webUrl = `http://127.0.0.1:8765/cockpit.html?${qs.toString()}`;
+  banner.className = "banner";
+  banner.hidden = false;
+  banner.innerHTML = `<span><strong>已降級至戰情總覽：</strong>樣品預覽畫廊與沙盒託管由 Web 版指揮中心（<code>:8765</code>）提供，Tauri 桌面視窗暫不支援預覽分頁。</span><span class="row-actions"><button type="button" class="btn btn-primary btn-sm" data-open-url="${esc(webUrl)}">於瀏覽器開啟 Web 預覽</button><button type="button" class="btn btn-subtle btn-sm" data-dismiss-tauri-pv-notice>關閉提示</button></span>`;
+}
+
+function notifyTauriPreviewsFallback(projectId = "") {
+  tauriPreviewsFallbackNotice = { projectId };
+  showToast("樣品預覽由 Web 版（:8765）提供，已降級切回戰情總覽");
+  renderTopChrome();
+}
+
 function renderTopChrome() {
   const badge = $("contract-badge");
   const genMeta = $("generated-meta");
@@ -652,15 +673,20 @@ function renderTopChrome() {
   const refreshBtn = $("btn-refresh-cockpit") as HTMLButtonElement;
   const remoteBadge = $("remote-badge");
   const backLink = $("lnk-panel");
+  const pvTabBtn = document.querySelector<HTMLButtonElement>('.ctab[data-tab="previews"]');
+  const pvBadge = $("badge-previews");
 
   remoteBadge.hidden = !isRemote;
   refreshBtn.hidden = isRemote;
   backLink.hidden = isTauri;
+  // Previews tab visibility (Node Web :8765 hosts `/previews/**` & write commands; Tauri hides immediately on boot)
+  if (pvTabBtn) pvTabBtn.hidden = isTauri;
+  if (isTauri) pvBadge.hidden = true;
 
   if (!cockpitSnap) {
     badge.className = "pill";
     badge.textContent = "載入快照中…";
-    banner.hidden = true;
+    renderTauriPreviewsFallbackBanner(banner);
     return;
   }
 
@@ -711,8 +737,7 @@ function renderTopChrome() {
     banner.hidden = false;
     banner.innerHTML = `<span>暫時無法讀取最新檔案（顯示上一份有效快照）：${esc(cockpitSnap.error)}</span>`;
   } else {
-    banner.hidden = true;
-    banner.innerHTML = "";
+    renderTauriPreviewsFallbackBanner(banner);
   }
 
   // Attention tab badge
@@ -725,11 +750,8 @@ function renderTopChrome() {
     ovBadge.hidden = true;
   }
 
-  // Previews tab visibility & badge (Node Web :8765 hosts `/previews/**` & write commands; Tauri desktop hides unsupported controls)
-  const pvTabBtn = document.querySelector<HTMLButtonElement>('.ctab[data-tab="previews"]');
-  if (pvTabBtn) pvTabBtn.hidden = isTauri;
+  // Previews tab pending badge
   const pvPending = countPendingPreviews();
-  const pvBadge = $("badge-previews");
   if (!isTauri && pvPending > 0) {
     pvBadge.textContent = String(pvPending);
     pvBadge.hidden = false;
@@ -2378,6 +2400,10 @@ function closeLaunchDrawer() {
 // ------------------------------------------------------------------ Tab Navigation & Events
 
 function switchTab(next: TabKey) {
+  if (next === "previews" && isTauri) {
+    next = "overview";
+    notifyTauriPreviewsFallback(previewProjectFilter);
+  }
   activeTab = next;
   for (const btn of document.querySelectorAll<HTMLButtonElement>(".ctab[data-tab]")) {
     const on = btn.dataset.tab === next;
@@ -2516,6 +2542,12 @@ function bindEvents() {
   // Delegated actions inside panes
   document.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
+
+    if (target.closest("[data-dismiss-tauri-pv-notice]")) {
+      tauriPreviewsFallbackNotice = null;
+      renderTopChrome();
+      return;
+    }
 
     if (target.closest("[data-show-warroom]")) {
       switchTab("overview");
@@ -2934,6 +2966,7 @@ function applyUrlRoute() {
   if (t && ["overview", "previews", "memory", "workbench", "dispatch", "doctor"].includes(t)) {
     if (t === "previews" && isTauri) {
       switchTab("overview");
+      notifyTauriPreviewsFallback(proj);
     } else {
       if (t === "previews" && proj) previewProjectFilter = proj;
       switchTab(t);
@@ -2947,6 +2980,7 @@ function applyUrlRoute() {
 }
 
 async function init() {
+  renderTopChrome();
   bindEvents();
   applyUrlRoute();
 
@@ -2976,6 +3010,7 @@ async function init() {
     if (nav?.tab && ["overview", "previews", "memory", "workbench", "dispatch", "doctor"].includes(nav.tab)) {
       if (nav.tab === "previews" && isTauri) {
         switchTab("overview");
+        notifyTauriPreviewsFallback(nav.projectId || "");
       } else {
         if (nav.tab === "previews" && nav.projectId) previewProjectFilter = nav.projectId;
         switchTab(nav.tab as TabKey);

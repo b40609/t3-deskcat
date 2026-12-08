@@ -188,11 +188,20 @@ function findUv() {
   return process.platform === "win32" ? "uv.exe" : "uv";
 }
 
+const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
+const MAX_STDERR_BYTES = 64 * 1024;
+
+function sliceCodePoints(value, maxCodePoints) {
+  return Array.from(String(value ?? "")).slice(0, maxCodePoints).join("");
+}
+
 export function runProcessJson(bin, args, { cwd, env, stdinText = null, timeoutMs = CLI_TIMEOUT_MS } = {}) {
   return new Promise((resolveRun) => {
     let settled = false;
-    let stdout = "";
-    let stderr = "";
+    const stdoutChunks = [];
+    let stdoutBytes = 0;
+    const stderrChunks = [];
+    let stderrBytes = 0;
     const finish = (res) => {
       if (settled) return;
       settled = true;
@@ -223,13 +232,25 @@ export function runProcessJson(bin, args, { cwd, env, stdinText = null, timeoutM
       finish({ ok: false, code: -1, data: null, error: `執行逾時（${Math.round(timeoutMs / 1000)} 秒）` });
     }, timeoutMs);
     child.stdout?.on("data", (chunk) => {
-      if (stdout.length < 4 * 1024 * 1024) stdout += String(chunk);
+      if (stdoutBytes >= MAX_STDOUT_BYTES) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remain = MAX_STDOUT_BYTES - stdoutBytes;
+      const slice = buf.length > remain ? buf.subarray(0, remain) : buf;
+      stdoutChunks.push(slice);
+      stdoutBytes += slice.length;
     });
     child.stderr?.on("data", (chunk) => {
-      if (stderr.length < 64 * 1024) stderr += String(chunk);
+      if (stderrBytes >= MAX_STDERR_BYTES) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remain = MAX_STDERR_BYTES - stderrBytes;
+      const slice = buf.length > remain ? buf.subarray(0, remain) : buf;
+      stderrChunks.push(slice);
+      stderrBytes += slice.length;
     });
     child.on("error", (err) => finish({ ok: false, code: -1, data: null, error: err.message }));
     child.on("close", (code) => {
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
       const trimmed = stdout.trim();
       if (code !== 0) {
         const errTail = stderr.trim().split(/\r?\n/).pop() || trimmed.split(/\r?\n/).pop() || `exit ${code}`;
@@ -905,8 +926,8 @@ export async function setOmniKitThreadDeferred(
       thread_id: cleanTid,
       deferred,
       project_id: cleanPid,
-      title: String(title ?? "").slice(0, 140),
-      note: String(note ?? "").slice(0, 200),
+      title: sliceCodePoints(title, 140),
+      note: sliceCodePoints(note, 200),
     }),
     timeoutMs: 20_000,
   });
