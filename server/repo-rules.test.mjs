@@ -1,50 +1,117 @@
 // repo 規則的機器檢查。
 // AGENTS.md 與交接檔裡反覆出現、原本只靠人記得的規則，改成每次 `npm test`（CI 也跑）都會檢查的斷言。
-// 每一條都只讀 repo 內的檔案，不碰網路、不啟動任何程式。
+// 每一條都只讀 repo 內的檔案，不碰網路、不啟動任何程式（只跑 `git ls-files` 取得檔案清單）。
+// 程式碼一律用 TypeScript 的語法樹讀，註解、字串與模板字串裡的內容不會被當成程式碼。
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const SKIP_DIRS = new Set([".git", "node_modules", "dist", "target", "gen"]);
-
 const read = (rel) => readFileSync(join(ROOT, rel), "utf8");
 
-/** repo 內符合條件的檔案（相對路徑、正斜線），不進 node_modules、dist、target。 */
-function walk(dir, keep) {
+// ---------------------------------------------------------------- 檔案清單
+
+const SKIP_DIRS = new Set(["node_modules", "dist", "target", "gen"]);
+
+/** 沒有 git 時的退路：走訪目錄，跳過點開頭的目錄（.git、.playwright-cli…，.github 除外）與建置產物。 */
+function walkFiles(root) {
   const out = [];
   const visit = (rel) => {
-    for (const name of readdirSync(join(ROOT, rel))) {
-      if (SKIP_DIRS.has(name)) continue;
+    for (const name of readdirSync(join(root, rel))) {
       const child = rel ? `${rel}/${name}` : name;
-      if (statSync(join(ROOT, child)).isDirectory()) visit(child);
-      else if (keep(child)) out.push(child);
+      if (statSync(join(root, child)).isDirectory()) {
+        if (SKIP_DIRS.has(name) || (name.startsWith(".") && name !== ".github")) continue;
+        visit(child);
+      } else out.push(child);
     }
   };
-  if (existsSync(join(ROOT, dir))) visit(dir);
+  visit("");
   return out.sort();
 }
 
+/** repo 會提交的檔案：已追蹤的加上沒被 .gitignore 忽略的新檔（相對路徑、正斜線）。 */
+function listFiles(root) {
+  let listed;
+  try {
+    listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 64 * 1024 * 1024,
+    });
+  } catch {
+    return walkFiles(root);
+  }
+  return [...new Set(listed.split("\0").filter(Boolean))].filter((rel) => existsSync(join(root, rel))).sort();
+}
+
+const ALL_FILES = listFiles(ROOT);
+/** `dir` 底下（或整個 repo，dir 為 ""）符合條件的檔案。 */
+const files = (dir, keep = () => true) => ALL_FILES.filter((rel) => (dir === "" || rel.startsWith(`${dir}/`)) && keep(rel));
+
 const isTestFile = (rel) => /\.test\.mjs$/.test(rel);
-/** 去掉整行註解（`//`、`#`、` * `），避免「說明不要這樣做」的註解被當成違規。 */
-const codeLines = (text) =>
-  text.split(/\r?\n/).filter((line) => !/^\s*(\/\/|#|\*|\/\*)/.test(line));
+/** 去掉整行註解（`//`、`#`、` * `），避免「說明不要這樣做」的註解被當成違規。用在 PowerShell、YAML 這類沒有語法樹的檔案。 */
+const codeLines = (text) => text.split(/\r?\n/).filter((line) => !/^\s*(\/\/|#|\*|\/\*)/.test(line));
 
-const pkg = JSON.parse(read("package.json"));
-const serverIndex = read("server/index.mjs");
-const serverCommands = [...new Set([...serverIndex.matchAll(/cmd === "([a-z0-9_]+)"/g)].map((m) => m[1]))].sort();
-const frontendFiles = walk("src", (rel) => rel.endsWith(".ts"));
-const frontendCommands = [
-  ...new Set(
-    frontendFiles.flatMap((rel) =>
-      [...read(rel).matchAll(/\b(?:invoke|call)(?:<[^()]*>)?\(\s*"([a-z0-9_]+)"/g)].map((m) => m[1]),
-    ),
-  ),
-].sort();
+// ---------------------------------------------------------------- 語法樹工具
 
-// ---------- 指令接線：前端、橋接層、伺服器三邊要對得起來 ----------
+function parse(source, name = "x.mjs") {
+  return ts.createSourceFile(name, source, ts.ScriptTarget.Latest, true, name.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.JS);
+}
+
+function eachNode(node, visit) {
+  visit(node);
+  ts.forEachChild(node, (child) => eachNode(child, visit));
+}
+
+const stringValue = (node) => (node && ts.isStringLiteralLike(node) ? node.text : null);
+
+/** `cmd === "xxx"`（或反過來寫）裡的指令名稱。 */
+function comparedCommands(source, name) {
+  const out = new Set();
+  eachNode(parse(source, name), (node) => {
+    if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken) return;
+    for (const [id, lit] of [[node.left, node.right], [node.right, node.left]]) {
+      const value = stringValue(lit);
+      if (ts.isIdentifier(id) && id.text === "cmd" && value) out.add(value);
+    }
+  });
+  return out;
+}
+
+/** 前端用 `invoke("xxx")`、`call("xxx")` 呼叫的指令；`obj.call("xxx")` 這種屬性呼叫不算。 */
+function invokedCommands(source, name) {
+  const out = new Set();
+  eachNode(parse(source, name), (node) => {
+    if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression)) return;
+    if (node.expression.text !== "invoke" && node.expression.text !== "call") return;
+    const value = stringValue(node.arguments[0]);
+    if (value) out.add(value);
+  });
+  return out;
+}
+
+/** 檔案裡所有字串（含模板字串的每一段）的內容。 */
+function stringTexts(source, name) {
+  const out = [];
+  eachNode(parse(source, name), (node) => {
+    if (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) out.push(node.text);
+  });
+  return out;
+}
+
+const sortedArray = (set) => [...set].sort();
+
+// ---------------------------------------------------------------- 指令接線：前端、橋接層、伺服器三邊要對得起來
+
+const serverCommands = sortedArray(comparedCommands(read("server/index.mjs"), "index.mjs"));
+const frontendFiles = files("src", (rel) => rel.endsWith(".ts"));
+const frontendCommands = sortedArray(new Set(frontendFiles.flatMap((rel) => [...invokedCommands(read(rel), rel)])));
 
 // 只存在於 Tauri 桌面殼（寵物視窗）的指令；Web 版伺服器本來就不處理。
 const TAURI_ONLY_COMMANDS = ["hide_bubble", "save_pet_position", "show_bubble", "toggle_panel"];
@@ -55,6 +122,28 @@ const COMMANDS_WITHOUT_CALLER = {
   launch_agy_profile_login: "Tauri 版有同名指令；Web 版面板目前走 agy_connect_* 流程，沒有按鈕會呼叫它",
   scan_auto_relay_now: "自動接力的手動掃描入口，面板沒有對應按鈕",
 };
+
+test("指令接線：檢查器只認程式碼，不認註解、字串與屬性呼叫", () => {
+  const server = [
+    'if (cmd === "real_one") {}',
+    'if ("flipped" === cmd) {}',
+    '// if (cmd === "in_comment") {}',
+    'const s = `cmd === "in_template"`;',
+    'if (other === "not_cmd") {}',
+  ].join("\n");
+  assert.deepEqual(sortedArray(comparedCommands(server, "s.mjs")), ["flipped", "real_one"]);
+  const front = [
+    'invoke("a_cmd");',
+    'call<Foo>("b_cmd", { x: 1 });',
+    'String.prototype.trim.call("hello_world");',
+    'api.invoke("c_cmd");',
+    '// invoke("in_comment");',
+    'const t = `invoke("in_template")`;',
+    'invoke(name);',
+  ].join("\n");
+  assert.deepEqual(sortedArray(invokedCommands(front, "f.ts")), ["a_cmd", "b_cmd"]);
+  assert.deepEqual(stringTexts('// "no"\nconst a = "x" + `y${b}z`;', "s.mjs"), ["x", "y", "z"]);
+});
 
 test("指令接線：伺服器掃得到指令，前端也掃得到呼叫（確認這組檢查不是空轉）", () => {
   assert.ok(serverCommands.length >= 40, `伺服器指令只掃到 ${serverCommands.length} 個`);
@@ -71,26 +160,27 @@ test("指令接線：前端呼叫的指令伺服器都有處理，只在 Tauri �
 });
 
 test("指令接線：橋接層點名的指令（特殊處理、帶動作權杖）伺服器都有處理", () => {
-  const named = [...new Set([...read("src/bridge.ts").matchAll(/cmd === "([a-z0-9_]+)"/g)].map((m) => m[1]))].sort();
+  const named = sortedArray(comparedCommands(read("src/bridge.ts"), "bridge.ts"));
   assert.ok(named.length >= 8, `橋接層只掃到 ${named.length} 個指令`);
   assert.deepEqual(named.filter((cmd) => !serverCommands.includes(cmd)), []);
 });
 
 test("指令接線：伺服器處理的指令都有呼叫者，沒有的要列名並寫原因", () => {
-  const callers = [
-    ...frontendFiles,
-    ...walk("", (rel) => /^[^/]+\.html$/.test(rel)),
-    ...walk("scripts", (rel) => /\.(mjs|ps1)$/.test(rel)),
-  ]
-    .map(read)
-    .join("\n");
-  // 以引號或 `/` 開頭、引號或 `?` 結尾才算一次呼叫（"cmd"、'cmd'、`/api/invoke/cmd`）。
-  const mentioned = (cmd) => new RegExp("[\"'`/]" + cmd + "[\"'`?]").test(callers);
+  // TypeScript 與 .mjs 只看字串內容；HTML、PowerShell 去掉註解後看全文。
+  const texts = [
+    ...[...frontendFiles, ...files("scripts", (rel) => rel.endsWith(".mjs"))].flatMap((rel) => stringTexts(read(rel), rel)),
+    ...files("", (rel) => /^[^/]+\.html$/.test(rel)).map((rel) => read(rel).replace(/<!--[\s\S]*?-->/g, "")),
+    ...files("scripts", (rel) => rel.endsWith(".ps1")).map((rel) => codeLines(read(rel).replace(/<#[\s\S]*?#>/g, "")).join("\n")),
+  ];
+  // 前後不能接英數或底線：`/api/invoke/get_snapshot`、"get_snapshot" 都算，get_snapshot_x 不算。
+  const mentioned = (cmd) => texts.some((text) => new RegExp(`(?<![a-z0-9_])${cmd}(?![a-z0-9_])`).test(text));
   const orphans = serverCommands.filter((cmd) => !mentioned(cmd));
   assert.deepEqual(orphans, Object.keys(COMMANDS_WITHOUT_CALLER).sort());
 });
 
-// ---------- 建置與啟動（AGENTS.md 第 1、2 條） ----------
+// ---------------------------------------------------------------- 建置與啟動（AGENTS.md 第 1、2 條）
+
+const pkg = JSON.parse(read("package.json"));
 
 test("建置：npm scripts 不直接跑 cargo build，build:exe 走 tauri build --no-bundle", () => {
   for (const [name, command] of Object.entries(pkg.scripts)) {
@@ -101,12 +191,9 @@ test("建置：npm scripts 不直接跑 cargo build，build:exe 走 tauri build 
 });
 
 test("建置：scripts 與 CI 設定裡沒有 cargo build", () => {
-  const files = [
-    ...walk("scripts", () => true),
-    ...walk(".github", (rel) => /\.ya?ml$/.test(rel)),
-  ];
-  assert.ok(files.length >= 10, `只掃到 ${files.length} 個檔案`);
-  for (const rel of files) {
+  const scanned = [...files("scripts"), ...files(".github", (rel) => /\.ya?ml$/.test(rel))];
+  assert.ok(scanned.length >= 10, `只掃到 ${scanned.length} 個檔案`);
+  for (const rel of scanned) {
     const hit = codeLines(read(rel)).find((line) => /cargo\s+build/.test(line));
     assert.equal(hit, undefined, `${rel} 直接跑 cargo build：${hit}`);
   }
@@ -119,10 +206,7 @@ test("建置：release 沒開 custom-protocol 的編譯期防呆還在", () => {
   assert.match(read("src-tauri/src/lib.rs"), /Release builds MUST enable `tauri\/custom-protocol`/);
 });
 
-const launchScanFiles = [
-  ...walk("scripts", () => true),
-  ...walk("server", (rel) => rel.endsWith(".mjs") && !isTestFile(rel)),
-];
+const launchScanFiles = [...files("scripts"), ...files("server", (rel) => rel.endsWith(".mjs") && !isTestFile(rel))];
 
 test("啟動：scripts 與伺服器不建立 Windows 排程工作", () => {
   assert.ok(launchScanFiles.length >= 30, `只掃到 ${launchScanFiles.length} 個檔案`);
@@ -150,7 +234,7 @@ test("啟動：沒有任何一行會啟動 t3-deskcat.exe，部署腳本不啟�
   }
 });
 
-// ---------- 文件與腳本對得上（AGENTS.md 第 3、4 條） ----------
+// ---------------------------------------------------------------- 文件與腳本對得上（AGENTS.md 第 3、4 條）
 
 const agents = read("AGENTS.md");
 
@@ -173,9 +257,95 @@ test("文件：AGENTS.md 用來判斷部署成敗的兩句話，部署腳本真�
   assert.match(deploy, /DEPLOY FAILED[\s\S]*\$exitCode = 1[\s\S]*\bexit \$exitCode\b/, "部署失敗要以非 0 結束");
 });
 
-// ---------- 測試本身不能是假綠燈 ----------
+// ---------------------------------------------------------------- 測試本身不能是假綠燈
 
-const testFiles = walk("", isTestFile);
+test("檔案清單：.gitignore 忽略的檔案不算；沒有 git 時跳過點開頭的目錄", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deskcat-rules-"));
+  try {
+    for (const [rel, text] of [
+      [".gitignore", ".playwright-cli/\n*.log\n"],
+      [".playwright-cli/snap.test.mjs", "x"],
+      [".github/workflows/ci.yml", "x"],
+      ["server/a.test.mjs", "x"],
+      ["notes.log", "x"],
+      ["node_modules/p/index.js", "x"],
+    ]) {
+      mkdirSync(join(dir, rel, ".."), { recursive: true });
+      writeFileSync(join(dir, rel), text);
+    }
+    assert.deepEqual(walkFiles(dir), [".github/workflows/ci.yml", ".gitignore", "notes.log", "server/a.test.mjs"]);
+    execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "ignore" });
+    assert.deepEqual(listFiles(dir), [".github/workflows/ci.yml", ".gitignore", "node_modules/p/index.js", "server/a.test.mjs"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // 這個 repo 的清單裡沒有被忽略的目錄。
+  assert.deepEqual(ALL_FILES.filter((rel) => /^(node_modules|dist|\.playwright-cli|src-tauri\/(target|gen))\//.test(rel)), []);
+});
+
+const TEST_FNS = new Set(["test", "it", "describe", "suite"]);
+const MARKERS = new Set(["skip", "only", "todo"]);
+
+/** 測試檔裡的 skip／only／todo：`test.only(...)`、`test(..., { skip })`、測試函式裡的 `t.skip()`。資料物件與註解不算。 */
+function testMarkers(source, name) {
+  const found = [];
+  const markOptions = (args) => {
+    for (const arg of args) {
+      if (!ts.isObjectLiteralExpression(arg)) continue;
+      for (const prop of arg.properties) {
+        const key = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) ? prop.name.text : null;
+        if (key && MARKERS.has(key)) found.push(`{ ${key} }`);
+      }
+    }
+  };
+  const markContext = (args) => {
+    for (const fn of args) {
+      if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) continue;
+      const first = fn.parameters[0]?.name;
+      if (!first || !ts.isIdentifier(first)) continue;
+      eachNode(fn.body, (node) => {
+        if (
+          ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          ts.isIdentifier(node.expression.expression) &&
+          node.expression.expression.text === first.text &&
+          MARKERS.has(node.expression.name.text)
+        ) {
+          found.push(`${first.text}.${node.expression.name.text}()`);
+        }
+      });
+    }
+  };
+  eachNode(parse(source, name), (node) => {
+    if (!ts.isCallExpression(node)) return;
+    const callee = node.expression;
+    if (ts.isIdentifier(callee) && TEST_FNS.has(callee.text)) {
+      markOptions(node.arguments);
+      markContext(node.arguments);
+    } else if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && TEST_FNS.has(callee.expression.text)) {
+      if (MARKERS.has(callee.name.text)) found.push(`${callee.expression.text}.${callee.name.text}()`);
+      markOptions(node.arguments);
+      markContext(node.arguments);
+    }
+  });
+  return found;
+}
+
+test("測試：檢查器抓得到 skip／only／todo，資料物件與註解不算", () => {
+  const sample = [
+    "// 不要用 test.skip()",
+    'test("a", { skip: "沒有環境" }, () => {});',
+    'test.only("b", () => {});',
+    'describe.todo("c");',
+    'test("d", (t) => { if (x) t.skip("沒有環境"); const s = { todo: 0, skip: 1 }; list.skip(3); });',
+    'it("e", { only: true }, async (ctx) => { ctx.todo(); });',
+    'const page = { skip: 0, limit: 10 };',
+    'const text = `test.only("f")`;',
+  ].join("\n");
+  assert.deepEqual(testMarkers(sample, "x.test.mjs"), ["{ skip }", "test.only()", "describe.todo()", "t.skip()", "{ only }", "ctx.todo()"]);
+});
+
+const testFiles = files("", isTestFile);
 
 test("測試：所有測試檔都在 npm test 會跑的 server/ 底下", () => {
   assert.equal(pkg.scripts.test, 'node --test "server/**/*.test.mjs"');
@@ -185,51 +355,78 @@ test("測試：所有測試檔都在 npm test 會跑的 server/ 底下", () => {
 
 test("測試：沒有 only、todo；skip 只准列名的環境條件", () => {
   // 這兩處是「這台機器沒有該環境就略過」，不是把壞掉的測試關掉。
-  const allowedSkips = {
-    "server/cockpit.test.mjs": 1, // 找不到 OmniKit 倉庫目錄時略過真實 Python 往返
-    "server/dispositions.test.mjs": 1, // 這台機器沒有 Tailscale IPv4 時略過真實對端測試
+  const allowed = {
+    "server/cockpit.test.mjs": ["t.skip()"], // 找不到 OmniKit 倉庫目錄時略過真實 Python 往返
+    "server/dispositions.test.mjs": ["{ skip }"], // 這台機器沒有 Tailscale IPv4 時略過真實對端測試
   };
-  const marker = /\b(?:test|it|describe|suite|t)\.(?:skip|only|todo)\(|\{\s*(?:skip|only|todo)\s*:/g;
   const found = {};
   for (const rel of testFiles) {
-    const hits = [...read(rel).matchAll(marker)];
-    if (!hits.length) continue;
-    for (const hit of hits) assert.ok(/skip/.test(hit[0]), `${rel} 不可以用 ${hit[0]}`);
-    found[rel] = hits.length;
+    const hits = testMarkers(read(rel), rel);
+    if (hits.length) found[rel] = hits;
   }
-  assert.deepEqual(found, allowedSkips);
+  assert.deepEqual(found, allowed);
 });
 
-// ---------- 不留沒在用的東西 ----------
+// ---------------------------------------------------------------- 不留沒在用的東西
 
-/** import 進來卻沒用到的名字。名字只出現在註解或字串裡也會被當成有用到，所以只會漏報、不會誤報。 */
-function unusedImports(source) {
-  const names = [];
-  const rest = source.replace(/^import\s+([^;'"]*?)\s+from\s*["'][^"']+["'];?/gms, (_, clause) => {
-    const braces = /\{([^}]*)\}/.exec(clause);
-    const head = clause.replace(/\{[^}]*\}/, "");
-    for (const part of head.split(",")) {
-      const name = part.trim().replace(/^\*\s+as\s+/, "");
-      if (name) names.push(name);
-    }
-    for (const part of braces ? braces[1].split(",") : []) {
-      const name = part.trim().split(/\s+as\s+/).pop();
-      if (name) names.push(name);
-    }
-    return "";
-  });
-  return names.filter((name) => !new RegExp("(?<![\\w$])" + name.replace(/\$/g, "\\$") + "(?![\\w$])").test(rest));
+/** 引用的位置：屬性名稱（`obj.name`、`{ name: 1 }`、方法名稱）不算引用。 */
+function isReference(node) {
+  const parent = node.parent;
+  if (!parent) return true;
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return false;
+  if ((ts.isPropertyAssignment(parent) || ts.isMethodDeclaration(parent) || ts.isPropertyDeclaration(parent) ||
+    ts.isGetAccessorDeclaration(parent) || ts.isSetAccessorDeclaration(parent)) && parent.name === node) return false;
+  return true;
 }
 
-test("整潔：檢查器本身抓得到沒用到的匯入", () => {
-  const sample = 'import a, { b, c as d } from "x";\nimport * as ns from "y";\nimport {\n  e,\n  f,\n} from "z";\nconsole.log(a, d, f);\n';
-  assert.deepEqual(unusedImports(sample), ["b", "ns", "e"]);
+/** import 進來卻沒用到的名字。同名的區域變數也算用到，所以只會漏報、不會誤報。 */
+function unusedImports(source, name = "x.mjs") {
+  const sf = parse(source, name);
+  const imported = [];
+  const used = new Set();
+  for (const statement of sf.statements) {
+    if (!ts.isImportDeclaration(statement)) continue;
+    const clause = statement.importClause;
+    if (!clause || clause.isTypeOnly) continue;
+    if (clause.name) imported.push(clause.name.text);
+    const bindings = clause.namedBindings;
+    if (bindings && ts.isNamespaceImport(bindings)) imported.push(bindings.name.text);
+    if (bindings && ts.isNamedImports(bindings)) for (const el of bindings.elements) if (!el.isTypeOnly) imported.push(el.name.text);
+  }
+  const visit = (node) => {
+    if (ts.isImportDeclaration(node)) return;
+    if (ts.isIdentifier(node) && isReference(node)) used.add(node.text);
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return imported.filter((n) => !used.has(n));
+}
+
+test("整潔：檢查器本身抓得到沒用到的匯入，註解、字串與屬性名稱不算用到", () => {
+  const sample = [
+    'import a, { b, c as d } from "x";',
+    'import * as ns from "y";',
+    "import {",
+    "  e, // 見 [P2-3 (v2",
+    "  /* f 的說明 */ f,",
+    "  g,",
+    '} from "z";',
+    'import { h } from "w"; // h',
+    'const s = `',
+    'import { inTemplate } from "./bar.mjs";',
+    '${d}`;',
+    "/*",
+    'import { inBlock } from "./baz.mjs";',
+    "*/",
+    'console.log(a, s, f, obj.g, { g: 1 }, "h");',
+  ].join("\n");
+  assert.deepEqual(unusedImports(sample), ["b", "ns", "e", "g", "h"]);
 });
 
 test("整潔：server、shared、scripts 的 .mjs 沒有沒用到的匯入", () => {
-  const files = ["server", "shared", "scripts"].flatMap((dir) => walk(dir, (rel) => rel.endsWith(".mjs")));
-  assert.ok(files.length >= 40, `只掃到 ${files.length} 個檔案`);
-  const unused = files.flatMap((rel) => unusedImports(read(rel)).map((name) => `${rel}: ${name}`));
+  const scanned = ["server", "shared", "scripts"].flatMap((dir) => files(dir, (rel) => rel.endsWith(".mjs")));
+  assert.ok(scanned.length >= 40, `只掃到 ${scanned.length} 個檔案`);
+  const unused = scanned.flatMap((rel) => unusedImports(read(rel), rel).map((n) => `${rel}: ${n}`));
   assert.deepEqual(unused, []);
 });
 
@@ -241,9 +438,9 @@ test("整潔：TypeScript 開著未使用檢查（npm run build 的 tsc 會擋�
   assert.match(pkg.scripts.build, /^tsc && /);
 });
 
-// ---------- 金鑰不進版控 ----------
+// ---------------------------------------------------------------- 金鑰不進版控
 
-test("金鑰：受版控的文字檔裡沒有長得像真金鑰的字串", () => {
+test("金鑰：會提交的文字檔裡沒有長得像真金鑰的字串", () => {
   const secretShapes = [
     /sk-ant-[A-Za-z0-9_-]{20,}/,
     /ghp_[A-Za-z0-9]{36}/,
@@ -254,9 +451,9 @@ test("金鑰：受版控的文字檔裡沒有長得像真金鑰的字串", () =>
     /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   ];
   const textFile = /\.(mjs|ts|js|json|html|css|md|ps1|ya?ml|rs|toml|txt)$/;
-  const files = walk("", (rel) => textFile.test(rel) && !/(^|\/)package-lock\.json$/.test(rel));
-  assert.ok(files.length >= 100, `只掃到 ${files.length} 個檔案`);
-  for (const rel of files) {
+  const scanned = files("", (rel) => textFile.test(rel) && !/(^|\/)package-lock\.json$/.test(rel));
+  assert.ok(scanned.length >= 100, `只掃到 ${scanned.length} 個檔案`);
+  for (const rel of scanned) {
     const text = read(rel);
     for (const shape of secretShapes) assert.ok(!shape.test(text), `${rel} 有長得像金鑰的字串（${shape.source}）`);
   }
