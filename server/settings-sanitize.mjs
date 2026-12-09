@@ -150,14 +150,14 @@ export function isPlainObject(v) {
 
 function clampInt(val, min, max, fallback) {
   if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
-  const n = Math.trunc(val);
+  const n = Math.trunc(val) || 0; // never -0: JSON would write it back as 0
   return Math.max(min, Math.min(max, n));
 }
 
 function nullableInt(val, min, max, fallback = null) {
   if (val === null) return null;
   if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
-  const n = Math.trunc(val);
+  const n = Math.trunc(val) || 0; // never -0: JSON would write it back as 0
   return Math.max(min, Math.min(max, n));
 }
 
@@ -174,12 +174,26 @@ function normalizeStrategy(val, fallback) {
   return validEnum(val, RANK_STRATEGIES, fallback);
 }
 
+/**
+ * Strings in settings.json must be well-formed Unicode: a lone UTF-16 surrogate is written by
+ * JSON.stringify as an escape (`\ud83d`) that the Rust backend's JSON parser rejects, so one bad
+ * string would make the whole file unreadable there.
+ */
+function wellFormed(val) {
+  return typeof val === "string" && val.isWellFormed();
+}
+
+/** Trims, keeps at most `max` Unicode scalar values (never half a surrogate pair), then trims again. */
+function cleanShortText(val, max) {
+  return Array.from(val.toWellFormed().trim()).slice(0, max).join("").trim();
+}
+
 export function sanitizeStringArray(val, fallback = []) {
   if (!Array.isArray(val)) return Array.isArray(fallback) ? [...fallback] : [];
   const out = [];
   const seen = new Set();
   for (const item of val) {
-    if (typeof item !== "string") continue;
+    if (!wellFormed(item)) continue;
     const trimmed = item.trim();
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
@@ -192,11 +206,11 @@ export function sanitizeAccountPrefs(val, fallback = {}) {
   if (!isPlainObject(val)) return isPlainObject(fallback) ? { ...fallback } : {};
   const out = {};
   for (const [id, pref] of Object.entries(val)) {
-    if (BANNED_PROTO_KEYS.has(id) || !id.trim() || !isPlainObject(pref)) continue;
+    if (BANNED_PROTO_KEYS.has(id) || !id.trim() || !wellFormed(id) || !isPlainObject(pref)) continue;
     const clean = {};
     if (typeof pref.alias === "string") {
       // Match Rust `str::trim()` (Unicode White_Space, including U+0085) + `.chars().take(40)` (P2-6).
-      const trimmedEdge = pref.alias.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+      const trimmedEdge = pref.alias.toWellFormed().replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
       const trimmed = Array.from(trimmedEdge).slice(0, 40).join("").replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
       if (trimmed) clean.alias = trimmed;
     }
@@ -205,7 +219,7 @@ export function sanitizeAccountPrefs(val, fallback = {}) {
     if (typeof pref.notifyThreshold === "number" && Number.isFinite(pref.notifyThreshold)) {
       clean.notifyThreshold = Math.max(1, Math.min(90, Math.trunc(pref.notifyThreshold)));
     }
-    if (typeof pref.avatar === "string" && pref.avatar.startsWith("data:image/") && pref.avatar.length <= 300_000) {
+    if (wellFormed(pref.avatar) && pref.avatar.startsWith("data:image/") && pref.avatar.length <= 300_000) {
       clean.avatar = pref.avatar;
     }
     if (Object.keys(clean).length > 0) {
@@ -220,7 +234,7 @@ export function sanitizeModelPrices(val, fallback = {}) {
   const out = {};
   const REQUIRED_FIELDS = ["input", "output", "cacheRead", "cacheWrite"];
   for (const [model, entry] of Object.entries(val)) {
-    if (BANNED_PROTO_KEYS.has(model) || !model.trim() || !isPlainObject(entry)) continue;
+    if (BANNED_PROTO_KEYS.has(model) || !model.trim() || !wellFormed(model) || !isPlainObject(entry)) continue;
     const clean = {};
     let valid = true;
     for (const f of REQUIRED_FIELDS) {
@@ -246,7 +260,7 @@ function sanitizeCustomImage(val, fallback = null) {
     if (val === "") return null;
     // Validate data:image/ prefix without imposing a 2M char cap that would wipe valid >1.43 MiB
     // custom pet images (HTTP layer already caps request bodies at MAX_BODY = 12 MiB).
-    if (val.startsWith("data:image/")) return val;
+    if (val.startsWith("data:image/") && val.isWellFormed()) return val;
   }
   return fallback;
 }
@@ -326,8 +340,8 @@ export function sanitizeSettings(raw, fallback = DEFAULT_SETTINGS, defaultPort =
     mobilePort: validPortValue(src.mobilePort, validPortValue(base.mobilePort, defaultPort)),
     extraAccountDirs: sanitizeStringArray(src.extraAccountDirs, sanitizeStringArray(base.extraAccountDirs, [])),
     drawerHotkey: typeof src.drawerHotkey === "string"
-      ? src.drawerHotkey.trim().slice(0, 64)
-      : (typeof base.drawerHotkey === "string" ? base.drawerHotkey.trim().slice(0, 64) : DEFAULT_SETTINGS.drawerHotkey),
+      ? cleanShortText(src.drawerHotkey, 64)
+      : (typeof base.drawerHotkey === "string" ? cleanShortText(base.drawerHotkey, 64) : DEFAULT_SETTINGS.drawerHotkey),
     petPrivacyMask: validBool(src.petPrivacyMask, validBool(base.petPrivacyMask, DEFAULT_SETTINGS.petPrivacyMask)),
   };
 
@@ -380,8 +394,8 @@ export function sanitizeSettings(raw, fallback = DEFAULT_SETTINGS, defaultPort =
   }
   if (Object.prototype.hasOwnProperty.call(src, "hotkey") || Object.prototype.hasOwnProperty.call(base, "hotkey")) {
     out.hotkey = typeof src.hotkey === "string"
-      ? src.hotkey.trim().slice(0, 64)
-      : (typeof base.hotkey === "string" ? base.hotkey.trim().slice(0, 64) : "Ctrl+Alt+Q");
+      ? cleanShortText(src.hotkey, 64)
+      : (typeof base.hotkey === "string" ? cleanShortText(base.hotkey, 64) : "Ctrl+Alt+Q");
   }
 
   let repaired = !isPlainObject(raw);
