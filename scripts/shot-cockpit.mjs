@@ -40,6 +40,10 @@ let contractMode = "v2.1";
 let workbenchStaleLeft = 0;
 /** 慢分頁競態檢核用：設了就由它決定 get_omnikit_workbench 的回應（可以卡住不回）。 */
 let workbenchOverride = null;
+/** 測試用：非 null 時 `get_snapshot` 改回它的結果；回 `{ __status: 503 }` 表示讓這次請求失敗。 */
+let snapshotOverride = null;
+/** 測試用：非 null 時 `get_omnikit_doctor` 改回它的結果（可以是 async，用來模擬慢的健檢）。 */
+let doctorOverride = null;
 const shieldEvents = [];
 let lastLaunchedPayload = null;
 let lastDeferredPayload = null;
@@ -320,7 +324,17 @@ const DISPATCH_FIXTURE = {
 };
 
 const SNAPSHOT_SETTINGS = {
-  accounts: [],
+  // cl_a 在 DeskCat 面板有逐視窗資料；codex_main 沒有（只剩採集器的單一數字，且重設時間已過）。
+  accounts: [
+    {
+      id: "claude:cl_a", provider: "claude", name: "cl_a", plan: null, effectiveRemaining: 22, extraWindows: [], status: "ok", error: null,
+      updatedAt: Math.floor(Date.now() / 1000) - 120,
+      primaryWindows: [
+        { label: "5h", remainingPercent: 78, resetAt: Math.floor(Date.now() / 1000) + 3600 },
+        { label: "Wk", remainingPercent: 22, resetAt: Math.floor(Date.now() / 1000) + 4 * 86400 },
+      ],
+    },
+  ],
   picks: [],
   overallScore: 80,
   mood: "working",
@@ -336,7 +350,7 @@ const SNAPSHOT_SETTINGS = {
   },
 };
 
-async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=desktop") {
+async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=desktop", readySelector = ".project-block, .empty-hint") {
   const browser = await browserType.launch();
   const ctx = await browser.newContext({ ...contextOpts, colorScheme: "dark" });
   const page = await ctx.newPage();
@@ -358,10 +372,13 @@ async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=
       const cmd = url.pathname.slice("/api/invoke/".length);
       const payload = route.request().postDataJSON?.() ?? {};
       let body = {};
-      if (cmd === "get_snapshot") body = SNAPSHOT_SETTINGS;
+      if (cmd === "get_snapshot") {
+        body = snapshotOverride ? await snapshotOverride() : SNAPSHOT_SETTINGS;
+        if (body?.__status) return route.fulfill({ status: body.__status, contentType: "text/plain", body: "unavailable" });
+      }
       else if (cmd === "get_omnikit_cockpit" || cmd === "refresh_omnikit_cockpit") {
         body = contractMode === "v2.0" ? COCKPIT_DOWNGRADED_V20 : COCKPIT_V21;
-      } else if (cmd === "get_omnikit_doctor") body = DOCTOR_FIXTURE;
+      } else if (cmd === "get_omnikit_doctor") body = doctorOverride ? await doctorOverride() : DOCTOR_FIXTURE;
       else if (cmd === "get_omnikit_workbench") {
         if (workbenchOverride) body = await workbenchOverride(payload);
         else if (workbenchStaleLeft > 0) {
@@ -435,7 +452,7 @@ async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=
   });
 
   await page.goto(`${ORIGIN}${path}`);
-  await page.waitForSelector(".project-block, .empty-hint", { timeout: 10000 });
+  await page.waitForSelector(readySelector, { timeout: 10000 });
   await page.waitForTimeout(250);
   return { browser, page, errors };
 }
@@ -466,6 +483,26 @@ let failed = false;
   const evidence = await page.locator("body").innerText();
   report.checks.quotaEvidence = ["T3 用量拒絕紀錄", "gemini-4-carbon", "耗盡視窗待確認", "來源 deskcat", "Gemini · 供應商拒絕 · 上次觀測剩餘"].every((s) => evidence.includes(s));
   if (!report.checks.quotaEvidence) failed = true;
+  // 12-02 驗收「額度取值混桶」：Claude／Codex 列要標出視窗；過了重設時間的舊數字不能當現況。
+  const quotaRows = await page.evaluate(() =>
+    [...document.querySelectorAll("li[data-quota-source]")].map((li) => ({
+      instance: li.querySelector(".row-title")?.textContent?.trim(),
+      source: li.dataset.quotaSource,
+      windows: [...li.querySelectorAll("[data-quota-window]")].map((w) => w.dataset.quotaWindow),
+      pending: [...li.querySelectorAll("[data-quota-pending]")].length,
+      hasMeter: !!li.querySelector(".meter"),
+      text: li.textContent.replace(/\s+/g, " ").trim(),
+    })),
+  );
+  const claudeRow = quotaRows.find((r) => r.instance === "cl_a");
+  const codexRow = quotaRows.find((r) => r.instance === "codex_main");
+  report.checks.quotaWindows = {
+    claudeUsesDeskcatWindows: claudeRow?.source === "deskcat" && claudeRow.windows.join(",") === "5h,Wk",
+    claudeHeadlineIsTightestWindow: !!claudeRow && claudeRow.text.includes("週 剩餘 22%") && claudeRow.text.includes("5 小時 · 剩餘 78%"),
+    codexFallsBackUnlabeled: codexRow?.source === "collector" && codexRow.windows.join(",") === "unlabeled",
+    codexPastResetIsPending: codexRow?.pending === 1 && codexRow.hasMeter === false && !/剩餘 \d+%/.test(codexRow.text),
+  };
+  if (Object.values(report.checks.quotaWindows).some((v) => v !== true)) failed = true;
   if (overviewMetrics.overflowX > 0 || overviewMetrics.projectCount !== 3 || overviewMetrics.specCallouts !== 1 || !overviewMetrics.unavailReasonShown) {
     failed = true;
   }
@@ -810,6 +847,160 @@ let failed = false;
     failed = true;
   }
   await browser.close();
+}
+
+// 3. PR #19 審查 R1：額度列靠的面板帳號資料原本只在開頁抓一次。
+//    (a) 開著頁面跨過重設時間後按「刷新快照」，要換成新視窗的數字，不能卡在「待更新」。
+//    (b) 開頁那次 get_snapshot 失敗，按「刷新快照」後要切回逐視窗顯示。
+{
+  contractMode = "v2.1";
+  const nowSec = () => Math.floor(Date.now() / 1000);
+  const claudeWith = (updatedAt, remainingPercent, resetAt) => ({
+    ...SNAPSHOT_SETTINGS,
+    accounts: SNAPSHOT_SETTINGS.accounts.map((a) =>
+      a.id === "claude:cl_a" ? { ...a, updatedAt, primaryWindows: [{ label: "5h", remainingPercent, resetAt }] } : a,
+    ),
+  });
+  const claudeRowOf = (page) =>
+    page.evaluate(() => {
+      const li = [...document.querySelectorAll("li[data-quota-source]")].find((el) => el.querySelector(".row-title")?.textContent?.trim() === "cl_a");
+      return li ? { source: li.dataset.quotaSource, pending: li.querySelectorAll("[data-quota-pending]").length, text: li.textContent.replace(/\s+/g, " ").trim() } : null;
+    });
+  const refreshAndWait = async (page, predicate) => {
+    await page.click("#btn-refresh-cockpit");
+    for (let i = 0; i < 40; i += 1) {
+      const row = await claudeRowOf(page);
+      if (row && predicate(row)) return row;
+      await page.waitForTimeout(100);
+    }
+    return claudeRowOf(page);
+  };
+
+  // (a) 第一次給「2 秒後重設」的舊視窗，之後給重設後的新視窗
+  let calls = 0;
+  let resetAt = 0; // 第一次回應的當下才決定「3 秒後重設」，啟動瀏覽器花多久都不影響
+  snapshotOverride = () => {
+    calls += 1;
+    if (calls === 1) {
+      resetAt = nowSec() + 3;
+      return claudeWith(nowSec() - 30, 40, resetAt);
+    }
+    return claudeWith(nowSec(), 95, nowSec() + 18000);
+  };
+  const a = await openCockpit(chromium, { viewport: { width: 1280, height: 860 } }, "/cockpit.html?host=desktop");
+  const beforeReset = await claudeRowOf(a.page);
+  await a.page.waitForTimeout(Math.max(0, (resetAt + 1) * 1000 - Date.now()) + 200); // 等到確定過了重設時間
+  const afterRefresh = await refreshAndWait(a.page, (row) => row.pending === 0 && row.text.includes("剩餘 95%"));
+  const callsA = calls;
+  await a.browser.close();
+
+  // (b) 開頁那次失敗，之後正常
+  calls = 0;
+  snapshotOverride = () => {
+    calls += 1;
+    return calls === 1 ? { __status: 503 } : SNAPSHOT_SETTINGS;
+  };
+  const b = await openCockpit(chromium, { viewport: { width: 1280, height: 860 } }, "/cockpit.html?host=desktop");
+  const afterFailedLoad = await claudeRowOf(b.page);
+  const afterRecovery = await refreshAndWait(b.page, (row) => row.source === "deskcat");
+  // 503 那一次瀏覽器會記一筆資源載入失敗，那是這個情境刻意造成的；其他錯誤照樣算
+  const unexpectedErrors = [...a.errors, ...b.errors].filter((e) => !/503/.test(e));
+  await b.browser.close();
+
+  // (c) PR #19 審查 R2：開頁那次的 get_snapshot 很慢，比手動刷新的那一次晚回來，不能把新視窗蓋回舊的
+  calls = 0;
+  let releaseSlow;
+  const slowGate = new Promise((r) => (releaseSlow = r));
+  snapshotOverride = async () => {
+    calls += 1;
+    if (calls === 1) {
+      await slowGate;
+      return claudeWith(nowSec() - 300, 12, nowSec() - 60); // 已過重設時間的舊視窗
+    }
+    return claudeWith(nowSec(), 95, nowSec() + 18000);
+  };
+  const c = await openCockpit(chromium, { viewport: { width: 1280, height: 860 } }, "/cockpit.html?host=desktop");
+  const freshFirst = await refreshAndWait(c.page, (row) => row.source === "deskcat" && row.text.includes("剩餘 95%"));
+  releaseSlow();
+  await c.page.waitForTimeout(500);
+  const afterLateOld = await claudeRowOf(c.page);
+  await c.browser.close();
+
+  // (d) 使用者在 Doctor 分頁關掉開關時，剛好有一個輪詢的 get_snapshot 在途（帶著舊設定），回來後不能把開關彈回去
+  let blockNext = false;
+  let releasePoll;
+  const pollGate = new Promise((r) => (releasePoll = r));
+  let blocked = 0;
+  snapshotOverride = async () => {
+    if (blockNext) {
+      blockNext = false;
+      blocked += 1;
+      await pollGate;
+    }
+    return SNAPSHOT_SETTINGS; // showPet: true
+  };
+  const d = await openCockpit(chromium, { viewport: { width: 1280, height: 860 } }, "/cockpit.html?host=desktop");
+  await d.page.click('.ctab[data-tab="doctor"]');
+  await d.page.waitForSelector("#chk-deskcat-pet", { timeout: 10000 });
+  await d.page.waitForTimeout(300);
+  const checkedAtStart = await d.page.locator("#chk-deskcat-pet").isChecked();
+  blockNext = true;
+  await d.page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  for (let i = 0; i < 30 && blocked === 0; i += 1) await d.page.waitForTimeout(100);
+  await d.page.click("#chk-deskcat-pet");
+  await d.page.waitForTimeout(300);
+  const checkedAfterUser = await d.page.locator("#chk-deskcat-pet").isChecked();
+  releasePoll();
+  await d.page.waitForTimeout(500);
+  const checkedAfterLatePoll = await d.page.locator("#chk-deskcat-pet").isChecked();
+  unexpectedErrors.push(...[...c.errors, ...d.errors].filter((e) => !/503/.test(e)));
+  await d.browser.close();
+  snapshotOverride = null;
+
+  // (e) PR #19 審查 R3：直接開在 Doctor 分頁，健檢指令很慢；使用者在它回來之前把開關關掉，
+  //     健檢回來後不能用開頁時那份舊設定把開關彈回去。
+  let releaseDoctor;
+  const doctorGate = new Promise((r) => (releaseDoctor = r));
+  let snapshotCallsE = 0;
+  snapshotOverride = () => {
+    snapshotCallsE += 1;
+    return SNAPSHOT_SETTINGS; // showPet: true
+  };
+  doctorOverride = async () => {
+    await doctorGate;
+    return DOCTOR_FIXTURE;
+  };
+  const e = await openCockpit(chromium, { viewport: { width: 1280, height: 860 } }, "/cockpit.html?host=desktop&tab=doctor", "#chk-deskcat-pet");
+  const snapshotCallsOnOpen = snapshotCallsE;
+  const eCheckedAtStart = await e.page.locator("#chk-deskcat-pet").isChecked();
+  await e.page.click("#chk-deskcat-pet");
+  await e.page.waitForTimeout(300);
+  const eCheckedAfterUser = await e.page.locator("#chk-deskcat-pet").isChecked();
+  releaseDoctor();
+  await e.page.waitForSelector("#btn-rerun-doctor", { timeout: 10000 });
+  await e.page.waitForTimeout(300);
+  const eCheckedAfterDoctor = await e.page.locator("#chk-deskcat-pet").isChecked();
+  unexpectedErrors.push(...e.errors.filter((x) => !/503/.test(x)));
+  await e.browser.close();
+  snapshotOverride = null;
+  doctorOverride = null;
+
+  report.checks.deskSnapshotRefresh = {
+    startsOnOldWindow: beforeReset?.source === "deskcat" && beforeReset.text.includes("剩餘 40%"),
+    refreshAfterResetShowsNewWindow: afterRefresh?.source === "deskcat" && afterRefresh.pending === 0 && afterRefresh.text.includes("剩餘 95%"),
+    refreshRefetchesSnapshot: callsA >= 2,
+    failedFirstLoadFallsBackToCollector: afterFailedLoad?.source === "collector",
+    refreshRecoversDeskcatWindows: afterRecovery?.source === "deskcat",
+    lateOldSnapshotDoesNotRevert: freshFirst?.pending === 0 && afterLateOld?.pending === 0 && !!afterLateOld?.text.includes("剩餘 95%"),
+    pollWasInFlightDuringToggle: blocked === 1 && checkedAtStart === true && checkedAfterUser === false,
+    lateSnapshotKeepsUserToggle: checkedAfterLatePoll === false,
+    slowDoctorScenarioHolds: eCheckedAtStart === true && eCheckedAfterUser === false,
+    slowDoctorKeepsUserToggle: eCheckedAfterDoctor === false,
+    doctorTabOpenFetchesSnapshotOnce: snapshotCallsOnOpen === 1,
+    noUnexpectedErrors: unexpectedErrors.length === 0,
+  };
+  if (unexpectedErrors.length) report.checks.deskSnapshotRefreshErrors = unexpectedErrors;
+  if (Object.values(report.checks.deskSnapshotRefresh).some((v) => v !== true)) failed = true;
 }
 
 console.log(JSON.stringify(report, null, 2));

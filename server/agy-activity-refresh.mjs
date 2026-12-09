@@ -12,7 +12,8 @@
 // - Exponential backoff on error/rate-limit, immediate batch circuit-break on 429/cooldown,
 //   and 429 backoff enforced across scheduled, manual smart refresh, and single manual probes.
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { commitTmpSync } from "./atomic-write.mjs";
 import { dirname } from "node:path";
 
 export const DEFAULT_AGY_ACTIVE_REFRESH_SECS = 180;
@@ -133,7 +134,7 @@ export class AgyActivityRefresher {
       mkdirSync(dirname(this.statePath), { recursive: true });
       const tmp = `${this.statePath}.${process.pid}.tmp`;
       writeFileSync(tmp, JSON.stringify({ version: 1, accounts }, null, 2), "utf8");
-      renameSync(tmp, this.statePath);
+      commitTmpSync(tmp, this.statePath);
     } catch (err) {
       this.log(`agy activity state save failed: ${err?.message || err}`);
     }

@@ -121,18 +121,15 @@ const WORKBENCH_FIXTURE = {
 const DOCTOR_FIXTURE = { ok: true, error: null, counts: { ok: 92, warn: 6, fail: 0, unknown: 0 }, rows: [], startup_budget: [], self_evolution: [], rules_rows: [] };
 
 // OmniKit 腳本在隔離家目錄不存在；這幾支指令改回假資料，量的是前端渲染成本而不是 Python 啟動時間。
-async function mockOmniKitCommands(page) {
-  await page.route("**/api/invoke/*", async (route) => {
-    const cmd = new URL(route.request().url()).pathname.split("/").pop();
-    const body =
-      cmd === "get_omnikit_dispatch_stats" ? DISPATCH_FIXTURE
-      : cmd === "get_omnikit_workbench" ? WORKBENCH_FIXTURE
-      : cmd === "get_omnikit_doctor" ? DOCTOR_FIXTURE
-      : cmd === "search_omnikit_mem" ? { ok: true, hot: "", items: [] }
-      : null;
-    if (!body) return route.continue();
-    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
-  });
+/** OmniKit 慢指令的假資料，在計數代理那一層回（隔離實例不會去跑 uv）。 */
+function mockOmniKitCommand(method, path) {
+  if (method !== "POST" || !path.startsWith("/api/invoke/")) return null;
+  const cmd = path.split("/").pop();
+  return cmd === "get_omnikit_dispatch_stats" ? DISPATCH_FIXTURE
+    : cmd === "get_omnikit_workbench" ? WORKBENCH_FIXTURE
+    : cmd === "get_omnikit_doctor" ? DOCTOR_FIXTURE
+    : cmd === "search_omnikit_mem" ? { ok: true, hot: "", items: [] }
+    : null;
 }
 
 // ------------------------------------------------------------------ 量測
@@ -187,7 +184,6 @@ async function measurePage(browser, ctxOpts, app, pg, errors) {
     const page = await ctx.newPage();
     page.on("pageerror", (e) => errors.push(`${pg.key} pageerror: ${e.message}`));
     page.on("console", (m) => m.type() === "error" && errors.push(`${pg.key} console: ${m.text()}`));
-    await mockOmniKitCommands(page);
     app.proxy.drain();
     await page.goto(`${app.proxy.origin}${pg.path}`, { waitUntil: "load" });
     const tCold = await timings(page, pg.ready);
@@ -218,7 +214,6 @@ async function measureTabs(browser, ctxOpts, app, errors) {
   const ctx = await browser.newContext(ctxOpts);
   const page = await ctx.newPage();
   page.on("pageerror", (e) => errors.push(`tabs pageerror: ${e.message}`));
-  await mockOmniKitCommands(page);
   await page.goto(`${app.proxy.origin}/cockpit.html`, { waitUntil: "load" });
   await page.waitForFunction(PAGES[1].ready, null, { timeout: 20_000 });
   const targets = [
@@ -303,12 +298,17 @@ async function measureRefreshLag() {
     await invoke(app.origin, "get_snapshot");
     await new Promise((r) => setTimeout(r, 500));
     const lats = [];
+    const staticLats = [];
     let stop = false;
     const probe = (async () => {
       while (!stop) {
         const t0 = performance.now();
         await invoke(app.origin, "get_settings").catch(() => 0);
         lats.push(performance.now() - t0);
+        // 靜態檔（會壓縮、走檔案快取）也要在刷新期間照常回應：這條路徑不能依賴被掃描佔滿的執行緒池。
+        const t1 = performance.now();
+        await fetch(`${app.origin}/panel.html`).then((r) => r.arrayBuffer()).catch(() => 0);
+        staticLats.push(performance.now() - t1);
         await new Promise((r) => setTimeout(r, 15));
       }
     })();
@@ -324,10 +324,12 @@ async function measureRefreshLag() {
     stop = true;
     await probe;
     lats.sort((a, b) => a - b);
+    staticLats.sort((a, b) => a - b);
     return {
       refreshMs: Math.round(median(refreshMs)),
       apiP50Ms: Math.round(lats[Math.floor(lats.length / 2)]),
       apiMaxLagMs: Math.round(lats[lats.length - 1]),
+      staticMaxLagMs: Math.round(staticLats[staticLats.length - 1]),
       probes: lats.length,
       refreshStatus,
       treeDirs: TREE.projects + TREE.projects * TREE.sessions * 2,
@@ -362,7 +364,7 @@ async function measureServerForGate() {
   let best = await measureRefreshLag();
   if (update || !existsSync(BASELINE)) return best;
   const base = JSON.parse(readFileSync(BASELINE, "utf8")).metrics ?? {};
-  const over = (m) => ["refreshMs", "apiMaxLagMs"].some((k) => base[`server.${k}`] != null && m[k] > limitFor(`server.${k}`, base[`server.${k}`]));
+  const over = (m) => ["refreshMs", "apiMaxLagMs", "staticMaxLagMs"].some((k) => base[`server.${k}`] != null && m[k] > limitFor(`server.${k}`, base[`server.${k}`]));
   let attempts = 1;
   while (over(best) && attempts < 3) {
     const again = await measureRefreshLag();
@@ -379,7 +381,7 @@ async function main() {
     return;
   }
   if (server.refreshStatus !== 200) throw new Error(`refresh_now 回 HTTP ${server.refreshStatus}`);
-  const app = await startIsolatedApp({ snapshot: fixtureSnapshot(), withProxy: true, label: "perf-gate" });
+  const app = await startIsolatedApp({ snapshot: fixtureSnapshot(), withProxy: true, proxyIntercept: mockOmniKitCommand, label: "perf-gate" });
   const result = { measuredAt: new Date().toISOString(), commit: "", node: process.version, runs: RUNS, server, viewports: {} };
   try {
     result.commit = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim();

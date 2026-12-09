@@ -677,6 +677,46 @@ test("hundreds of refused failed runs are each rung once, never again", async ()
   }
 });
 
+// 這台機器的防毒會在狀態檔剛寫完時短暫鎖住它，rename 回 EPERM；以前一次就讓整輪掃描中斷（上面那項測試偶發只送出 99～236 筆）。
+test("a state file briefly locked by antivirus (EPERM on rename) does not abort the scan", async () => {
+  const dir = setup({ executors: ["codex"] });
+  const rename = fs.renameSync;
+  try {
+    let now = T0;
+    const threads = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`th-${i}`, failed(`run:th-${i}:1`)]));
+    let posts = 0;
+    const fetchImpl = async () => {
+      posts += 1;
+      now += 1;
+      return { ok: false, status: 503, text: async () => "" };
+    };
+    let calls = 0;
+    let locked = 0;
+    const lockedPaths = new Set();
+    fs.renameSync = (from, to) => {
+      calls += 1;
+      // 每 3 次改名就有一次先被鎖住；同一個暫存檔重試時放行
+      if (calls % 3 === 0 && !lockedPaths.has(from)) {
+        lockedPaths.add(from);
+        locked += 1;
+        throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });
+      }
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+    const r = await createAutoRelayMonitor({ configDir: dir, home: dir, t3Runner: runner(threads), fetchImpl, nowFn: () => now }).scanOnce();
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+    assert.ok(locked >= 10, `模擬的鎖定要真的發生（${locked} 次）`);
+    assert.doesNotMatch(String(r.error), /EPERM/);
+    assert.equal(posts, 40);
+  } finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a fresh read that renames the thread to a review, or a snooze before hand-off, stops the relay", async () => {
   const dir = setup();
   try {

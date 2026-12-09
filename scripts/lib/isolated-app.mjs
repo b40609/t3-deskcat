@@ -48,13 +48,21 @@ async function waitHttp(url, timeoutMs = 30_000) {
  * 計數代理：把瀏覽器請求原樣轉給隔離 server（改寫 Host／Origin／Referer 的埠，讓 server 的同源檢查照常運作），
  * 並記錄每個回應的狀態與實際上線位元組（不解壓）。
  */
-async function startCountingProxy(targetPort) {
+async function startCountingProxy(targetPort, intercept) {
   const port = await pickPort(19800);
   const log = [];
   const swap = (v) => (typeof v === "string" ? v.split(`127.0.0.1:${port}`).join(`127.0.0.1:${targetPort}`) : v);
   const srv = createHttpServer((req, res) => {
     const headers = { ...req.headers };
     for (const k of ["host", "origin", "referer"]) if (headers[k]) headers[k] = swap(headers[k]);
+    // 假資料在代理這一層回（不計入請求紀錄）：瀏覽器端不用 route 攔截，HTTP 快取才會照真實情況運作。
+    const mocked = intercept?.(req.method, (req.url || "/").split("?")[0]);
+    if (mocked != null) {
+      req.resume();
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(mocked));
+      return;
+    }
     const entry = { method: req.method, path: (req.url || "/").split("?")[0], status: 0, bytes: 0, encoding: "", cacheControl: "", at: Date.now() };
     const up = httpRequest({ host: "127.0.0.1", port: targetPort, method: req.method, path: req.url, headers }, (ur) => {
       entry.status = ur.statusCode || 0;
@@ -92,6 +100,7 @@ async function startCountingProxy(targetPort) {
 
 /**
  * @param {{ snapshot?: object, settings?: object, withProxy?: boolean, label?: string, serverRef?: string,
+ *   proxyIntercept?: (method: string, path: string) => unknown,
  *   setup?: (ctx: { home: string, stateDir: string }) => void | Promise<void> }} opts
  */
 export async function startIsolatedApp(opts = {}) {
@@ -198,6 +207,6 @@ export async function startIsolatedApp(opts = {}) {
     await stop({ keep: true });
     throw new Error(`隔離 server 沒有在 ${origin} 起來，log：${join(ROOT, "server.log")}`);
   }
-  if (opts.withProxy) proxy = await startCountingProxy(port);
+  if (opts.withProxy) proxy = await startCountingProxy(port, opts.proxyIntercept);
   return { root: ROOT, app: APP, home: HOME, stateDir: STATE_DIR, snapshotPath: SNAP_PATH, port, origin, proxy, pid: server.pid, stop };
 }

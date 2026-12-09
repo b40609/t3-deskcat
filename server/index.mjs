@@ -28,7 +28,8 @@ import {
   profileHomeForAccount,
 } from "./antigravity-cli.mjs";
 import { credStamp, discoverAccounts, recentActivityTs, t3DisabledInstanceIds } from "./discovery.mjs";
-import { decodeInvokeCommand, validateInvokeRequest, wrapSafeRequestHandler } from "./http-guard.mjs";
+import { decodeInvokeCommand, parseInvokeBody, validateInvokeRequest, wrapSafeRequestHandler } from "./http-guard.mjs";
+import { createStaticCache, IMMUTABLE_CACHE, sendBody } from "./http-send.mjs";
 import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
 import { applySettingsPatch, DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
 import { DEFAULT_RETRY_DELAYS_MS, isTransientFsError, withFileLock, writeFileAtomic, writeFileAtomicSync } from "./atomic-write.mjs";
@@ -1649,15 +1650,26 @@ function legacyMobileView(snap) {
   };
 }
 
-function send(res, status, contentType, body) {
-  const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
-  res.writeHead(status, {
-    "Content-Type": contentType,
-    "Content-Length": buf.length,
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
+/** 每個回應對應的請求：`send()` 要看 Accept-Encoding／If-None-Match，但呼叫點只拿得到 res。 */
+const requestOf = new WeakMap();
+const staticCache = createStaticCache();
+
+function send(res, status, contentType, body, opts) {
+  return sendBody(requestOf.get(res), res, status, contentType, body, opts);
+}
+
+/** 送 dist 裡的檔案：HTML 每次向 server 確認（ETag／304），雜湊檔名的 assets 永久快取。 */
+function sendStaticFile(res, full, { immutable = false } = {}) {
+  const contentType = MIME[extname(full)] ?? "application/octet-stream";
+  const entry = staticCache.get(full, contentType);
+  if (!entry) return send(res, 404, "text/plain", "not found");
+  // 檔案在，但被鎖住讀不到、手上也沒有上一份：請用戶端稍後再試，不要回 500 或假的 404
+  if (entry.unavailable) return send(res, 503, "text/plain; charset=utf-8", "temporarily unavailable, retry shortly");
+  return send(res, 200, contentType, entry.buf, {
+    cacheControl: immutable ? IMMUTABLE_CACHE : "no-cache",
+    etag: entry.etag,
+    encoded: entry.encoded,
   });
-  res.end(buf);
 }
 
 function readBody(req) {
@@ -2144,6 +2156,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
 }
 
 async function handleRequest(req, res) {
+  requestOf.set(res, req);
   const peer = req.socket?.remoteAddress ?? "";
   if (!isLoopbackIp(peer) && !isTailscaleIp(peer)) {
     return send(res, 403, "text/plain", "forbidden");
@@ -2186,12 +2199,9 @@ async function handleRequest(req, res) {
     } catch (err) {
       return send(res, err.code === 413 ? 413 : 400, "text/plain", err.message);
     }
-    let args = {};
-    try {
-      args = raw.trim() ? JSON.parse(raw) : {};
-    } catch {
-      args = {};
-    }
+    const body = parseInvokeBody(raw);
+    if (!body.ok) return send(res, body.status, "text/plain; charset=utf-8", body.error);
+    const args = body.args;
     try {
       const out = await handleInvoke(cmd, args, { isLoopback: isLoopbackIp(peer), headers: req.headers });
       return send(res, 200, "application/json; charset=utf-8", JSON.stringify(out));
@@ -2234,8 +2244,8 @@ async function handleRequest(req, res) {
         ? `frame-ancestors 'self' ${cockpitOrigins}`
         : "frame-ancestors 'self'");
     const panelFile = join(DIST_DIR, "panel.html");
-    if (existsSync(panelFile)) return send(res, 200, "text/html; charset=utf-8", readFileSync(panelFile));
-    if (existsSync(FALLBACK_MOBILE_HTML)) return send(res, 200, "text/html; charset=utf-8", readFileSync(FALLBACK_MOBILE_HTML));
+    if (existsSync(panelFile)) return sendStaticFile(res, panelFile);
+    if (existsSync(FALLBACK_MOBILE_HTML)) return sendStaticFile(res, FALLBACK_MOBILE_HTML);
     return send(res, 503, "text/plain; charset=utf-8", "Run `npm run build` first.");
   }
 
@@ -2244,7 +2254,7 @@ async function handleRequest(req, res) {
     if (rel.includes("..")) return send(res, 404, "text/plain", "not found");
     const full = resolve(DIST_DIR, rel);
     if (!full.startsWith(DIST_DIR) || !existsSync(full)) return send(res, 404, "text/plain", "not found");
-    return send(res, 200, MIME[extname(full)] ?? "application/octet-stream", readFileSync(full));
+    return sendStaticFile(res, full, { immutable: pathname.startsWith("/assets/") });
   }
 
   return send(res, 404, "text/plain", "not found");
