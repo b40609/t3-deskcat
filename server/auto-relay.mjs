@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { commitTmpSync } from "./atomic-write.mjs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -326,7 +327,7 @@ function writeJsonAtomic(filePath, data) {
   mkdirSync(join(filePath, ".."), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
-  renameSync(tmp, filePath);
+  commitTmpSync(tmp, filePath);
 }
 
 export function discoverProjects(config, home = homedir()) {

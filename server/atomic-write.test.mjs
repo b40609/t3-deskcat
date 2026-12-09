@@ -8,7 +8,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import fc from "fast-check";
+
 import {
+  commitTmpSync,
   DEFAULT_RETRY_DELAYS_MS,
   isTransientFsError,
   uniqueTmpPath,
@@ -314,4 +317,59 @@ test("index.mjs persists settings through cross-process lock + read-merge-write 
     assert.ok(c > 0, `${cmd} wired`);
     assert.match(src.slice(c, c + 1600), /updateSettingsAtomically\(/, `${cmd} runs serialized read-merge-write`);
   }
+});
+
+// 自動接力掃描曾因防毒掃描讓一次 rename 回 EPERM 而整輪中斷（auto-relay-hardening 的 260 筆測試偶發只送出 99～236 筆）。
+// 自己寫暫存檔再改名的六處（auto-relay、dispositions、usage、agy-activity-refresh、agy-observation、antigravity-cli）
+// 現在都走 commitTmpSync。
+test("屬性：commitTmpSync 在重試額度內的暫時鎖定一定成功；超過額度或非暫時錯誤就丟出，舊檔原封不動、暫存檔不留", () => {
+  const delays = [1, 2, 3];
+  const transient = fc.constantFrom("EPERM", "EBUSY", "EACCES", "EAGAIN");
+  const fatal = fc.constantFrom("ENOSPC", "EROFS", "EINVAL");
+  fc.assert(
+    fc.property(fc.array(transient, { maxLength: 6 }), fc.option(fatal, { nil: null }), (locks, fatalCode) => {
+      const box = sandbox();
+      try {
+        const tmp = `${box.file}.test.tmp`;
+        writeFileSync(tmp, '{"v":"new"}');
+        // 先依序丟 locks 裡的暫時錯誤；之後若有 fatalCode 就丟它，否則真的改名
+        const errors = fatalCode ? [...locks, fatalCode] : [...locks];
+        let calls = 0;
+        const slept = [];
+        const rename = (a, b) => {
+          calls += 1;
+          const code = errors[calls - 1];
+          if (code) throw Object.assign(new Error(`${code}: simulated`), { code });
+          return realFs.renameSync(a, b);
+        };
+        const budget = delays.length + 1; // 最多嘗試幾次
+        const fatalReached = fatalCode != null && locks.length < budget;
+        const shouldSucceed = !fatalReached && locks.length < budget;
+        let thrown = null;
+        let result = null;
+        try {
+          result = commitTmpSync(tmp, box.file, { delays, rename, sleep: (ms) => slept.push(ms) });
+        } catch (err) {
+          thrown = err;
+        }
+        if (shouldSucceed) {
+          assert.equal(thrown, null);
+          assert.equal(result.attempts, locks.length + 1);
+          assert.equal(readFileSync(box.file, "utf8"), '{"v":"new"}');
+        } else {
+          assert.ok(thrown, "應該丟出錯誤");
+          const expectedAttempts = fatalReached ? locks.length + 1 : budget;
+          assert.equal(thrown.attempts, expectedAttempts);
+          assert.equal(thrown.code, fatalReached ? fatalCode : locks[budget - 1]);
+          assert.equal(readFileSync(box.file, "utf8"), '{"v":"old"}');
+        }
+        // 每次重試前都照額度等，而且不會多等
+        assert.deepEqual(slept, delays.slice(0, Math.min(locks.length, delays.length)));
+        assert.deepEqual(strays(box.dir), []);
+      } finally {
+        box.cleanup();
+      }
+    }),
+    { numRuns: 150 },
+  );
 });

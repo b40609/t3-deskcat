@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { commitTmpSync } from "./atomic-write.mjs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { AG_MAX_CACHE_AGE_SECS, parseT3UsageWindows } from "./providers.mjs";
@@ -66,7 +67,7 @@ export function saveOfficialAntigravityObservation(configDir, quota) {
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temporary, JSON.stringify({ usageLimits: { checkedAt, windows } }), { mode: 0o600, flag: "wx" });
-    renameSync(temporary, path);
+    commitTmpSync(temporary, path);
   } finally {
     rmSync(temporary, { force: true });
   }

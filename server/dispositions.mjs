@@ -11,7 +11,8 @@
 // 4. 只能處置「當下快照 attention_queue 裡真的存在」的項目，不能寫任意鍵。
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { commitTmpSync } from "./atomic-write.mjs";
 import { dirname } from "node:path";
 
 export const ACTION_TOKEN_HEADER = "x-deskcat-action-token";
@@ -47,7 +48,7 @@ function writeJsonAtomic(path, obj) {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(obj, null, 2), "utf8");
-  renameSync(tmp, path);
+  commitTmpSync(tmp, path);
 }
 
 export function dispositionKey(kind, projectId, threadId) {
