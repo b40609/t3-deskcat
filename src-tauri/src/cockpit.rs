@@ -326,6 +326,41 @@ fn sanitize_branch(raw: &str, fallback_id: &str) -> String {
     format!("feat/{}", if slug.is_empty() { "task" } else { &slug })
 }
 
+/// 行程跑完後的判讀結果。非 0 結束碼時 `value` 仍帶回可解析的 stdout：
+/// `doctor.py` 有任一 FAIL 就 exit 1，但 stdout 是完整的檢查列，丟掉它 Doctor 分頁就整頁失敗。
+struct ProcOutput {
+    exit_error: Option<String>,
+    exit_code: Option<i32>,
+    value: Value,
+}
+
+fn interpret_process_output(success: bool, code: Option<i32>, stdout: &str, stderr: &str) -> ProcOutput {
+    let trimmed = stdout.trim();
+    let exit_error = if success {
+        None
+    } else {
+        let tail = stderr
+            .trim()
+            .lines()
+            .last()
+            .or_else(|| trimmed.lines().last())
+            .unwrap_or("command failed");
+        let short: String = tail.chars().take(240).collect();
+        Some(format!("exit {}: {short}", code.unwrap_or(-1)))
+    };
+    let value = if trimmed.is_empty() {
+        Value::Null
+    } else {
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) => v,
+            // 失敗時的非 JSON 輸出不當成資料，錯誤訊息已在 exit_error。
+            Err(_) if success => Value::String(trimmed.to_string()),
+            Err(_) => Value::Null,
+        }
+    };
+    ProcOutput { exit_error, exit_code: code, value }
+}
+
 async fn run_process_json(
     bin: &Path,
     args: &[String],
@@ -334,6 +369,21 @@ async fn run_process_json(
     stdin_text: Option<&str>,
     timeout: Duration,
 ) -> Result<Value, String> {
+    let out = run_process_output(bin, args, cwd, envs, stdin_text, timeout).await?;
+    match out.exit_error {
+        Some(e) => Err(e),
+        None => Ok(out.value),
+    }
+}
+
+async fn run_process_output(
+    bin: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    envs: &[(String, String)],
+    stdin_text: Option<&str>,
+    timeout: Duration,
+) -> Result<ProcOutput, String> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)
         .stdin(if stdin_text.is_some() {
@@ -364,23 +414,66 @@ async fn run_process_json(
         Ok(Err(e)) => return Err(e.to_string()),
         Ok(Ok(o)) => o,
     };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() {
-        let tail = stderr
-            .trim()
-            .lines()
-            .last()
-            .or_else(|| stdout.trim().lines().last())
-            .unwrap_or("command failed");
-        let short: String = tail.chars().take(240).collect();
-        return Err(format!("exit {}: {short}", out.status.code().unwrap_or(-1)));
+    Ok(interpret_process_output(
+        out.status.success(),
+        out.status.code(),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    ))
+}
+
+fn doctor_failure(error: String) -> Value {
+    json!({
+        "ok": false,
+        "error": error,
+        "counts": { "ok": 0, "warn": 0, "fail": 0, "unknown": 0 },
+        "rows": [],
+        "startup_budget": [],
+        "self_evolution": [],
+        "rules_rows": []
+    })
+}
+
+/// 把 `doctor.py --json` 的輸出整理成 Doctor 分頁要的資料；`ok` 只代表「沒有 FAIL」。
+/// doctor.py 用結束碼 1 表示「有檢查列是 FAIL」：只有「結束碼 1 而且真的有 FAIL 列」才把非 0 當成檢查結果，
+/// 其他非 0（當掉、被中斷、exit 1 卻沒有 FAIL 列）一律是執行失敗，不能顯示成健檢通過。
+fn doctor_view(out: ProcOutput) -> Value {
+    let ProcOutput { exit_error, exit_code, value } = out;
+    let Value::Array(rows) = value else {
+        return doctor_failure(exit_error.unwrap_or_else(|| "doctor.py 執行失敗".into()));
+    };
+    let (mut ok_c, mut warn_c, mut fail_c, mut unk_c) = (0usize, 0usize, 0usize, 0usize);
+    let mut startup_budget = Vec::new();
+    let mut self_evolution = Vec::new();
+    let mut rules_rows = Vec::new();
+    for r in &rows {
+        match r.get("status").and_then(Value::as_str) {
+            Some("ok") => ok_c += 1,
+            Some("warn") => warn_c += 1,
+            Some("fail") => fail_c += 1,
+            _ => unk_c += 1,
+        }
+        match r.get("area").and_then(Value::as_str) {
+            Some("開局預算審計") => startup_budget.push(r.clone()),
+            Some("自我迭代") => self_evolution.push(r.clone()),
+            Some("規則" | "專案規則" | "記憶核心") => rules_rows.push(r.clone()),
+            _ => {}
+        }
     }
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Ok(Value::Null);
+    if let Some(err) = exit_error {
+        if exit_code != Some(1) || fail_c == 0 {
+            return doctor_failure(err);
+        }
     }
-    Ok(serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(trimmed.to_string())))
+    json!({
+        "ok": fail_c == 0,
+        "error": Value::Null,
+        "counts": { "ok": ok_c, "warn": warn_c, "fail": fail_c, "unknown": unk_c },
+        "rows": rows,
+        "startup_budget": startup_budget,
+        "self_evolution": self_evolution,
+        "rules_rows": rules_rows
+    })
 }
 
 #[derive(Clone)]
@@ -405,8 +498,11 @@ impl TimedCache {
     }
 
     fn make_slot(val: Value) -> CacheSlot {
+        // 「跑成功」才用正向效期。Doctor 有 FAIL 時 ok 是 false，但檢查列是完整結果（error 為 null），
+        // 不能當成失敗每 5 秒重跑一次十幾秒的健檢。
         let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        let ttl = if ok { POSITIVE_CACHE_TTL } else { NEGATIVE_CACHE_TTL };
+        let ran = ok || (val.get("error").is_some_and(Value::is_null) && val.get("rows").is_some_and(Value::is_array));
+        let ttl = if ran { POSITIVE_CACHE_TTL } else { NEGATIVE_CACHE_TTL };
         CacheSlot {
             expires_at: Instant::now() + ttl,
             value: val,
@@ -473,15 +569,7 @@ pub async fn get_doctor(force: bool) -> Value {
     }
 
     let out = match find_omnikit_root() {
-        None => json!({
-            "ok": false,
-            "error": "找不到 OmniKit 倉庫目錄",
-            "counts": { "ok": 0, "warn": 0, "fail": 0, "unknown": 0 },
-            "rows": [],
-            "startup_budget": [],
-            "self_evolution": [],
-            "rules_rows": []
-        }),
+        None => doctor_failure("找不到 OmniKit 倉庫目錄".into()),
         Some(root) => {
             let script = root.join("engine").join("scripts").join("doctor.py");
             let args = vec![
@@ -490,48 +578,9 @@ pub async fn get_doctor(force: bool) -> Value {
                 "--no-lists".into(),
                 "--json".into(),
             ];
-            match run_process_json(Path::new("uv"), &args, Some(&root), &[], None, Duration::from_secs(25)).await {
-                Ok(Value::Array(rows)) => {
-                    let (mut ok_c, mut warn_c, mut fail_c, mut unk_c) = (0usize, 0usize, 0usize, 0usize);
-                    let mut startup_budget = Vec::new();
-                    let mut self_evolution = Vec::new();
-                    let mut rules_rows = Vec::new();
-                    for r in &rows {
-                        match r.get("status").and_then(Value::as_str) {
-                            Some("ok") => ok_c += 1,
-                            Some("warn") => warn_c += 1,
-                            Some("fail") => fail_c += 1,
-                            _ => unk_c += 1,
-                        }
-                        match r.get("area").and_then(Value::as_str) {
-                            Some("開局預算審計") => startup_budget.push(r.clone()),
-                            Some("自我迭代") => self_evolution.push(r.clone()),
-                            Some("規則" | "專案規則" | "記憶核心") => rules_rows.push(r.clone()),
-                            _ => {}
-                        }
-                    }
-                    json!({
-                        "ok": fail_c == 0,
-                        "error": Value::Null,
-                        "counts": { "ok": ok_c, "warn": warn_c, "fail": fail_c, "unknown": unk_c },
-                        "rows": rows,
-                        "startup_budget": startup_budget,
-                        "self_evolution": self_evolution,
-                        "rules_rows": rules_rows
-                    })
-                }
-                res => {
-                    let err = res.err().unwrap_or_else(|| "doctor.py 執行失敗".into());
-                    json!({
-                        "ok": false,
-                        "error": err,
-                        "counts": { "ok": 0, "warn": 0, "fail": 0, "unknown": 0 },
-                        "rows": [],
-                        "startup_budget": [],
-                        "self_evolution": [],
-                        "rules_rows": []
-                    })
-                }
+            match run_process_output(Path::new("uv"), &args, Some(&root), &[], None, Duration::from_secs(25)).await {
+                Ok(out) => doctor_view(out),
+                Err(e) => doctor_failure(e),
             }
         }
     };
@@ -1138,5 +1187,89 @@ mod tests {
         assert_eq!(cache.mem_entries.len(), MEM_CACHE_MAX_ENTRIES);
         assert!(cache.get_mem("OmniKit\0q-0").is_none());
         assert!(cache.get_mem(&format!("OmniKit\0q-{}", MEM_CACHE_MAX_ENTRIES + 4)).is_some());
+    }
+
+    // 2026-12-09 正式環境實測：doctor.py 113 列、1 列 FAIL、exit 1，Doctor 分頁只顯示「exit 1: ]」。
+    #[test]
+    fn doctor_rows_are_shown_even_when_doctor_exits_nonzero() {
+        let stdout = r#"[
+  {"area": "規則", "name": "baseline", "status": "ok"},
+  {"area": "開局預算審計", "name": "budget", "status": "warn"},
+  {"area": "自我迭代", "name": "loop", "status": "fail"},
+  {"area": "其他", "name": "mystery"}
+]"#;
+        let view = doctor_view(interpret_process_output(false, Some(1), stdout, ""));
+        assert_eq!(view["ok"], false);
+        assert!(view["error"].is_null());
+        assert_eq!(view["rows"].as_array().unwrap().len(), 4);
+        assert_eq!(view["counts"], json!({ "ok": 1, "warn": 1, "fail": 1, "unknown": 1 }));
+        assert_eq!(view["rules_rows"].as_array().unwrap().len(), 1);
+        assert_eq!(view["startup_budget"].as_array().unwrap().len(), 1);
+        assert_eq!(view["self_evolution"].as_array().unwrap().len(), 1);
+
+        // 有 FAIL 的完整結果是「跑成功」：用正向效期，不能每 5 秒重跑一次健檢。
+        let slot = TimedCache::make_slot(view);
+        assert!(slot.expires_at > Instant::now() + NEGATIVE_CACHE_TTL + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn doctor_without_rows_reports_the_exit_error_and_uses_the_short_ttl() {
+        let crashed = doctor_view(interpret_process_output(false, Some(2), "", "Traceback\nValueError: boom"));
+        assert_eq!(crashed["ok"], false);
+        assert_eq!(crashed["error"], "exit 2: ValueError: boom");
+        assert!(crashed["rows"].as_array().unwrap().is_empty());
+        let slot = TimedCache::make_slot(crashed);
+        assert!(slot.expires_at <= Instant::now() + NEGATIVE_CACHE_TTL);
+
+        // 結束碼 0 但輸出不是陣列：不是檢查結果，照舊回報失敗。
+        let odd = doctor_view(interpret_process_output(true, Some(0), "{\"note\": 1}", ""));
+        assert_eq!(odd["error"], "doctor.py 執行失敗");
+    }
+
+    // PR #18 審查 R1：非 0 結束但沒有 FAIL 列（當掉時剛好印出 [] 或只有 ok 列）不能顯示成健檢通過。
+    #[test]
+    fn doctor_only_trusts_exit_1_with_a_fail_row() {
+        let ok_row = r#"{"area": "規則", "name": "a", "status": "ok"}"#;
+        let fail_row = r#"{"area": "規則", "name": "b", "status": "fail"}"#;
+        let cases: [(Option<i32>, String, bool); 7] = [
+            (Some(2), "[]".into(), false),
+            (Some(2), format!("[{ok_row}]"), false),
+            (Some(2), format!("[{ok_row}, {fail_row}]"), false),
+            (Some(1), "[]".into(), false),
+            (Some(1), format!("[{ok_row}]"), false),
+            (Some(1), format!("[{ok_row}, {fail_row}]"), true),
+            (None, format!("[{fail_row}]"), false),
+        ];
+        for (code, stdout, shown) in cases {
+            let view = doctor_view(interpret_process_output(false, code, &stdout, "fatal crash"));
+            let label = format!("exit {code:?} / {stdout}");
+            assert_eq!(view["ok"], false, "{label}");
+            assert_eq!(view["error"].is_null(), shown, "{label}");
+            assert_eq!(!view["rows"].as_array().unwrap().is_empty(), shown, "{label}");
+            if !shown {
+                assert!(view["error"].as_str().unwrap().ends_with("fatal crash"), "{label}");
+                // 執行失敗走短效期，很快會重試
+                assert!(TimedCache::make_slot(view).expires_at <= Instant::now() + NEGATIVE_CACHE_TTL, "{label}");
+            }
+        }
+        // 結束碼 0：照常，沒有 FAIL 就是 ok
+        let clean = doctor_view(interpret_process_output(true, Some(0), &format!("[{ok_row}]"), ""));
+        assert_eq!(clean["ok"], true);
+        assert!(clean["error"].is_null());
+    }
+
+    #[test]
+    fn nonzero_exit_still_fails_every_other_command() {
+        // run_process_json 的對外行為不變：非 0 一律是錯誤，訊息取 stderr 最後一行，沒有才取 stdout。
+        let out = interpret_process_output(false, Some(3), "[1, 2]", "warn\nfatal: nope");
+        assert_eq!(out.exit_error.as_deref(), Some("exit 3: fatal: nope"));
+        let out = interpret_process_output(false, None, "last line", "");
+        assert_eq!(out.exit_error.as_deref(), Some("exit -1: last line"));
+        assert!(out.value.is_null());
+
+        let ok = interpret_process_output(true, Some(0), "  plain text \n", "noise");
+        assert!(ok.exit_error.is_none());
+        assert_eq!(ok.value, "plain text");
+        assert!(interpret_process_output(true, Some(0), "   ", "").value.is_null());
     }
 }

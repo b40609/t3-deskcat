@@ -4,7 +4,7 @@
 // 2. Enforces §5 W4: missing contract_version or < "2.1" -> b2_ready: false (never fabricates 0).
 // 3. Never touches T3 internal DBs or OAuth tokens.
 // 4. Write / dispatch operations run allowlisted Python / T3 CLIs on loopback only (403 on Tailscale).
-// 5. Read CLI queries enforce single-flight coalescing, 5s negative caching, and mem search concurrency cap (2).
+// 5. Read CLI queries enforce single-flight coalescing, stale-while-revalidate, 5s failure backoff, and mem search concurrency cap (2).
 
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -23,7 +23,6 @@ import { defaultSnapshotPath, READ_RETRIES, READ_RETRY_DELAY_MS, runCollector, s
 
 const TRANSIENT_CODES = new Set(["EBUSY", "EPERM", "EACCES", "EAGAIN"]);
 const CLI_TIMEOUT_MS = 20_000;
-const POSITIVE_CACHE_TTL_MS = 15_000;
 const NEGATIVE_CACHE_TTL_MS = 5_000;
 const MEM_CACHE_MAX_ENTRIES = 32;
 const MEM_MAX_CONCURRENCY = 2;
@@ -254,7 +253,16 @@ export function runProcessJson(bin, args, { cwd, env, stdinText = null, timeoutM
       const trimmed = stdout.trim();
       if (code !== 0) {
         const errTail = stderr.trim().split(/\r?\n/).pop() || trimmed.split(/\r?\n/).pop() || `exit ${code}`;
-        finish({ ok: false, code: code ?? -1, data: null, error: errTail.slice(0, 260) });
+        // 非 0 一律是失敗：`data` 維持 null，沒有特別處理的呼叫端不會把失敗行程的輸出當成結果。
+        // 少數 CLI 用結束碼表示「檢查結果有問題」而不是「執行失敗」（doctor.py 有 FAIL 時 exit 1），
+        // stdout 仍是完整 JSON：另外放在 `failedData`，只有明確要它的呼叫端（getOmniKitDoctor）會看。
+        let failedData = null;
+        if (trimmed) {
+          try {
+            failedData = JSON.parse(trimmed);
+          } catch {}
+        }
+        finish({ ok: false, code: code ?? -1, data: null, failedData, error: errTail.slice(0, 260) });
         return;
       }
       if (!trimmed) {
@@ -390,98 +398,138 @@ export async function maybeCollectCockpitSnapshot({
   return periodicCollectInFlight;
 }
 
-// ------------------------------------------------------------------ Single-Flight + Positive/Negative Cache
+// ------------------------------------------------------------------ Single-Flight + Stale-While-Revalidate
+//
+// 這幾支唯讀指令背後是 `uv run <OmniKit 腳本>`，實測一次要 1–13 秒。過了新鮮期不再讓人等：
+// 手上有上一份成功結果就先回（標 `stale: true` 與 `cached_at`），同時在背景重跑一次；
+// 只有完全沒資料或明確要求 `force` 才等。失敗 5 秒內不重跑，也不會蓋掉上一份成功結果。
 
-let doctorCache = { expiresAt: 0, value: null };
-let doctorInFlight = null;
+const FAILURE_BACKOFF_MS = NEGATIVE_CACHE_TTL_MS;
+const DOCTOR_FRESH_MS = 120_000;
+const WORKBENCH_FRESH_MS = 60_000;
+const DISPATCH_FRESH_MS = 60_000;
+const MEM_FRESH_MS = 60_000;
+const COCKPIT_IDLE_GAP_MS = 60_000;
 
-let workbenchCache = { expiresAt: 0, value: null };
-let workbenchInFlight = null;
+function createSwrEntry(freshMs) {
+  return { freshMs, value: null, valueAt: 0, failure: null, failureAt: 0, inFlight: null };
+}
 
-let dispatchStatsCache = { expiresAt: 0, value: null };
-let dispatchStatsInFlight = null;
+/**
+ * @param entry createSwrEntry() 的狀態
+ * @param load  () => Promise<{ ran: boolean, value: object }>；`ran` 表示成功拿到資料（資料本身可以報告有問題）
+ */
+function swrRead(entry, { force = false, load, gate = null }) {
+  // 回傳 null 表示 gate 不放行（併發已滿），這次不啟動新行程。
+  const start = () => {
+    if (!entry.inFlight) {
+      if (gate && !gate.acquire()) return null;
+      entry.inFlight = Promise.resolve()
+        .then(load)
+        .then((res) => {
+          if (res.ran) {
+            entry.value = res.value;
+            entry.valueAt = Date.now();
+            entry.failure = null;
+          } else {
+            entry.failure = res.value;
+            entry.failureAt = Date.now();
+          }
+          return res;
+        })
+        .finally(() => {
+          entry.inFlight = null;
+          gate?.release();
+        });
+    }
+    return entry.inFlight;
+  };
+  // 回出去的一律是副本：呼叫端改它不會動到快取裡的那一份。
+  const stamped = (value, extra) => ({ ...structuredClone(value), cached_at: new Date(entry.valueAt).toISOString(), stale: false, ...extra });
+  const settle = (res) => (res.ran ? stamped(res.value) : structuredClone(res.value));
+  const now = Date.now();
+  if (!force && entry.value) {
+    if (now - entry.valueAt < entry.freshMs) return Promise.resolve(stamped(entry.value));
+    const backingOff = Boolean(entry.failure) && now - entry.failureAt < FAILURE_BACKOFF_MS;
+    // 已經有一支在跑（例如別人按了強制重跑）就算在更新中，退避只擋「再開一支」。
+    const flight = entry.inFlight || (backingOff ? null : start());
+    flight?.catch(() => {});
+    // 上一次失敗只在退避中、而且沒有新的一支在跑時才提：已經在重跑就不再顯示舊錯誤。
+    const refreshError = backingOff && !flight ? { refresh_error: entry.failure.error || "更新失敗" } : {};
+    return Promise.resolve(stamped(entry.value, { stale: true, refreshing: Boolean(flight), ...refreshError }));
+  }
+  if (!force && entry.failure && now - entry.failureAt < FAILURE_BACKOFF_MS) return Promise.resolve(structuredClone(entry.failure));
+  const flight = start();
+  return flight ? flight.then(settle) : Promise.resolve(structuredClone(gate.busyValue));
+}
 
-const memCache = new Map();
-const memInFlight = new Map();
+let doctorEntry = createSwrEntry(DOCTOR_FRESH_MS);
+let workbenchEntry = createSwrEntry(WORKBENCH_FRESH_MS);
+let dispatchStatsEntry = createSwrEntry(DISPATCH_FRESH_MS);
+const memEntries = new Map();
 let memActiveCount = 0;
+let lastCockpitActivityAt = 0;
 
 export function resetCockpitCliCachesForTest() {
-  doctorCache = { expiresAt: 0, value: null };
-  doctorInFlight = null;
-  workbenchCache = { expiresAt: 0, value: null };
-  workbenchInFlight = null;
-  dispatchStatsCache = { expiresAt: 0, value: null };
-  dispatchStatsInFlight = null;
-  memCache.clear();
-  memInFlight.clear();
+  doctorEntry = createSwrEntry(DOCTOR_FRESH_MS);
+  workbenchEntry = createSwrEntry(WORKBENCH_FRESH_MS);
+  dispatchStatsEntry = createSwrEntry(DISPATCH_FRESH_MS);
+  memEntries.clear();
   memActiveCount = 0;
+  lastCockpitActivityAt = 0;
 }
 
-function storeEntry(entry, value) {
-  const ttl = value?.ok ? POSITIVE_CACHE_TTL_MS : NEGATIVE_CACHE_TTL_MS;
-  entry.value = value;
-  entry.expiresAt = Date.now() + ttl;
-  return value;
-}
-
-export async function getOmniKitDoctor({ force = false, omnikitRoot = findOmniKitRoot(), run = runProcessJson } = {}) {
-  if (!force && doctorCache.value && Date.now() < doctorCache.expiresAt) {
-    return doctorCache.value;
+/** 測試用：把目前的快取當成 `ms` 毫秒前拿到的，不必真的等新鮮期過去。 */
+export function ageCockpitCliCachesForTest(ms) {
+  for (const entry of [doctorEntry, workbenchEntry, dispatchStatsEntry, ...memEntries.values()]) {
+    if (entry.valueAt) entry.valueAt -= ms;
+    if (entry.failureAt) entry.failureAt -= ms;
   }
-  if (doctorInFlight) return doctorInFlight;
-  doctorInFlight = (async () => {
-    if (!omnikitRoot) {
-      return storeEntry(doctorCache, {
-        ok: false,
-        error: "找不到 OmniKit 倉庫目錄",
-        counts: { ok: 0, warn: 0, fail: 0, unknown: 0 },
-        rows: [],
-        startup_budget: [],
-        self_evolution: [],
-        rules_rows: [],
-      });
-    }
-    const script = join(omnikitRoot, "engine", "scripts", "doctor.py");
-    const res = await run(findUv(), ["run", script, "--no-lists", "--json"], { cwd: omnikitRoot, timeoutMs: 25_000 });
-    if (!res.ok || !Array.isArray(res.data)) {
-      return storeEntry(doctorCache, {
-        ok: false,
-        error: res.error || "doctor.py 執行失敗",
-        counts: { ok: 0, warn: 0, fail: 0, unknown: 0 },
-        rows: [],
-        startup_budget: [],
-        self_evolution: [],
-        rules_rows: [],
-      });
-    }
-    const rows = res.data;
-    const counts = { ok: 0, warn: 0, fail: 0, unknown: 0 };
-    for (const r of rows) {
-      const st = r?.status;
-      if (st === "ok" || st === "warn" || st === "fail") counts[st] += 1;
-      else counts.unknown += 1;
-    }
-    return storeEntry(doctorCache, {
-      ok: counts.fail === 0,
-      error: null,
-      counts,
-      rows,
-      startup_budget: rows.filter((r) => r?.area === "開局預算審計"),
-      self_evolution: rows.filter((r) => r?.area === "自我迭代"),
-      rules_rows: rows.filter((r) => r?.area === "規則" || r?.area === "專案規則" || r?.area === "記憶核心"),
-    });
-  })().finally(() => {
-    doctorInFlight = null;
+}
+
+const DOCTOR_EMPTY = { counts: { ok: 0, warn: 0, fail: 0, unknown: 0 }, rows: [], startup_budget: [], self_evolution: [], rules_rows: [] };
+
+export function getOmniKitDoctor({ force = false, omnikitRoot = findOmniKitRoot(), run = runProcessJson } = {}) {
+  return swrRead(doctorEntry, {
+    force,
+    load: async () => {
+      if (!omnikitRoot) return { ran: false, value: { ok: false, error: "找不到 OmniKit 倉庫目錄", ...DOCTOR_EMPTY } };
+      const script = join(omnikitRoot, "engine", "scripts", "doctor.py");
+      const res = await run(findUv(), ["run", script, "--no-lists", "--json"], { cwd: omnikitRoot, timeoutMs: 25_000 });
+      // doctor.py 只要有一條 FAIL 就 exit 1，但 stdout 仍是完整的檢查列。只有「結束碼 1 而且真的有 FAIL 列」
+      // 才當成檢查結果；其他非 0（當掉、被中斷、exit 1 卻沒有 FAIL 列）一律是執行失敗，不能顯示成健檢通過。
+      const failed = { ran: false, value: { ok: false, error: res.error || "doctor.py 執行失敗", ...DOCTOR_EMPTY } };
+      const rows = res.ok ? res.data : res.code === 1 ? res.failedData : null;
+      if (!Array.isArray(rows)) return failed;
+      const counts = { ok: 0, warn: 0, fail: 0, unknown: 0 };
+      for (const r of rows) {
+        const st = r?.status;
+        if (st === "ok" || st === "warn" || st === "fail") counts[st] += 1;
+        else counts.unknown += 1;
+      }
+      if (!res.ok && counts.fail === 0) return failed;
+      return {
+        ran: true,
+        value: {
+          ok: counts.fail === 0,
+          error: null,
+          counts,
+          rows,
+          startup_budget: rows.filter((r) => r?.area === "開局預算審計"),
+          self_evolution: rows.filter((r) => r?.area === "自我迭代"),
+          rules_rows: rows.filter((r) => r?.area === "規則" || r?.area === "專案規則" || r?.area === "記憶核心"),
+        },
+      };
+    },
   });
-  return doctorInFlight;
 }
 
 export async function fixOmniKitDoctor({ omnikitRoot = findOmniKitRoot(), run = runProcessJson } = {}) {
   if (!omnikitRoot) return { ok: false, error: "找不到 OmniKit 倉庫目錄" };
   const script = join(omnikitRoot, "engine", "scripts", "sync.py");
   const syncRes = await run(findUv(), ["run", script, "sync"], { cwd: omnikitRoot, timeoutMs: 25_000 });
-  workbenchCache = { expiresAt: 0, value: null };
-  doctorCache = { expiresAt: 0, value: null };
+  workbenchEntry = createSwrEntry(WORKBENCH_FRESH_MS);
+  doctorEntry = createSwrEntry(DOCTOR_FRESH_MS);
   const doctor = await getOmniKitDoctor({ force: true, omnikitRoot, run });
   return {
     ok: syncRes.ok && doctor.ok,
@@ -491,139 +539,138 @@ export async function fixOmniKitDoctor({ omnikitRoot = findOmniKitRoot(), run = 
   };
 }
 
-export async function getOmniKitWorkbench({ force = false, omnikitRoot = findOmniKitRoot(), run = runProcessJson } = {}) {
-  if (!force && workbenchCache.value && Date.now() < workbenchCache.expiresAt) {
-    return workbenchCache.value;
-  }
-  if (workbenchInFlight) return workbenchInFlight;
-  workbenchInFlight = (async () => {
-    if (!omnikitRoot) {
-      return storeEntry(workbenchCache, { ok: false, error: "找不到 OmniKit 倉庫目錄" });
-    }
-    const script = join(omnikitRoot, "engine", "scripts", "kit.py");
-    const res = await run(findUv(), ["run", script, "show", "--json"], { cwd: omnikitRoot });
-    if (!res.ok || !res.data || typeof res.data !== "object") {
-      return storeEntry(workbenchCache, { ok: false, error: res.error || "kit.py show 執行失敗" });
-    }
-    return storeEntry(workbenchCache, { ok: true, ...res.data });
-  })().finally(() => {
-    workbenchInFlight = null;
+export function getOmniKitWorkbench({ force = false, omnikitRoot = findOmniKitRoot(), run = runProcessJson } = {}) {
+  return swrRead(workbenchEntry, {
+    force,
+    load: async () => {
+      if (!omnikitRoot) return { ran: false, value: { ok: false, error: "找不到 OmniKit 倉庫目錄" } };
+      const script = join(omnikitRoot, "engine", "scripts", "kit.py");
+      const res = await run(findUv(), ["run", script, "show", "--json"], { cwd: omnikitRoot });
+      if (!res.ok || !res.data || typeof res.data !== "object") {
+        return { ran: false, value: { ok: false, error: res.error || "kit.py show 執行失敗" } };
+      }
+      return { ran: true, value: { ok: true, ...res.data } };
+    },
   });
-  return workbenchInFlight;
 }
 
-export async function getOmniKitDispatchStats({ force = false, omnikitRoot = findOmniKitRoot(), run = runProcessJson } = {}) {
-  if (!force && dispatchStatsCache.value && Date.now() < dispatchStatsCache.expiresAt) {
-    return dispatchStatsCache.value;
-  }
-  if (dispatchStatsInFlight) return dispatchStatsInFlight;
-  dispatchStatsInFlight = (async () => {
-    if (!omnikitRoot) {
-      return storeEntry(dispatchStatsCache, { ok: false, error: "找不到 OmniKit 倉庫目錄", stats: null, due_cards: [], pending_cards: [] });
-    }
-    const dispatchScript = join(omnikitRoot, "engine", "scripts", "dispatch.py");
-    const dispScript = join(omnikitRoot, "engine", "scripts", "dispositions.py");
-    const [statsRes, dueRes, pendingRes] = await Promise.all([
-      run(findUv(), ["run", dispatchScript, "stats", "--json"], { cwd: omnikitRoot }),
-      run(findUv(), ["run", "--with", "pyyaml", dispScript, "due", "--json"], { cwd: omnikitRoot }),
-      run(findUv(), ["run", "--with", "pyyaml", dispScript, "pending", "--json"], { cwd: omnikitRoot }),
-    ]);
-    const ok = statsRes.ok && Boolean(statsRes.data && typeof statsRes.data === "object");
-    return storeEntry(dispatchStatsCache, {
-      ok,
-      error: ok ? null : (statsRes.error || "dispatch.py stats 執行失敗"),
-      stats: ok ? statsRes.data : null,
-      due_cards: Array.isArray(dueRes.data) ? dueRes.data : (Array.isArray(dueRes.data?.items) ? dueRes.data.items : []),
-      pending_cards: Array.isArray(pendingRes.data) ? pendingRes.data : (Array.isArray(pendingRes.data?.items) ? pendingRes.data.items : []),
-    });
-  })().finally(() => {
-    dispatchStatsInFlight = null;
+export function getOmniKitDispatchStats({ force = false, omnikitRoot = findOmniKitRoot(), run = runProcessJson } = {}) {
+  return swrRead(dispatchStatsEntry, {
+    force,
+    load: async () => {
+      if (!omnikitRoot) {
+        return { ran: false, value: { ok: false, error: "找不到 OmniKit 倉庫目錄", stats: null, due_cards: [], pending_cards: [] } };
+      }
+      const dispatchScript = join(omnikitRoot, "engine", "scripts", "dispatch.py");
+      const dispScript = join(omnikitRoot, "engine", "scripts", "dispositions.py");
+      const [statsRes, dueRes, pendingRes] = await Promise.all([
+        run(findUv(), ["run", dispatchScript, "stats", "--json"], { cwd: omnikitRoot }),
+        run(findUv(), ["run", "--with", "pyyaml", dispScript, "due", "--json"], { cwd: omnikitRoot }),
+        run(findUv(), ["run", "--with", "pyyaml", dispScript, "pending", "--json"], { cwd: omnikitRoot }),
+      ]);
+      const ok = statsRes.ok && Boolean(statsRes.data && typeof statsRes.data === "object");
+      // 失敗的行程（非 0）不算數：就算 stdout 剛好是 JSON 也不能當成卡片。
+      const cards = (res) => (!res.ok ? [] : Array.isArray(res.data) ? res.data : Array.isArray(res.data?.items) ? res.data.items : []);
+      return {
+        ran: ok,
+        value: {
+          ok,
+          error: ok ? null : (statsRes.error || "dispatch.py stats 執行失敗"),
+          stats: ok ? statsRes.data : null,
+          due_cards: cards(dueRes),
+          pending_cards: cards(pendingRes),
+        },
+      };
+    },
   });
-  return dispatchStatsInFlight;
 }
 
-function putMemCache(key, value) {
-  const ttl = value?.ok ? POSITIVE_CACHE_TTL_MS : NEGATIVE_CACHE_TTL_MS;
-  if (memCache.has(key)) memCache.delete(key);
-  while (memCache.size >= MEM_CACHE_MAX_ENTRIES) {
-    const oldest = memCache.keys().next().value;
-    if (oldest === undefined) break;
-    memCache.delete(oldest);
+/**
+ * 有人開了指揮台就先把三個慢分頁暖起來（等他切過去時多半已經好了）。
+ * 只在距離上一次指揮台活動超過 1 分鐘時觸發，持續輪詢不會一直重跑；資料還新鮮時 swrRead 本來就不會重跑。
+ */
+export function noteCockpitActivity(deps = {}) {
+  const now = Date.now();
+  const resumed = now - lastCockpitActivityAt > COCKPIT_IDLE_GAP_MS;
+  lastCockpitActivityAt = now;
+  if (resumed) warmCockpitCli(deps);
+  return resumed;
+}
+
+export function warmCockpitCli(deps = {}) {
+  for (const read of [getOmniKitDoctor, getOmniKitWorkbench, getOmniKitDispatchStats]) {
+    Promise.resolve()
+      .then(() => read(deps))
+      .catch(() => {});
   }
-  memCache.set(key, { expiresAt: Date.now() + ttl, value });
-  return value;
 }
 
-export async function searchOmniKitMem(
+export function searchOmniKitMem(
   { projectId = "", query = "" } = {},
   { omnikitRoot = findOmniKitRoot(), run = runProcessJson } = {},
 ) {
-  if (!omnikitRoot) return { ok: false, error: "找不到 OmniKit 倉庫目錄", items: [] };
+  if (!omnikitRoot) return Promise.resolve({ ok: false, error: "找不到 OmniKit 倉庫目錄", items: [] });
   const cleanPid = String(projectId ?? "").trim();
   if (cleanPid && !PROJECT_ID_RE.test(cleanPid)) {
-    return { ok: false, error: "無效的 project_id", items: [] };
+    return Promise.resolve({ ok: false, error: "無效的 project_id", items: [] });
   }
   const cleanQ = String(query ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 120);
   const targetPid = cleanPid || "OmniKit";
   const cacheKey = `${cleanPid ? targetPid : "*"}\u0000${cleanQ}`;
 
-  const cached = memCache.get(cacheKey);
-  if (cached && Date.now() < cached.expiresAt) {
-    return cached.value;
-  }
-  const existingFlight = memInFlight.get(cacheKey);
-  if (existingFlight) return existingFlight;
-
-  if (memActiveCount >= MEM_MAX_CONCURRENCY) {
-    return { ok: false, error: "記憶檢索忙碌中，請稍候再試", items: [] };
+  let entry = memEntries.get(cacheKey);
+  if (entry) {
+    memEntries.delete(cacheKey); // 重新插到最後：最近用過的最晚被擠掉
+    memEntries.set(cacheKey, entry);
+  } else {
+    entry = createSwrEntry(MEM_FRESH_MS); // 先不放進快取：確定放行、真的要跑了才佔位置
   }
 
-  memActiveCount += 1;
-  const flight = (async () => {
-    const memScript = join(omnikitRoot, "engine", "scripts", "mem.py");
-    if (!cleanQ) {
-      const hotRes = await run(findUv(), ["run", memScript, "hot", "--project", targetPid], { cwd: omnikitRoot });
-      if (!hotRes.ok) {
-        return putMemCache(cacheKey, { ok: false, error: hotRes.error || "mem.py hot 查詢失敗", hot: "", items: [] });
+  // 併發上限只擋「要新開一支 mem.py」的查詢；已經在跑（single-flight）或還新鮮的不受影響。
+  const gate = {
+    acquire: () => {
+      if (memActiveCount >= MEM_MAX_CONCURRENCY) return false; // 被擋下的查詢不佔位置，也不擠掉別人的有效結果
+      memActiveCount += 1;
+      if (!memEntries.has(cacheKey)) {
+        while (memEntries.size >= MEM_CACHE_MAX_ENTRIES) {
+          const oldest = [...memEntries.entries()].find(([, e]) => !e.inFlight)?.[0];
+          if (oldest === undefined) break;
+          memEntries.delete(oldest);
+        }
+        memEntries.set(cacheKey, entry);
       }
-      return putMemCache(cacheKey, {
-        ok: true,
-        error: null,
-        hot: typeof hotRes.data === "string" ? hotRes.data : "",
-        items: [],
-      });
-    }
-    const args = [
-      "run",
-      memScript,
-      "search",
-      cleanQ,
-      "--project",
-      targetPid,
-      ...(cleanPid ? [] : ["--cross-project"]),
-      "--json",
-    ];
-    const res = await run(findUv(), args, { cwd: omnikitRoot });
-    if (!res.ok) {
-      return putMemCache(cacheKey, { ok: false, error: res.error || "mem.py 查詢失敗", items: [] });
-    }
-    const items = Array.isArray(res.data)
-      ? res.data
-      : Array.isArray(res.data?.results)
-        ? res.data.results
-        : Array.isArray(res.data?.decisions)
-          ? res.data.decisions
-          : Array.isArray(res.data?.items)
-            ? res.data.items
-            : [];
-    return putMemCache(cacheKey, { ok: true, error: null, raw: res.data, items });
-  })().finally(() => {
-    memActiveCount = Math.max(0, memActiveCount - 1);
-    memInFlight.delete(cacheKey);
-  });
+      return true;
+    },
+    release: () => {
+      memActiveCount = Math.max(0, memActiveCount - 1);
+    },
+    busyValue: { ok: false, error: "記憶檢索忙碌中，請稍候再試", items: [] },
+  };
 
-  memInFlight.set(cacheKey, flight);
-  return flight;
+  return swrRead(entry, {
+    gate,
+    load: async () => {
+      const memScript = join(omnikitRoot, "engine", "scripts", "mem.py");
+      if (!cleanQ) {
+        const hotRes = await run(findUv(), ["run", memScript, "hot", "--project", targetPid], { cwd: omnikitRoot });
+        if (!hotRes.ok) return { ran: false, value: { ok: false, error: hotRes.error || "mem.py hot 查詢失敗", hot: "", items: [] } };
+        return { ran: true, value: { ok: true, error: null, hot: typeof hotRes.data === "string" ? hotRes.data : "", items: [] } };
+      }
+      const args = ["run", memScript, "search", cleanQ, "--project", targetPid, ...(cleanPid ? [] : ["--cross-project"]), "--json"];
+      const res = await run(findUv(), args, { cwd: omnikitRoot });
+      if (!res.ok) return { ran: false, value: { ok: false, error: res.error || "mem.py 查詢失敗", items: [] } };
+      const items = Array.isArray(res.data)
+        ? res.data
+        : Array.isArray(res.data?.results)
+          ? res.data.results
+          : Array.isArray(res.data?.decisions)
+            ? res.data.decisions
+            : Array.isArray(res.data?.items)
+              ? res.data.items
+              : [];
+      return { ran: true, value: { ok: true, error: null, raw: res.data, items } };
+    },
+  });
 }
 
 function sanitizeBranchSlug(raw, fallbackId) {

@@ -6,7 +6,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, homedir, networkInterfaces, platform } from "node:os";
-import { dirname, extname, join, resolve } from "node:path";
+import { extname, join, resolve } from "node:path";
 import QRCode from "qrcode";
 
 import { isUsableAccount } from "../shared/account-health.mjs";
@@ -41,6 +41,7 @@ import {
   readT3CacheUpdatedAt,
 } from "./providers.mjs";
 import { setPriceOverrides, UsageLedger } from "./usage.mjs";
+import { scanTranscripts, usageSourceOf } from "./transcript-scan.mjs";
 import { antigravityCachedView, readAntigravityObservation, historicalAntigravityQuota, observationConfigDir, saveOfficialAntigravityObservation } from "./agy-observation.mjs";
 import {
   AgyActivityRefresher,
@@ -58,12 +59,14 @@ import {
   getPreviewSecret,
   launchOmniKitWorktree,
   maybeCollectCockpitSnapshot,
+  noteCockpitActivity,
   openOmniKitPreviewWindows,
   refreshOmniKitCockpit,
   retireLegacyCockpitServer,
   saveOmniKitPreviewDecision,
   searchOmniKitMem,
   setOmniKitThreadDeferred,
+  warmCockpitCli,
 } from "./cockpit.mjs";
 import {
   isPreviewPath,
@@ -695,7 +698,7 @@ function detectActiveAccountId(discovered, now) {
   let bestId = null;
   let bestTs = 0;
   for (const acc of discovered) {
-    const ts = recentActivityTs(acc);
+    const ts = activityTsOf(acc);
     if (ts > bestTs && now - ts <= ACTIVE_WINDOW_SECS) {
       bestTs = ts;
       bestId = acc.id;
@@ -964,6 +967,7 @@ const state = {
   agyT3CacheUpdatedAt: new Map(),
   lastUsageScan: 0,
   refreshPromise: null,
+  transcripts: null,
   loggedIds: "",
 };
 
@@ -984,7 +988,7 @@ function collectAgyActivityCandidates() {
     if (!hasProfileSignin(acc.id)) continue;
     const home = profileHomeForAccount(acc.id);
     if (!home) continue;
-    const activityTs = recentActivityTs(acc);
+    const activityTs = activityTsOf(acc);
     const observed = readAntigravityObservation(CONFIG_DIR, acc.id, acc.name, now);
     const liveT3Ts = readT3CacheUpdatedAt(acc.cachePath, now);
     const cachedT3Ts = state.agyT3CacheUpdatedAt.get(acc.id) ?? 0;
@@ -1335,23 +1339,9 @@ function buildDiagnosticsText() {
 
 setPriceOverrides(state.settings.modelPrices);
 
-function buildSources(discovered) {
-  return discovered.map((a) => {
-    if (a.provider === "claude") return { kind: "claude", accountId: a.id, configDir: a.configDir };
-    if (a.provider === "codex") return { kind: "codex", accountId: a.id, configDir: a.configDir };
-    if (a.kind === "antigravity_cli") {
-      return {
-        kind: "antigravity",
-        accountId: a.id,
-        brainDirs: [join(a.configDir, "brain"), join(dirname(a.configDir), "antigravity", "brain")],
-      };
-    }
-    return {
-      kind: "antigravity",
-      accountId: a.id,
-      brainDirs: [join(a.configDir, "brain")],
-    };
-  });
+/** 最新一筆對話紀錄的時間：用這一輪刷新掃好的結果；掃描沒涵蓋到的帳號才退回同步走訪。 */
+function activityTsOf(acc) {
+  return state.transcripts?.has(acc.id) ? state.transcripts.activityTs(acc.id) : recentActivityTs(acc);
 }
 
 function buildSnapshot(accounts, now) {
@@ -1419,10 +1409,20 @@ async function _doRefresh(reason) {
     logLine(`discovered ${discovered.length} account(s): ${discovered.map((a) => a.id).join(", ")}`);
   }
 
+  // 每一輪只走訪一次對話紀錄目錄（非同步），用量掃描與活躍偵測共用這份結果。
+  const sources = discovered.map(usageSourceOf);
+  try {
+    state.transcripts = await scanTranscripts(sources);
+  } catch (err) {
+    state.transcripts = null;
+    logLine(`transcript scan error: ${err.message}`);
+  }
+
   // Incremental token usage scan (at most every 20s unless startup/manual).
   if (reason === "startup" || reason === "manual" || now - state.lastUsageScan >= 20) {
     try {
-      const snap = state.ledger.computeSnapshot(buildSources(discovered), now);
+      const scan = state.transcripts;
+      const snap = state.ledger.computeSnapshot(sources, now, scan ? (src, sinceMs) => scan.usageFiles(src, sinceMs) : undefined);
       state.usageToday = snap.today;
       state.usageSummary = snap.summary;
       state.lastUsageScan = now;
@@ -1524,7 +1524,7 @@ async function _doRefresh(reason) {
       continue;
     }
 
-    const active = now - recentActivityTs(acc) <= ACTIVE_WINDOW_SECS;
+    const active = now - activityTsOf(acc) <= ACTIVE_WINDOW_SECS;
     const resetPassed = state.cache.hasPassedReset(acc.id, now);
     const minInterval = minIntervalFor({
       provider: acc.provider,
@@ -1707,6 +1707,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
     return await refreshWarRoom();
   }
   if (cmd === "get_omnikit_cockpit") {
+    noteCockpitActivity(); // 有人開指揮台：先在背景把 Doctor／工作台／分派統計暖起來
     return await getOmniKitCockpit();
   }
   if (cmd === "refresh_omnikit_cockpit") {
@@ -1977,7 +1978,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
     const res = await agyRefresher.runSingleManual(
       accountId,
       () => probeAndSaveOfficialAgy(found, home),
-      { activityTs: recentActivityTs(found) },
+      { activityTs: activityTsOf(found) },
     );
     if (!res.ok) {
       const code = res.status === "conflict" ? 409 : res.status === "cooldown" ? 429 : 503;
@@ -2351,6 +2352,7 @@ async function main() {
   await runRefresh("startup");
   void maybeCollectCockpitSnapshot().catch((e) => logLine(`startup cockpit snapshot error: ${e.message}`));
   logLine(`initial refresh complete: ${state.snapshot?.accounts?.length ?? 0} account(s)`);
+  warmCockpitCli(); // 背景預熱，不擋啟動
   autoRelay.start();
 
   setInterval(() => {
