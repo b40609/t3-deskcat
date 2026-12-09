@@ -593,18 +593,6 @@ function renderWindow(
     </div>`;
 }
 
-/** "下午4:40" today, "明天上午9:10", "週四上午10:00" later. */
-function formatWhen(ts: number): string {
-  const d = new Date(ts * 1000);
-  const now = new Date();
-  const time = d.toLocaleTimeString(locale(), { hour: "numeric", minute: "2-digit" });
-  if (d.toDateString() === now.toDateString()) return time;
-  const tomorrow = new Date(now);
-  tomorrow.setDate(now.getDate() + 1);
-  if (d.toDateString() === tomorrow.toDateString()) return t("明天{time}", { time });
-  return `${weekday(d)} ${time}`;
-}
-
 /** Idle time between running out and the reset, in seconds (null when unknown). */
 function forecastGap(f: Forecast): number | null {
   return f.resetAt ? Math.max(0, f.resetAt - f.exhaustAt) : null;

@@ -165,10 +165,6 @@ export function selectHudItems(snap: DashboardSnapshot | null, activeId: string 
   return entries.map((e) => makeHudItem(e, s, snap.forecasts, nowSec));
 }
 
-export function focusOf(snap: DashboardSnapshot | null, activeId: string | null): Focus | null {
-  return selectHudItems(snap, activeId)[0]?.focus ?? null;
-}
-
 /** Localized short time ("19:40", "明天 09:10", "週四 10:00", "11/28 09:10"). */
 export function whenText(ts: number): string {
   const d = new Date(ts * 1000);

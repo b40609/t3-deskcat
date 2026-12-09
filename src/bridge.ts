@@ -115,7 +115,6 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     cmd === "update_settings" ||
     cmd === "clear_custom_images" ||
     cmd === "refresh_official_agy_quota" ||
-    cmd === "logout_agy_profile" ||
     cmd === "get_auto_relay_status" ||
     cmd === "set_auto_relay_enabled"
   ) {
