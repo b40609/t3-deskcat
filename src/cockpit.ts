@@ -2295,6 +2295,9 @@ function renderDispatchPane() {
 // ------------------------------------------------------------------ Tab 5: Doctor & DeskCat Module
 
 async function ensureDoctorLoaded(force = false, tries = 0) {
+  // 設定只從 loadDeskSnapshot() 這一條路進來（它有序號保護）。這裡以前會自己另抓一次 get_snapshot，
+  // 而且要等慢的 doctor 指令回來才寫進 appSettings：使用者在這段時間改的開關會被那份舊設定蓋回去。
+  if (!appSettings && deskSnapshotInFlight === 0) void loadDeskSnapshot();
   await loadSlowTab(
     "doctor",
     "doctor-content",
@@ -2309,14 +2312,9 @@ async function ensureDoctorLoaded(force = false, tries = 0) {
           counts: { ok: 0, warn: 0, fail: 0, unknown: 0 },
           rows: [],
         })),
-        appSettings ? Promise.resolve(null) : call<DashboardSnapshot>("get_snapshot").catch(() => null),
       ]),
-    ([doc, snap]) => {
+    ([doc]) => {
       doctorData = doc;
-      if (snap?.settings) {
-        appSettings = snap.settings;
-        applyAppearance(appSettings);
-      }
       return doc;
     },
     () => {
@@ -2558,6 +2556,7 @@ function switchTab(next: TabKey) {
 }
 
 let deskSnapshotSeq = 0;
+let deskSnapshotInFlight = 0;
 /** 讓所有在途的 `loadDeskSnapshot()` 作廢，回傳新的序號。 */
 function bumpDeskSnapshotSeq(): number {
   deskSnapshotSeq += 1;
@@ -2574,10 +2573,13 @@ async function loadDeskSnapshot(): Promise<void> {
   // 使用者在 Doctor 分頁改設定時也會把序號往前推（見 bumpDeskSnapshotSeq），在途的舊快照就不會把剛改的值蓋回去。
   const seq = bumpDeskSnapshotSeq();
   let snap: DashboardSnapshot;
+  deskSnapshotInFlight += 1;
   try {
     snap = await call<DashboardSnapshot>("get_snapshot");
   } catch {
     return;
+  } finally {
+    deskSnapshotInFlight -= 1;
   }
   if (seq !== deskSnapshotSeq) return;
   if (snap?.settings && JSON.stringify(snap.settings) !== JSON.stringify(appSettings)) {
@@ -3140,9 +3142,8 @@ function applyUrlRoute() {
 async function init() {
   renderTopChrome();
   bindEvents();
+  void loadDeskSnapshot(); // 要排在 applyUrlRoute 前面：直接開在 Doctor 分頁時，它看到已有一個在途就不會再發一次
   applyUrlRoute();
-
-  void loadDeskSnapshot();
 
   await loadCockpit(false);
 

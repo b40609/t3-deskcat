@@ -42,6 +42,8 @@ let workbenchStaleLeft = 0;
 let workbenchOverride = null;
 /** 測試用：非 null 時 `get_snapshot` 改回它的結果；回 `{ __status: 503 }` 表示讓這次請求失敗。 */
 let snapshotOverride = null;
+/** 測試用：非 null 時 `get_omnikit_doctor` 改回它的結果（可以是 async，用來模擬慢的健檢）。 */
+let doctorOverride = null;
 const shieldEvents = [];
 let lastLaunchedPayload = null;
 let lastDeferredPayload = null;
@@ -348,7 +350,7 @@ const SNAPSHOT_SETTINGS = {
   },
 };
 
-async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=desktop") {
+async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=desktop", readySelector = ".project-block, .empty-hint") {
   const browser = await browserType.launch();
   const ctx = await browser.newContext({ ...contextOpts, colorScheme: "dark" });
   const page = await ctx.newPage();
@@ -376,7 +378,7 @@ async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=
       }
       else if (cmd === "get_omnikit_cockpit" || cmd === "refresh_omnikit_cockpit") {
         body = contractMode === "v2.0" ? COCKPIT_DOWNGRADED_V20 : COCKPIT_V21;
-      } else if (cmd === "get_omnikit_doctor") body = DOCTOR_FIXTURE;
+      } else if (cmd === "get_omnikit_doctor") body = doctorOverride ? await doctorOverride() : DOCTOR_FIXTURE;
       else if (cmd === "get_omnikit_workbench") {
         if (workbenchOverride) body = await workbenchOverride(payload);
         else if (workbenchStaleLeft > 0) {
@@ -450,7 +452,7 @@ async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=
   });
 
   await page.goto(`${ORIGIN}${path}`);
-  await page.waitForSelector(".project-block, .empty-hint", { timeout: 10000 });
+  await page.waitForSelector(readySelector, { timeout: 10000 });
   await page.waitForTimeout(250);
   return { browser, page, errors };
 }
@@ -955,6 +957,34 @@ let failed = false;
   await d.browser.close();
   snapshotOverride = null;
 
+  // (e) PR #19 審查 R3：直接開在 Doctor 分頁，健檢指令很慢；使用者在它回來之前把開關關掉，
+  //     健檢回來後不能用開頁時那份舊設定把開關彈回去。
+  let releaseDoctor;
+  const doctorGate = new Promise((r) => (releaseDoctor = r));
+  let snapshotCallsE = 0;
+  snapshotOverride = () => {
+    snapshotCallsE += 1;
+    return SNAPSHOT_SETTINGS; // showPet: true
+  };
+  doctorOverride = async () => {
+    await doctorGate;
+    return DOCTOR_FIXTURE;
+  };
+  const e = await openCockpit(chromium, { viewport: { width: 1280, height: 860 } }, "/cockpit.html?host=desktop&tab=doctor", "#chk-deskcat-pet");
+  const snapshotCallsOnOpen = snapshotCallsE;
+  const eCheckedAtStart = await e.page.locator("#chk-deskcat-pet").isChecked();
+  await e.page.click("#chk-deskcat-pet");
+  await e.page.waitForTimeout(300);
+  const eCheckedAfterUser = await e.page.locator("#chk-deskcat-pet").isChecked();
+  releaseDoctor();
+  await e.page.waitForSelector("#btn-rerun-doctor", { timeout: 10000 });
+  await e.page.waitForTimeout(300);
+  const eCheckedAfterDoctor = await e.page.locator("#chk-deskcat-pet").isChecked();
+  unexpectedErrors.push(...e.errors.filter((x) => !/503/.test(x)));
+  await e.browser.close();
+  snapshotOverride = null;
+  doctorOverride = null;
+
   report.checks.deskSnapshotRefresh = {
     startsOnOldWindow: beforeReset?.source === "deskcat" && beforeReset.text.includes("剩餘 40%"),
     refreshAfterResetShowsNewWindow: afterRefresh?.source === "deskcat" && afterRefresh.pending === 0 && afterRefresh.text.includes("剩餘 95%"),
@@ -964,6 +994,9 @@ let failed = false;
     lateOldSnapshotDoesNotRevert: freshFirst?.pending === 0 && afterLateOld?.pending === 0 && !!afterLateOld?.text.includes("剩餘 95%"),
     pollWasInFlightDuringToggle: blocked === 1 && checkedAtStart === true && checkedAfterUser === false,
     lateSnapshotKeepsUserToggle: checkedAfterLatePoll === false,
+    slowDoctorScenarioHolds: eCheckedAtStart === true && eCheckedAfterUser === false,
+    slowDoctorKeepsUserToggle: eCheckedAfterDoctor === false,
+    doctorTabOpenFetchesSnapshotOnce: snapshotCallsOnOpen === 1,
     noUnexpectedErrors: unexpectedErrors.length === 0,
   };
   if (unexpectedErrors.length) report.checks.deskSnapshotRefreshErrors = unexpectedErrors;
