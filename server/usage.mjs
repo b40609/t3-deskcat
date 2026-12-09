@@ -1,7 +1,8 @@
 // Token usage ledger & analytics report — compatible with %APPDATA%\t3-deskcat\usage-ledger.json.
 
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { commitTmpSync } from "./atomic-write.mjs";
 import { dirname, join } from "node:path";
 
 const KEEP_DAYS = 92;
@@ -283,7 +284,7 @@ export class UsageLedger {
       mkdirSync(dirname(this.path), { recursive: true });
       const tmp = `${this.path}.tmp`;
       writeFileSync(tmp, JSON.stringify(this.data), "utf8");
-      renameSync(tmp, this.path);
+      commitTmpSync(tmp, this.path);
       this.dirty = false;
     } catch {}
   }

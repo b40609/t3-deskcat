@@ -21,11 +21,11 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
+import { commitTmpSync } from "./atomic-write.mjs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { observationBindingPath, observationConfigDir, observationPath } from "./agy-observation.mjs";
@@ -243,7 +243,7 @@ function latchModelTurn(fp, latchFile = defaultLatchFilePath()) {
     mkdirSync(dirname(latchFile), { recursive: true });
     const tmp = `${latchFile}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(list, null, 2), "utf8");
-    renameSync(tmp, latchFile);
+    commitTmpSync(tmp, latchFile);
   } catch {}
 }
 

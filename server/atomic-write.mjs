@@ -213,3 +213,28 @@ export function writeFileAtomicSync(filePath, text, { delays = [15, 45], fs = re
     throw err;
   }
 }
+
+/**
+ * Last step of a hand-rolled `write temp, then rename` for callers that build their own temp file.
+ * Renames `tmp` over `filePath`, riding out transient Windows locks (an antivirus scan holding the
+ * destination for a few ms used to abort a whole auto-relay scan with EPERM). When the budget runs out
+ * the temp file is removed and the last error is thrown (`err.attempts`); `filePath` keeps its old content.
+ * Worst case blocks ~180 ms, and only while the destination is actually locked.
+ */
+export function commitTmpSync(tmp, filePath, { delays = [15, 45, 120], rename = (a, b) => renameSync(a, b), sleep = sleepSync } = {}) {
+  let attempts = 0;
+  for (;;) {
+    attempts += 1;
+    try {
+      rename(tmp, filePath);
+      return { attempts };
+    } catch (err) {
+      if (isTransientFsError(err) && attempts <= delays.length) {
+        sleep(delays[attempts - 1]);
+        continue;
+      }
+      cleanup(realFs, tmp);
+      throw Object.assign(err, { attempts });
+    }
+  }
+}
