@@ -364,7 +364,7 @@ async function measureServerForGate() {
   let best = await measureRefreshLag();
   if (update || !existsSync(BASELINE)) return best;
   const base = JSON.parse(readFileSync(BASELINE, "utf8")).metrics ?? {};
-  const over = (m) => ["refreshMs", "apiMaxLagMs"].some((k) => base[`server.${k}`] != null && m[k] > limitFor(`server.${k}`, base[`server.${k}`]));
+  const over = (m) => ["refreshMs", "apiMaxLagMs", "staticMaxLagMs"].some((k) => base[`server.${k}`] != null && m[k] > limitFor(`server.${k}`, base[`server.${k}`]));
   let attempts = 1;
   while (over(best) && attempts < 3) {
     const again = await measureRefreshLag();

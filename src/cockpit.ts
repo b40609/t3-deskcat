@@ -2557,6 +2557,29 @@ function switchTab(next: TabKey) {
   }
 }
 
+/**
+ * DeskCat 面板的帳號視窗與外觀設定。總覽的 Claude／Codex 額度列靠它逐視窗顯示，
+ * 所以開頁、按「刷新快照」、每 30 秒輪詢都要重抓：只抓開頁那一次的話，頁面開著跨過重設時間後
+ * 會一直卡在「已過重設時間，待更新」，開頁那次剛好失敗也永遠切不回逐視窗。失敗就沿用上一份。
+ */
+async function loadDeskSnapshot(): Promise<void> {
+  let snap: DashboardSnapshot;
+  try {
+    snap = await call<DashboardSnapshot>("get_snapshot");
+  } catch {
+    return;
+  }
+  if (snap?.settings && JSON.stringify(snap.settings) !== JSON.stringify(appSettings)) {
+    appSettings = snap.settings;
+    applyAppearance(appSettings);
+    if (activeTab === "doctor") renderDoctorPane();
+  }
+  if (Array.isArray(snap?.accounts) && JSON.stringify(snap.accounts) !== JSON.stringify(deskAccounts)) {
+    deskAccounts = snap.accounts;
+    if (activeTab === "overview" && cockpitSnap) renderOverviewPane();
+  }
+}
+
 async function loadCockpit(refresh = false) {
   const btn = $("btn-refresh-cockpit") as HTMLButtonElement;
   if (refresh) {
@@ -2568,6 +2591,7 @@ async function loadCockpit(refresh = false) {
     const [data] = await Promise.all([
       call<CockpitSnapshot>(refresh ? "refresh_omnikit_cockpit" : "get_omnikit_cockpit"),
       loadDispositions(),
+      refresh ? loadDeskSnapshot() : null, // 開頁那次由 init 另外發出，不擋首畫
     ]);
     cockpitSnap = data;
     renderTopChrome();
@@ -3104,19 +3128,7 @@ async function init() {
   bindEvents();
   applyUrlRoute();
 
-  call<DashboardSnapshot>("get_snapshot")
-    .then((snap) => {
-      if (snap?.settings) {
-        appSettings = snap.settings;
-        applyAppearance(appSettings);
-        if (activeTab === "doctor") renderDoctorPane();
-      }
-      if (Array.isArray(snap?.accounts)) {
-        deskAccounts = snap.accounts;
-        if (activeTab === "overview" && cockpitSnap) renderOverviewPane();
-      }
-    })
-    .catch(() => {});
+  void loadDeskSnapshot();
 
   await loadCockpit(false);
 
@@ -3164,6 +3176,7 @@ async function init() {
     void loadDispositions().then(() => {
       if (activeTab === "overview") renderOverviewPane();
     });
+    void loadDeskSnapshot();
   }, { cmd: "get_omnikit_cockpit", everyMs: 30_000 });
 }
 

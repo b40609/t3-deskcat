@@ -6,8 +6,10 @@ import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
+import * as nodeFs from "node:fs";
 import {
   createStaticCache,
+  etagFor,
   etagMatches,
   etagOf,
   IMMUTABLE_CACHE,
@@ -87,25 +89,51 @@ test("屬性：任何內容、任何 Accept-Encoding，解出來都等於原內�
   );
 });
 
-test("屬性：pickEncoding 不會選用戶端拒絕（q=0）或沒列出的編碼；兩個都收時選 br", () => {
+// PR #19 審查 R1：第一版只看 q 是不是大於 0、固定先選 br，而且這個測試把錯的規則寫成了通過條件。
+// 這裡的對照是從結構化的（編碼、權重）清單直接算，不經過字串解析，和實作是兩條獨立的路。
+const codingArb = fc.constantFrom("br", "gzip", "identity", "*", "deflate", "zstd");
+const weightArb = fc.constantFrom(0, 0.001, 0.1, 0.3, 0.5, 0.8, 1);
+const acceptListArb = fc.uniqueArray(fc.tuple(codingArb, weightArb, fc.boolean()), { maxLength: 6, selector: (e) => e[0] });
+
+test("屬性：pickEncoding 照權重選（RFC 9110 §12.5.3）：權重高的贏、同分 br 優先、identity 比較高就不壓、絕不選權重 0 的", () => {
   fc.assert(
-    fc.property(acceptArb, (accept) => {
-      const picked = pickEncoding(accept);
-      const parts = String(accept ?? "")
-        .toLowerCase()
-        .split(",")
-        .map((p) => p.trim())
-        .filter(Boolean)
-        .map((p) => {
-          const [name, q] = p.split(";").map((x) => x.trim());
-          return [name, q ? Number(q.replace("q=", "")) : 1];
-        });
-      const last = new Map(parts);
-      const allows = (name) => (last.has(name) ? last.get(name) > 0 : last.has("*") && last.get("*") > 0);
-      if (picked) assert.ok(allows(picked), `${accept} → ${picked}`);
-      if (allows("br")) assert.equal(picked, "br");
-      else if (allows("gzip")) assert.equal(picked, "gzip");
-      else assert.equal(picked, null);
+    fc.property(acceptListArb, fc.boolean(), (list, upper) => {
+      const header = list
+        .map(([name, q, explicit]) => (q === 1 && !explicit ? name : `${name};q=${q}`))
+        .map((s) => (upper ? s.toUpperCase() : s))
+        .join(upper ? " , " : ", ");
+      const w = new Map(list.map(([name, q]) => [name, q]));
+      const of = (name) => w.get(name) ?? w.get("*") ?? 0;
+      const br = of("br");
+      const gzip = of("gzip");
+      const identity = w.get("identity") ?? w.get("*");
+      let expected = null;
+      if (Math.max(br, gzip) > 0 && !(identity != null && identity > Math.max(br, gzip))) expected = br >= gzip ? "br" : "gzip";
+      assert.equal(pickEncoding(header), expected, header);
+    }),
+    { numRuns: 500 },
+  );
+});
+
+test("例子：pickEncoding 的審查反例、寫錯的 q、沒有標頭", () => {
+  assert.equal(pickEncoding("gzip;q=1.0, br;q=0.1"), "gzip", "用戶端偏好 gzip");
+  assert.equal(pickEncoding("gzip;q=0.8, *;q=0.1"), "gzip", "br 只從 * 拿到 0.1");
+  assert.equal(pickEncoding("identity;q=1.0, br;q=0.1, gzip;q=0.5"), null, "用戶端偏好不壓");
+  assert.equal(pickEncoding("br;q=invalid"), null, "q 寫錯的項目不用");
+  assert.equal(pickEncoding("br;q=1.5, gzip;q=0.2"), "gzip", "q 超過 1 不合法");
+  assert.equal(pickEncoding("br;q=0.1234, gzip;q=0.2"), "gzip", "q 最多三位小數");
+  assert.equal(pickEncoding("gzip, deflate, br, zstd"), "br", "瀏覽器的預設：同分選 br");
+  assert.equal(pickEncoding("identity, br"), "br", "同分時壓縮優先");
+  assert.equal(pickEncoding("*;q=0.5"), "br");
+  assert.equal(pickEncoding("*;q=0"), null);
+  assert.equal(pickEncoding("br;q=0, *"), "gzip", "明確拒絕 br，gzip 由 * 涵蓋");
+  for (const none of [undefined, null, "", " , ", "identity", "deflate, zstd"]) assert.equal(pickEncoding(none), null, String(none));
+});
+
+test("屬性：任意字串當 Accept-Encoding 都不會丟例外，結果一定是 br、gzip 或 null", () => {
+  fc.assert(
+    fc.property(fc.string(), (junk) => {
+      assert.ok([null, "br", "gzip"].includes(pickEncoding(junk)));
     }),
     { numRuns: 300 },
   );
@@ -152,6 +180,58 @@ test("屬性：ETag 只跟內容有關；If-None-Match 命中回 304 且沒有�
   assert.equal(etagMatches(undefined, '"a"'), false);
   assert.equal(etagMatches('"a"', undefined), false);
   assert.equal(etagMatches("*", '"a"'), true);
+});
+
+// PR #19 審查 R1：br、gzip、不壓三份不同的位元組原本共用同一個強 ETag；304 的 Vary 和 200 對不上。
+test("屬性：不同編碼的 ETag 一定不同；用同樣的 Accept-Encoding 帶回剛拿到的 ETag 一定 304，而且 304 的 ETag、Vary 和 200 一樣", () => {
+  fc.assert(
+    fc.property(bodyArb, typeArb, acceptArb, fc.boolean(), (body, type, accept, weak) => {
+      const base = etagOf(body);
+      const reqHeaders = accept === undefined ? {} : { "accept-encoding": accept };
+      const ok = fakeRes();
+      sendBody({ headers: reqHeaders }, ok, 200, type, body, { etag: base, cacheControl: "no-cache" });
+      assert.equal(ok.status, 200);
+      const enc = ok.headers["Content-Encoding"];
+      assert.equal(ok.headers.ETag, etagFor(base, enc ?? null));
+      assert.match(ok.headers.ETag, /^"[A-Za-z0-9_-]{22}(?:-br|-gzip)?"$/);
+      if (enc) assert.notEqual(ok.headers.ETag, base, "壓縮版不能和未壓縮版共用強 ETag");
+      // 只有「會依 Accept-Encoding 而不同」的回應才帶 Vary
+      const negotiable = isCompressible(type) && body.length >= MIN_COMPRESS_BYTES;
+      assert.equal(ok.headers.Vary, negotiable ? "Accept-Encoding" : undefined);
+
+      const revalidate = fakeRes();
+      const inm = weak ? `W/${ok.headers.ETag}` : ok.headers.ETag;
+      sendBody({ headers: { ...reqHeaders, "if-none-match": inm } }, revalidate, 200, type, body, { etag: base, cacheControl: "no-cache" });
+      assert.equal(revalidate.status, 304);
+      assert.equal(revalidate.body.length, 0);
+      assert.equal(revalidate.headers.ETag, ok.headers.ETag);
+      assert.equal(revalidate.headers.Vary, ok.headers.Vary, "304 的 Vary 要和 200 一致（不可壓或太小的回應兩邊都沒有）");
+      assert.equal(revalidate.headers["Content-Length"], undefined);
+
+      // 手上是別種編碼的那一份：不能 304，要給完整內容
+      if (enc) {
+        const other = fakeRes();
+        sendBody({ headers: { "if-none-match": ok.headers.ETag } }, other, 200, type, body, { etag: base });
+        assert.equal(other.status, 200);
+        assert.deepEqual(decode(other), body);
+      }
+    }),
+    { numRuns: 300 },
+  );
+});
+
+test("例子：etagFor 與 etagMatches（弱比對，兩邊的 W/ 都不看）", () => {
+  assert.equal(etagFor('"abc"', "br"), '"abc-br"');
+  assert.equal(etagFor('"abc"', "gzip"), '"abc-gzip"');
+  assert.equal(etagFor('"abc"', null), '"abc"');
+  assert.equal(etagFor('W/"abc"', "br"), 'W/"abc-br"');
+  assert.equal(etagFor(undefined, "br"), undefined);
+  assert.equal(etagMatches('W/"abc"', 'W/"abc"'), true);
+  assert.equal(etagMatches('"abc"', 'W/"abc"'), true);
+  assert.equal(etagMatches('W/"abc"', '"abc"'), true);
+  assert.equal(etagMatches('"x", W/"abc" , "y"', '"abc"'), true);
+  assert.equal(etagMatches('"abc-br"', '"abc"'), false);
+  assert.equal(etagMatches('"abc"', '"abc-br"'), false);
 });
 
 test("例子：錯誤回應（404）就算帶 ETag 與 If-None-Match 也不會變成 304", async () => {
@@ -204,6 +284,108 @@ test("靜態檔快取：沒變就回同一份（不重讀、不重壓）；內�
     assert.equal(await cache.get(join(root, "missing.js"), type), null);
     rmSync(file);
     assert.equal(await cache.get(file, type), null, "檔案被刪掉後不再送舊內容");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// PR #19 審查 R1：stat 過了之後讀檔被防毒鎖住（EBUSY）或檔案剛好被刪（ENOENT），原本直接丟例外變成 HTTP 500。
+/** 真的檔案系統，但 openSync 依 `plan` 依序丟錯（用完就正常開檔）。 */
+function lockyFs(plan) {
+  const calls = { open: 0, slept: [] };
+  const fs = {
+    ...nodeFs,
+    openSync(path, flags) {
+      calls.open += 1;
+      const code = plan[calls.open - 1];
+      if (code) throw Object.assign(new Error(`${code}: simulated`), { code });
+      return nodeFs.openSync(path, flags);
+    },
+  };
+  return { fs, calls, sleep: (ms) => calls.slept.push(ms) };
+}
+
+test("屬性：靜態檔快取的 get() 遇到任何開檔錯誤序列都不丟例外；重試額度內的暫時鎖定讀得到新內容，超過就送上一份或回報暫時無法提供", () => {
+  const root = mkdtempSync(join(tmpdir(), "deskcat-static-lock-"));
+  const type = "application/javascript; charset=utf-8";
+  let n = 0;
+  try {
+    fc.assert(
+      fc.property(
+        fc.array(fc.constantFrom("EBUSY", "EPERM", "EACCES"), { maxLength: 4 }),
+        fc.constantFrom(null, "ENOENT", "EIO"),
+        fc.boolean(),
+        (locks, finalError, hadPrevious) => {
+          n += 1;
+          const file = join(root, `asset-${n}.js`);
+          const v1 = `export const v = 1; // ${n}\n`.repeat(100);
+          const v2 = `export const v = 2; // ${n}\n`.repeat(100);
+          const plan = finalError ? [...locks, finalError] : [...locks];
+          // 有上一份的情境：先正常讀到 v1，再把檔案換成 v2（修改時間往後推），之後開檔才開始出錯
+          const { fs, calls, sleep } = lockyFs(hadPrevious ? [null, ...plan] : plan);
+          const cache = createStaticCache({ fs, sleep });
+          let previous = null;
+          if (hadPrevious) {
+            writeFileSync(file, v1, "utf8");
+            previous = cache.get(file, type);
+            assert.deepEqual(previous.buf, Buffer.from(v1));
+          }
+          writeFileSync(file, v2, "utf8");
+          const later = new Date(Date.now() + 5000 + n * 1000);
+          utimesSync(file, later, later);
+
+          const got = cache.get(file, type); // 不可以丟例外
+          const retries = 2; // READ_RETRY_DELAYS_MS 的長度
+          const readsNew = locks.length <= retries && finalError == null;
+          const gone = locks.length <= retries && finalError === "ENOENT";
+          if (readsNew) {
+            assert.deepEqual(got.buf, Buffer.from(v2));
+            assert.deepEqual(brotliDecompressSync(got.encoded.br), Buffer.from(v2));
+            assert.deepEqual(calls.slept, [10, 30].slice(0, locks.length));
+          } else if (gone) {
+            assert.equal(got, null, "檔案在 stat 之後消失：當成不存在");
+          } else if (hadPrevious) {
+            assert.equal(got, previous, "讀不到新內容：先送上一份");
+          } else {
+            assert.deepEqual(got, { unavailable: true });
+          }
+          assert.ok(calls.slept.length <= retries, "同步等待不超過重試額度");
+          // 鎖解開之後下一次就拿到新內容
+          if (!readsNew) assert.deepEqual(createStaticCache().get(file, type).buf, Buffer.from(v2));
+        },
+      ),
+      { numRuns: 60 },
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("例子：靜態檔快取在壓縮失敗時送原檔；目錄與消失的檔案會清掉舊快取", () => {
+  const root = mkdtempSync(join(tmpdir(), "deskcat-static-misc-"));
+  const type = "application/javascript; charset=utf-8";
+  try {
+    const file = join(root, "a.js");
+    writeFileSync(file, "export const a = 1;\n".repeat(200), "utf8");
+    const broken = createStaticCache({
+      compressFn: () => {
+        throw new Error("zlib exploded");
+      },
+    });
+    const entry = broken.get(file, type);
+    assert.deepEqual(entry.encoded, {});
+    assert.equal(entry.buf.length, 4000);
+    const res = fakeRes();
+    sendBody({ headers: { "accept-encoding": "br" } }, res, 200, type, entry.buf, { etag: entry.etag, encoded: entry.encoded });
+    assert.deepEqual(decode(res), entry.buf);
+
+    const cache = createStaticCache();
+    assert.ok(cache.get(file, type));
+    assert.equal(cache.size(), 1);
+    rmSync(file);
+    mkdirSync(file); // 同一個路徑變成目錄
+    assert.equal(cache.get(file, type), null);
+    assert.equal(cache.size(), 0, "不是一般檔案：舊快取要清掉");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

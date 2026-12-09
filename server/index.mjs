@@ -1663,6 +1663,8 @@ function sendStaticFile(res, full, { immutable = false } = {}) {
   const contentType = MIME[extname(full)] ?? "application/octet-stream";
   const entry = staticCache.get(full, contentType);
   if (!entry) return send(res, 404, "text/plain", "not found");
+  // 檔案在，但被鎖住讀不到、手上也沒有上一份：請用戶端稍後再試，不要回 500 或假的 404
+  if (entry.unavailable) return send(res, 503, "text/plain; charset=utf-8", "temporarily unavailable, retry shortly");
   return send(res, 200, contentType, entry.buf, {
     cacheControl: immutable ? IMMUTABLE_CACHE : "no-cache",
     etag: entry.etag,

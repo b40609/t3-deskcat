@@ -40,6 +40,8 @@ let contractMode = "v2.1";
 let workbenchStaleLeft = 0;
 /** 慢分頁競態檢核用：設了就由它決定 get_omnikit_workbench 的回應（可以卡住不回）。 */
 let workbenchOverride = null;
+/** 測試用：非 null 時 `get_snapshot` 改回它的結果；回 `{ __status: 503 }` 表示讓這次請求失敗。 */
+let snapshotOverride = null;
 const shieldEvents = [];
 let lastLaunchedPayload = null;
 let lastDeferredPayload = null;
@@ -368,7 +370,10 @@ async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=
       const cmd = url.pathname.slice("/api/invoke/".length);
       const payload = route.request().postDataJSON?.() ?? {};
       let body = {};
-      if (cmd === "get_snapshot") body = SNAPSHOT_SETTINGS;
+      if (cmd === "get_snapshot") {
+        body = snapshotOverride ? await snapshotOverride() : SNAPSHOT_SETTINGS;
+        if (body?.__status) return route.fulfill({ status: body.__status, contentType: "text/plain", body: "unavailable" });
+      }
       else if (cmd === "get_omnikit_cockpit" || cmd === "refresh_omnikit_cockpit") {
         body = contractMode === "v2.0" ? COCKPIT_DOWNGRADED_V20 : COCKPIT_V21;
       } else if (cmd === "get_omnikit_doctor") body = DOCTOR_FIXTURE;
@@ -840,6 +845,73 @@ let failed = false;
     failed = true;
   }
   await browser.close();
+}
+
+// 3. PR #19 審查 R1：額度列靠的面板帳號資料原本只在開頁抓一次。
+//    (a) 開著頁面跨過重設時間後按「刷新快照」，要換成新視窗的數字，不能卡在「待更新」。
+//    (b) 開頁那次 get_snapshot 失敗，按「刷新快照」後要切回逐視窗顯示。
+{
+  contractMode = "v2.1";
+  const nowSec = () => Math.floor(Date.now() / 1000);
+  const claudeWith = (updatedAt, remainingPercent, resetAt) => ({
+    ...SNAPSHOT_SETTINGS,
+    accounts: SNAPSHOT_SETTINGS.accounts.map((a) =>
+      a.id === "claude:cl_a" ? { ...a, updatedAt, primaryWindows: [{ label: "5h", remainingPercent, resetAt }] } : a,
+    ),
+  });
+  const claudeRowOf = (page) =>
+    page.evaluate(() => {
+      const li = [...document.querySelectorAll("li[data-quota-source]")].find((el) => el.querySelector(".row-title")?.textContent?.trim() === "cl_a");
+      return li ? { source: li.dataset.quotaSource, pending: li.querySelectorAll("[data-quota-pending]").length, text: li.textContent.replace(/\s+/g, " ").trim() } : null;
+    });
+  const refreshAndWait = async (page, predicate) => {
+    await page.click("#btn-refresh-cockpit");
+    for (let i = 0; i < 40; i += 1) {
+      const row = await claudeRowOf(page);
+      if (row && predicate(row)) return row;
+      await page.waitForTimeout(100);
+    }
+    return claudeRowOf(page);
+  };
+
+  // (a) 第一次給「2 秒後重設」的舊視窗，之後給重設後的新視窗
+  let calls = 0;
+  const t0 = nowSec();
+  snapshotOverride = () => {
+    calls += 1;
+    return calls === 1 ? claudeWith(t0 - 30, 40, t0 + 2) : claudeWith(nowSec(), 95, nowSec() + 18000);
+  };
+  const a = await openCockpit(chromium, { viewport: { width: 1280, height: 860 } }, "/cockpit.html?host=desktop");
+  const beforeReset = await claudeRowOf(a.page);
+  await a.page.waitForTimeout(2600);
+  const afterRefresh = await refreshAndWait(a.page, (row) => row.pending === 0 && row.text.includes("剩餘 95%"));
+  const callsA = calls;
+  await a.browser.close();
+
+  // (b) 開頁那次失敗，之後正常
+  calls = 0;
+  snapshotOverride = () => {
+    calls += 1;
+    return calls === 1 ? { __status: 503 } : SNAPSHOT_SETTINGS;
+  };
+  const b = await openCockpit(chromium, { viewport: { width: 1280, height: 860 } }, "/cockpit.html?host=desktop");
+  const afterFailedLoad = await claudeRowOf(b.page);
+  const afterRecovery = await refreshAndWait(b.page, (row) => row.source === "deskcat");
+  // 503 那一次瀏覽器會記一筆資源載入失敗，那是這個情境刻意造成的；其他錯誤照樣算
+  const unexpectedErrors = [...a.errors, ...b.errors].filter((e) => !/503/.test(e));
+  await b.browser.close();
+  snapshotOverride = null;
+
+  report.checks.deskSnapshotRefresh = {
+    startsOnOldWindow: beforeReset?.source === "deskcat" && beforeReset.text.includes("剩餘 40%"),
+    refreshAfterResetShowsNewWindow: afterRefresh?.source === "deskcat" && afterRefresh.pending === 0 && afterRefresh.text.includes("剩餘 95%"),
+    refreshRefetchesSnapshot: callsA >= 2,
+    failedFirstLoadFallsBackToCollector: afterFailedLoad?.source === "collector",
+    refreshRecoversDeskcatWindows: afterRecovery?.source === "deskcat",
+    noUnexpectedErrors: unexpectedErrors.length === 0,
+  };
+  if (unexpectedErrors.length) report.checks.deskSnapshotRefreshErrors = unexpectedErrors;
+  if (Object.values(report.checks.deskSnapshotRefresh).some((v) => v !== true)) failed = true;
 }
 
 console.log(JSON.stringify(report, null, 2));
