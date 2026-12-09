@@ -31,6 +31,8 @@ import { credStamp, discoverAccounts, recentActivityTs, t3DisabledInstanceIds } 
 import { decodeInvokeCommand, parseInvokeBody, validateInvokeRequest, wrapSafeRequestHandler } from "./http-guard.mjs";
 import { createStaticCache, IMMUTABLE_CACHE, sendBody } from "./http-send.mjs";
 import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
+import { computeBurnRate, computeForecast } from "./forecast.mjs";
+import { QuotaCache } from "./quota-cache.mjs";
 import { applySettingsPatch, DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
 import { DEFAULT_RETRY_DELAYS_MS, isTransientFsError, withFileLock, writeFileAtomic, writeFileAtomicSync } from "./atomic-write.mjs";
 import {
@@ -111,20 +113,8 @@ const MAX_BODY = 12 * 1024 * 1024;
 const SCHEDULER_TICK_MS = 30_000;
 const ACTIVE_WINDOW_SECS = 15 * 60;
 const agyConnect = createAgyConnect();
-const RATELIMIT_BASE_SECS = 120;
-const RATELIMIT_MAX_SECS = 1800;
-const ERROR_BASE_SECS = 60;
-const ERROR_MAX_SECS = 300;
 const BUCKET_SECS = 300;
 const HISTORY_KEEP_SECS = 24 * 3600;
-const RECENT_LOOKBACK = 90 * 60;
-const RECENT_MIN_SPAN = 15 * 60;
-const RECENT_MIN_DROP_PCT = 3;
-const AVG_MIN_ELAPSED = 10 * 60;
-const SHORT_AVG_MIN_USED_PCT = 5;
-const LONG_WINDOW_SECS = 2 * 86400;
-const LONG_MIN_ELAPSED = 12 * 3600;
-const LONG_MIN_USED_PCT = 15;
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -355,202 +345,6 @@ function displayName(settings, acc) {
 }
 
 // ============================================================================
-// QuotaCache (JSON-compatible with quota_cache.json)
-// ============================================================================
-
-class QuotaCache {
-  constructor() {
-    this.last_good = {};
-    this.backoff = {};
-    this.last_attempt = {};
-    this.last_error = {};
-    this.last_expired = {};
-    this.last_idle = new Set();
-    this.idle_migrated = true;
-    this.dirty = false;
-    this._load();
-  }
-
-  _load() {
-    if (!existsSync(CACHE_PATH)) return;
-    try {
-      const parsed = JSON.parse(readFileSync(CACHE_PATH, "utf8"));
-      this.last_good = parsed.last_good ?? {};
-      this.backoff = parsed.backoff ?? {};
-      this.last_attempt = parsed.last_attempt ?? {};
-      this.last_error = parsed.last_error ?? {};
-      this.last_expired = parsed.last_expired ?? {};
-      this.last_idle = new Set(Array.isArray(parsed.last_idle) ? parsed.last_idle : []);
-      this.idle_migrated = parsed.idle_migrated ?? true;
-    } catch {}
-  }
-
-  save() {
-    if (!this.dirty) return;
-    writeJsonAtomic(CACHE_PATH, {
-      last_good: this.last_good,
-      backoff: this.backoff,
-      last_attempt: this.last_attempt,
-      last_error: this.last_error,
-      last_expired: this.last_expired,
-      last_idle: Array.from(this.last_idle),
-      idle_migrated: this.idle_migrated,
-    });
-    this.dirty = false;
-  }
-
-  lastGoodUpdatedAt(id) {
-    return this.last_good[id]?.updatedAt ?? 0;
-  }
-
-  isKnownExpired(id) {
-    return Object.prototype.hasOwnProperty.call(this.last_expired, id);
-  }
-
-  clearExpired(id) {
-    const hadIdle = this.last_idle.delete(id);
-    if (Object.prototype.hasOwnProperty.call(this.last_expired, id) || hadIdle) {
-      delete this.last_expired[id];
-      this.dirty = true;
-    }
-  }
-
-  clearLastGood(id) {
-    if (Object.prototype.hasOwnProperty.call(this.last_good, id)) {
-      delete this.last_good[id];
-      this.dirty = true;
-    }
-  }
-
-  hasPassedReset(id, now) {
-    const cached = this.last_good[id];
-    if (!cached) return false;
-    return [...(cached.primaryWindows ?? []), ...(cached.extraWindows ?? [])].some(
-      (w) => w.remainingPercent < 100 && w.resetAt != null && w.resetAt <= now && w.resetAt > cached.updatedAt,
-    );
-  }
-
-  mayFetch(id, now, minInterval, allowRetryErrors) {
-    const b = this.backoff[id];
-    if (b && now < b.next_allowed_at) {
-      if (b.is_rate_limit || !allowRetryErrors) return false;
-    }
-    const last = this.last_attempt[id];
-    return last == null ? true : now - last >= minInterval;
-  }
-
-  noteAttempt(id, now) {
-    this.last_attempt[id] = now;
-    this.dirty = true;
-  }
-
-  backoffRemaining(id, now) {
-    const b = this.backoff[id];
-    return b && b.next_allowed_at > now ? { rem: b.next_allowed_at - now, isRateLimit: Boolean(b.is_rate_limit) } : null;
-  }
-
-  _cachedView(current, now, status, note) {
-    const cached = this.last_good[current.id];
-    if (!cached) return null;
-    const acc = structuredClone(cached);
-    acc.name = current.name;
-    if (current.plan) acc.plan = current.plan;
-    acc.status = status;
-    acc.error = note ?? null;
-
-    // Antigravity windows past reset roll over to 100%; observations older than a day become stale history.
-    if (acc.provider === "antigravity") return antigravityCachedView(acc, now);
-
-    let changed = false;
-    for (const w of [...(acc.primaryWindows ?? []), ...(acc.extraWindows ?? [])]) {
-      if (w.resetAt != null && w.resetAt <= now) {
-        w.remainingPercent = 100;
-        w.resetAt = null;
-        changed = true;
-      }
-    }
-    if (changed && acc.primaryWindows?.length) {
-      const plain = acc.primaryWindows.filter((w) => !w.label.includes(" "));
-      const pool = plain.length ? plain : acc.primaryWindows;
-      acc.effectiveRemaining = Math.min(...pool.map((w) => w.remainingPercent));
-    }
-    return acc;
-  }
-
-  reconcile(fresh, retryAfterSecs, now) {
-    this.dirty = true;
-    if (fresh.status === "ok") {
-      delete this.backoff[fresh.id];
-      delete this.last_error[fresh.id];
-      delete this.last_expired[fresh.id];
-      this.last_idle.delete(fresh.id);
-      if (fresh.updatedAt > 0) {
-        this.last_attempt[fresh.id] = Math.max(this.last_attempt[fresh.id] ?? 0, fresh.updatedAt);
-      }
-      this.last_good[fresh.id] = structuredClone(fresh);
-      return fresh;
-    }
-    if (fresh.status === "expired" || fresh.status === "idle") {
-      const status = fresh.status;
-      delete this.backoff[fresh.id];
-      delete this.last_error[fresh.id];
-      const note = fresh.error ?? "憑證已過期";
-      this.last_expired[fresh.id] = note;
-      if (status === "idle") this.last_idle.add(fresh.id);
-      else this.last_idle.delete(fresh.id);
-      return this._cachedView(fresh, now, status, note) ?? fresh;
-    }
-    if (fresh.status === "cooldown") {
-      delete this.last_expired[fresh.id];
-      this.last_idle.delete(fresh.id);
-      const b = this.backoff[fresh.id] ?? { next_allowed_at: 0, strikes: 0, is_rate_limit: true };
-      if (!b.is_rate_limit) { b.strikes = 0; b.is_rate_limit = true; }
-      b.strikes = Math.min(10, (b.strikes ?? 0) + 1);
-      const expWait = Math.min(RATELIMIT_MAX_SECS, RATELIMIT_BASE_SECS << Math.min(6, b.strikes - 1));
-      const wait = retryAfterSecs != null && retryAfterSecs > 0
-        ? Math.min(RATELIMIT_MAX_SECS, Math.max(retryAfterSecs, expWait))
-        : expWait;
-      b.next_allowed_at = now + wait;
-      this.backoff[fresh.id] = b;
-      const mins = Math.max(1, Math.ceil(wait / 60));
-      const note = `429 冷卻，${mins} 分後重試`;
-      this.last_error[fresh.id] = note;
-      return this._cachedView(fresh, now, "stale", note) ?? { ...fresh, error: note };
-    }
-    // Transient network / 5xx error
-    delete this.last_expired[fresh.id];
-    this.last_idle.delete(fresh.id);
-    const b = this.backoff[fresh.id] ?? { next_allowed_at: 0, strikes: 0, is_rate_limit: false };
-    if (b.is_rate_limit && b.next_allowed_at <= now) b.strikes = 0;
-    b.is_rate_limit = false;
-    b.strikes = Math.min(6, (b.strikes ?? 0) + 1);
-    const wait = Math.min(ERROR_MAX_SECS, ERROR_BASE_SECS << Math.min(4, b.strikes - 1));
-    b.next_allowed_at = now + wait;
-    this.backoff[fresh.id] = b;
-    const note = fresh.error ?? "暫時連線失敗";
-    this.last_error[fresh.id] = note;
-    return this._cachedView(fresh, now, "stale", note) ?? fresh;
-  }
-
-  skipped(id, fallback, now) {
-    if (Object.prototype.hasOwnProperty.call(this.last_expired, id)) {
-      const note = this.last_expired[id];
-      const status = this.last_idle.has(id) ? "idle" : "expired";
-      return this._cachedView(fallback, now, status, note) ?? { ...fallback, status, error: note };
-    }
-    const br = this.backoffRemaining(id, now);
-    if (br) {
-      const mins = Math.max(1, Math.ceil(br.rem / 60));
-      const note = br.isRateLimit
-        ? `429 冷卻，${mins} 分後重試`
-        : (this.last_error[id] ?? `連線失敗，${mins} 分後重試`);
-      return this._cachedView(fallback, now, "stale", note) ?? { ...fallback, status: br.isRateLimit ? "cooldown" : "error", error: note };
-    }
-    return this._cachedView(fallback, now, "ok", null) ?? fallback;
-  }
-}
-
-// ============================================================================
 // History + Forecast + Ranking
 // ============================================================================
 
@@ -585,93 +379,6 @@ class HistoryStore {
     writeJsonAtomic(HISTORY_PATH, { samples: this.samples });
     this.dirty = false;
   }
-}
-
-function windowSecs(label) {
-  if (label === "Wk" || label === "週") return 7 * 86400;
-  if (label === "Mo") return 30 * 86400;
-  if (/^\d+h$/.test(label)) return Number(label.slice(0, -1)) * 3600;
-  if (/^\d+d$/.test(label)) return Number(label.slice(0, -1)) * 86400;
-  return null;
-}
-
-function recentRateWithDrop(series, now, current) {
-  if (!Array.isArray(series)) return null;
-  const pts = series.filter(([t]) => t >= now - RECENT_LOOKBACK && t < now);
-  pts.push([now, current]);
-  let i = pts.length - 1;
-  while (i > 0 && pts[i - 1][1] >= pts[i][1]) i--;
-  const [t0, v0] = pts[i];
-  const span = now - t0;
-  if (span < RECENT_MIN_SPAN) return null;
-  const drop = Math.max(0, v0 - current);
-  return { rate: drop / span, drop };
-}
-
-function recentRate(series, now, current) {
-  const res = recentRateWithDrop(series, now, current);
-  return res ? res.rate : null;
-}
-
-function computeForecast(acc, history, now) {
-  if (acc.status !== "ok" && acc.status !== "stale") return null;
-  if (acc.provider === "antigravity" && acc.status !== "ok") return null;
-  let best = null;
-  for (const w of acc.primaryWindows ?? []) {
-    if (w.label.includes(" ") || w.remainingPercent <= 0) continue;
-    const len = windowSecs(w.label);
-    if (!len) continue;
-    if (w.resetAt != null && w.resetAt <= now) continue;
-    const isLong = len >= LONG_WINDOW_SECS;
-    const usedPct = Math.max(0, 100 - w.remainingPercent);
-    let rate = null;
-    if (isLong) {
-      // Long windows (weekly/monthly) must NOT extrapolate a 15-90m burst across 7 days.
-      if (usedPct >= LONG_MIN_USED_PCT && w.resetAt != null) {
-        const elapsed = now - (w.resetAt - len);
-        if (elapsed >= LONG_MIN_ELAPSED && elapsed < len) {
-          rate = usedPct / elapsed;
-        }
-      }
-    } else {
-      const recent = recentRateWithDrop(history.samples[`${acc.id}|${w.label}`], now, w.remainingPercent);
-      if (recent) {
-        rate = recent.drop >= RECENT_MIN_DROP_PCT ? recent.rate : 0;
-      } else if (usedPct >= SHORT_AVG_MIN_USED_PCT && w.resetAt != null) {
-        const elapsed = now - (w.resetAt - len);
-        if (elapsed >= AVG_MIN_ELAPSED && elapsed < len) {
-          rate = usedPct / elapsed;
-        }
-      }
-    }
-    if (!rate || rate <= 0) continue;
-    const exhaustAt = now + Math.round(w.remainingPercent / rate);
-    const beforeReset = w.resetAt != null ? exhaustAt < w.resetAt : exhaustAt - now <= len;
-    if (!beforeReset) continue;
-    if (!best || exhaustAt < best.exhaustAt) {
-      best = {
-        label: w.label,
-        exhaustAt,
-        resetAt: w.resetAt ?? null,
-        ratePerHour: Math.round(rate * 3600 * 10) / 10,
-      };
-    }
-  }
-  return best;
-}
-
-function computeBurnRate(acc, history, now) {
-  if (acc.status !== "ok" && acc.status !== "stale") return null;
-  if (acc.provider === "antigravity" && acc.status !== "ok") return null;
-  const candidates = (acc.primaryWindows ?? [])
-    .filter((w) => !w.label.includes(" "))
-    .map((w) => ({ len: windowSecs(w.label), w }))
-    .filter((x) => x.len != null)
-    .sort((a, b) => a.len - b.len);
-  if (!candidates.length) return null;
-  const w = candidates[0].w;
-  const rate = recentRate(history.samples[`${acc.id}|${w.label}`], now, w.remainingPercent);
-  return rate != null ? Math.round(rate * 3600 * 10) / 10 : null;
 }
 
 /** Shapes one shared-ranking selection into the snapshot's `SmartPick` JSON (zh-TW text). */
@@ -952,7 +659,7 @@ const state = {
   settingsStamp: null,
   // Starts at boot time so a restarted server never reports a lower rev than an open panel saw.
   settingsRev: Date.now(),
-  cache: new QuotaCache(),
+  cache: new QuotaCache({ path: CACHE_PATH, write: writeJsonAtomic }),
   history: new HistoryStore(),
   notifyState: new NotifyStateStore(),
   ledger: new UsageLedger(LEDGER_PATH),
