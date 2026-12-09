@@ -38,6 +38,8 @@ const ORIGIN = "http://cockpit.fixture";
 let contractMode = "v2.1";
 // 模擬 server 先回上一份結果（stale）、背景重跑完再回新結果：剩幾次回 stale。
 let workbenchStaleLeft = 0;
+/** 慢分頁競態檢核用：設了就由它決定 get_omnikit_workbench 的回應（可以卡住不回）。 */
+let workbenchOverride = null;
 const shieldEvents = [];
 let lastLaunchedPayload = null;
 let lastDeferredPayload = null;
@@ -361,7 +363,8 @@ async function openCockpit(browserType, contextOpts, path = "/cockpit.html?host=
         body = contractMode === "v2.0" ? COCKPIT_DOWNGRADED_V20 : COCKPIT_V21;
       } else if (cmd === "get_omnikit_doctor") body = DOCTOR_FIXTURE;
       else if (cmd === "get_omnikit_workbench") {
-        if (workbenchStaleLeft > 0) {
+        if (workbenchOverride) body = await workbenchOverride(payload);
+        else if (workbenchStaleLeft > 0) {
           workbenchStaleLeft -= 1;
           body = { ...WORKBENCH_FIXTURE, active_profile: "old-profile", cached_at: "2026-12-02T12:00:00Z", stale: true, refreshing: true };
         } else body = { ...WORKBENCH_FIXTURE, cached_at: "2026-12-02T12:30:00Z", stale: false };
@@ -577,6 +580,92 @@ let failed = false;
     autoUpdatedToFresh: /結果時間/.test(freshText) && !freshText.includes("old-profile"),
   };
   if (Object.values(report.checks.staleWhileRevalidate).some((v) => v !== true)) failed = true;
+
+  // PR #18 審查 R1：慢分頁的四個競態／狀態回歸
+  const wbText = () => page.locator("#workbench-content").innerText();
+  const wbNote = () => page.locator("#workbench-content [data-stale-note]").getAttribute("data-stale-note");
+  const reenterWorkbench = async () => {
+    await page.click('.ctab[data-tab="overview"]');
+    await page.click('.ctab[data-tab="workbench"]');
+  };
+  const wb = (profile, extra) => ({ ...WORKBENCH_FIXTURE, active_profile: profile, ...extra });
+  const races = {};
+
+  // (1) 舊回應晚到：使用者按重新載入已拿到新資料後，卡住的舊請求回來不能蓋掉它
+  let releaseOld;
+  let n = 0;
+  workbenchOverride = async (payload) => {
+    n += 1;
+    if (payload.force) return wb("NEW-FRESH", { cached_at: "2026-12-09T02:00:00Z", stale: false });
+    await new Promise((r) => (releaseOld = r));
+    return wb("OLD-LATE", { cached_at: "2026-12-09T01:00:00Z", stale: true, refreshing: true });
+  };
+  await reenterWorkbench();
+  await page.waitForTimeout(80);
+  await page.click("#btn-reload-workbench");
+  await page.waitForFunction(() => document.getElementById("workbench-content")?.innerText.includes("NEW-FRESH"));
+  releaseOld();
+  await page.waitForTimeout(200);
+  races.lateOldResponseDropped = (await wbText()).includes("NEW-FRESH") && (await wbNote()) === "fresh";
+
+  // (2) 重疊的補取：兩筆卡住的 stale 回應都回來、再按重新載入拿到新資料後，不能還有計時器在背景偷打
+  const held = [];
+  let afterFresh = 0;
+  let gotFresh = false;
+  workbenchOverride = async (payload) => {
+    if (payload.force) {
+      gotFresh = true;
+      return wb("FRESH-DONE", { cached_at: "2026-12-09T03:00:00Z", stale: false });
+    }
+    if (gotFresh) {
+      afterFresh += 1;
+      return wb("FRESH-DONE", { cached_at: "2026-12-09T03:00:00Z", stale: false });
+    }
+    await new Promise((r) => held.push(r));
+    return wb("STALE-P", { cached_at: "2026-12-09T01:00:00Z", stale: true, refreshing: true });
+  };
+  await reenterWorkbench();
+  await reenterWorkbench();
+  await page.waitForTimeout(80);
+  for (const r of held.splice(0)) {
+    r();
+    await page.waitForTimeout(100);
+  }
+  await page.click("#btn-reload-workbench");
+  await page.waitForFunction(() => document.getElementById("workbench-content")?.innerText.includes("FRESH-DONE"));
+  await page.waitForTimeout(2400);
+  races.noGhostPollAfterFresh = afterFresh === 0;
+
+  // (3) 回應沒有 cached_at（Tauri 版）：失敗後恢復、內容更新，切回分頁都要畫出來
+  const tauriLike = [{ ok: false, error: "kit.py 暫時失敗" }, wb("TAURI-V1"), wb("TAURI-V2")];
+  workbenchOverride = async () => tauriLike.shift() ?? wb("TAURI-V2");
+  await page.click("#btn-reload-workbench");
+  await page.waitForFunction(() => document.getElementById("workbench-content")?.innerText.includes("kit.py 暫時失敗"));
+  await reenterWorkbench();
+  await page.waitForFunction(() => document.getElementById("workbench-content")?.innerText.includes("TAURI-V1"), null, { timeout: 3000 }).catch(() => {});
+  races.recoversWithoutCachedAt = (await wbText()).includes("TAURI-V1");
+  await reenterWorkbench();
+  await page.waitForFunction(() => document.getElementById("workbench-content")?.innerText.includes("TAURI-V2"), null, { timeout: 3000 }).catch(() => {});
+  races.repaintsChangedContentWithoutCachedAt = (await wbText()).includes("TAURI-V2");
+
+  // (4) server 說是上一份、但沒有在重跑：不能寫「更新中」，也不該空轉補取
+  let stuckCalls = 0;
+  workbenchOverride = async () => {
+    stuckCalls += 1;
+    return wb("STUCK", { cached_at: "2026-12-09T01:00:00Z", stale: true, refreshing: false });
+  };
+  await reenterWorkbench();
+  await page.waitForSelector('#workbench-content [data-stale-note="stuck"]', { timeout: 3000 }).catch(() => {});
+  const stuckText = await wbText();
+  await page.waitForTimeout(2400);
+  races.staleNotRefreshingSaysSo = (await wbNote()) === "stuck" && !stuckText.includes("更新中");
+  races.staleNotRefreshingStopsPolling = stuckCalls === 1;
+
+  workbenchOverride = null;
+  await page.click("#btn-reload-workbench");
+  await page.waitForSelector('#workbench-content [data-stale-note="fresh"]');
+  report.checks.slowTabRaces = races;
+  if (Object.values(races).some((v) => v !== true)) failed = true;
 
   // Tab 4: Dispatch Stats & Self-Evolution
   await page.click('.ctab[data-tab="dispatch"]');

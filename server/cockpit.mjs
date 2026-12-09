@@ -253,15 +253,16 @@ export function runProcessJson(bin, args, { cwd, env, stdinText = null, timeoutM
       const trimmed = stdout.trim();
       if (code !== 0) {
         const errTail = stderr.trim().split(/\r?\n/).pop() || trimmed.split(/\r?\n/).pop() || `exit ${code}`;
-        // 有些唯讀 CLI 用非 0 結束碼表示「檢查結果有問題」而不是「執行失敗」（例如 doctor.py 有 FAIL 時 exit 1），
-        // stdout 仍是完整 JSON：帶回去讓呼叫端自己判斷，`ok` 維持 false。
-        let data = null;
+        // 非 0 一律是失敗：`data` 維持 null，沒有特別處理的呼叫端不會把失敗行程的輸出當成結果。
+        // 少數 CLI 用結束碼表示「檢查結果有問題」而不是「執行失敗」（doctor.py 有 FAIL 時 exit 1），
+        // stdout 仍是完整 JSON：另外放在 `failedData`，只有明確要它的呼叫端（getOmniKitDoctor）會看。
+        let failedData = null;
         if (trimmed) {
           try {
-            data = JSON.parse(trimmed);
+            failedData = JSON.parse(trimmed);
           } catch {}
         }
-        finish({ ok: false, code: code ?? -1, data, error: errTail.slice(0, 260) });
+        finish({ ok: false, code: code ?? -1, data: null, failedData, error: errTail.slice(0, 260) });
         return;
       }
       if (!trimmed) {
@@ -443,21 +444,23 @@ function swrRead(entry, { force = false, load, gate = null }) {
     }
     return entry.inFlight;
   };
-  const stamped = (value, extra) => ({ ...value, cached_at: new Date(entry.valueAt).toISOString(), stale: false, ...extra });
-  const settle = (res) => (res.ran ? stamped(res.value) : res.value);
+  // 回出去的一律是副本：呼叫端改它不會動到快取裡的那一份。
+  const stamped = (value, extra) => ({ ...structuredClone(value), cached_at: new Date(entry.valueAt).toISOString(), stale: false, ...extra });
+  const settle = (res) => (res.ran ? stamped(res.value) : structuredClone(res.value));
   const now = Date.now();
   if (!force && entry.value) {
     if (now - entry.valueAt < entry.freshMs) return Promise.resolve(stamped(entry.value));
     const backingOff = Boolean(entry.failure) && now - entry.failureAt < FAILURE_BACKOFF_MS;
-    const flight = backingOff ? null : start();
+    // 已經有一支在跑（例如別人按了強制重跑）就算在更新中，退避只擋「再開一支」。
+    const flight = entry.inFlight || (backingOff ? null : start());
     flight?.catch(() => {});
-    return Promise.resolve(
-      stamped(entry.value, { stale: true, refreshing: Boolean(flight), ...(entry.failure ? { refresh_error: entry.failure.error || "更新失敗" } : {}) }),
-    );
+    // 上一次失敗只在退避中、而且沒有新的一支在跑時才提：已經在重跑就不再顯示舊錯誤。
+    const refreshError = backingOff && !flight ? { refresh_error: entry.failure.error || "更新失敗" } : {};
+    return Promise.resolve(stamped(entry.value, { stale: true, refreshing: Boolean(flight), ...refreshError }));
   }
-  if (!force && entry.failure && now - entry.failureAt < FAILURE_BACKOFF_MS) return Promise.resolve(entry.failure);
+  if (!force && entry.failure && now - entry.failureAt < FAILURE_BACKOFF_MS) return Promise.resolve(structuredClone(entry.failure));
   const flight = start();
-  return flight ? flight.then(settle) : Promise.resolve(gate.busyValue);
+  return flight ? flight.then(settle) : Promise.resolve(structuredClone(gate.busyValue));
 }
 
 let doctorEntry = createSwrEntry(DOCTOR_FRESH_MS);
@@ -493,17 +496,18 @@ export function getOmniKitDoctor({ force = false, omnikitRoot = findOmniKitRoot(
       if (!omnikitRoot) return { ran: false, value: { ok: false, error: "找不到 OmniKit 倉庫目錄", ...DOCTOR_EMPTY } };
       const script = join(omnikitRoot, "engine", "scripts", "doctor.py");
       const res = await run(findUv(), ["run", script, "--no-lists", "--json"], { cwd: omnikitRoot, timeoutMs: 25_000 });
-      // doctor.py 只要有一條 FAIL 就 exit 1，但 stdout 仍是完整的檢查列：有列就是跑成功了。
-      if (!Array.isArray(res.data)) {
-        return { ran: false, value: { ok: false, error: res.error || "doctor.py 執行失敗", ...DOCTOR_EMPTY } };
-      }
-      const rows = res.data;
+      // doctor.py 只要有一條 FAIL 就 exit 1，但 stdout 仍是完整的檢查列。只有「結束碼 1 而且真的有 FAIL 列」
+      // 才當成檢查結果；其他非 0（當掉、被中斷、exit 1 卻沒有 FAIL 列）一律是執行失敗，不能顯示成健檢通過。
+      const failed = { ran: false, value: { ok: false, error: res.error || "doctor.py 執行失敗", ...DOCTOR_EMPTY } };
+      const rows = res.ok ? res.data : res.code === 1 ? res.failedData : null;
+      if (!Array.isArray(rows)) return failed;
       const counts = { ok: 0, warn: 0, fail: 0, unknown: 0 };
       for (const r of rows) {
         const st = r?.status;
         if (st === "ok" || st === "warn" || st === "fail") counts[st] += 1;
         else counts.unknown += 1;
       }
+      if (!res.ok && counts.fail === 0) return failed;
       return {
         ran: true,
         value: {
@@ -565,7 +569,8 @@ export function getOmniKitDispatchStats({ force = false, omnikitRoot = findOmniK
         run(findUv(), ["run", "--with", "pyyaml", dispScript, "pending", "--json"], { cwd: omnikitRoot }),
       ]);
       const ok = statsRes.ok && Boolean(statsRes.data && typeof statsRes.data === "object");
-      const cards = (res) => (Array.isArray(res.data) ? res.data : Array.isArray(res.data?.items) ? res.data.items : []);
+      // 失敗的行程（非 0）不算數：就算 stdout 剛好是 JSON 也不能當成卡片。
+      const cards = (res) => (!res.ok ? [] : Array.isArray(res.data) ? res.data : Array.isArray(res.data?.items) ? res.data.items : []);
       return {
         ran: ok,
         value: {
@@ -614,25 +619,26 @@ export function searchOmniKitMem(
   const cacheKey = `${cleanPid ? targetPid : "*"}\u0000${cleanQ}`;
 
   let entry = memEntries.get(cacheKey);
-  if (entry) memEntries.delete(cacheKey); // 重新插到最後：最近用過的最晚被擠掉
-  else {
-    entry = createSwrEntry(MEM_FRESH_MS);
-    while (memEntries.size >= MEM_CACHE_MAX_ENTRIES) {
-      const oldest = [...memEntries.entries()].find(([, e]) => !e.inFlight)?.[0];
-      if (oldest === undefined) break;
-      memEntries.delete(oldest);
-    }
+  if (entry) {
+    memEntries.delete(cacheKey); // 重新插到最後：最近用過的最晚被擠掉
+    memEntries.set(cacheKey, entry);
+  } else {
+    entry = createSwrEntry(MEM_FRESH_MS); // 先不放進快取：確定放行、真的要跑了才佔位置
   }
-  memEntries.set(cacheKey, entry);
 
   // 併發上限只擋「要新開一支 mem.py」的查詢；已經在跑（single-flight）或還新鮮的不受影響。
   const gate = {
     acquire: () => {
-      if (memActiveCount >= MEM_MAX_CONCURRENCY) {
-        if (!entry.value && !entry.failure) memEntries.delete(cacheKey); // 沒跑成的空殼不佔快取位置
-        return false;
-      }
+      if (memActiveCount >= MEM_MAX_CONCURRENCY) return false; // 被擋下的查詢不佔位置，也不擠掉別人的有效結果
       memActiveCount += 1;
+      if (!memEntries.has(cacheKey)) {
+        while (memEntries.size >= MEM_CACHE_MAX_ENTRIES) {
+          const oldest = [...memEntries.entries()].find(([, e]) => !e.inFlight)?.[0];
+          if (oldest === undefined) break;
+          memEntries.delete(oldest);
+        }
+        memEntries.set(cacheKey, entry);
+      }
       return true;
     },
     release: () => {

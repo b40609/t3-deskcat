@@ -330,6 +330,7 @@ fn sanitize_branch(raw: &str, fallback_id: &str) -> String {
 /// `doctor.py` 有任一 FAIL 就 exit 1，但 stdout 是完整的檢查列，丟掉它 Doctor 分頁就整頁失敗。
 struct ProcOutput {
     exit_error: Option<String>,
+    exit_code: Option<i32>,
     value: Value,
 }
 
@@ -357,7 +358,7 @@ fn interpret_process_output(success: bool, code: Option<i32>, stdout: &str, stde
             Err(_) => Value::Null,
         }
     };
-    ProcOutput { exit_error, value }
+    ProcOutput { exit_error, exit_code: code, value }
 }
 
 async fn run_process_json(
@@ -433,11 +434,13 @@ fn doctor_failure(error: String) -> Value {
     })
 }
 
-/// 把 `doctor.py --json` 的輸出整理成 Doctor 分頁要的資料。只要拿到檢查列（陣列）就照常顯示，
-/// 不看結束碼；`ok` 只代表「沒有 FAIL」。
+/// 把 `doctor.py --json` 的輸出整理成 Doctor 分頁要的資料；`ok` 只代表「沒有 FAIL」。
+/// doctor.py 用結束碼 1 表示「有檢查列是 FAIL」：只有「結束碼 1 而且真的有 FAIL 列」才把非 0 當成檢查結果，
+/// 其他非 0（當掉、被中斷、exit 1 卻沒有 FAIL 列）一律是執行失敗，不能顯示成健檢通過。
 fn doctor_view(out: ProcOutput) -> Value {
-    let Value::Array(rows) = out.value else {
-        return doctor_failure(out.exit_error.unwrap_or_else(|| "doctor.py 執行失敗".into()));
+    let ProcOutput { exit_error, exit_code, value } = out;
+    let Value::Array(rows) = value else {
+        return doctor_failure(exit_error.unwrap_or_else(|| "doctor.py 執行失敗".into()));
     };
     let (mut ok_c, mut warn_c, mut fail_c, mut unk_c) = (0usize, 0usize, 0usize, 0usize);
     let mut startup_budget = Vec::new();
@@ -455,6 +458,11 @@ fn doctor_view(out: ProcOutput) -> Value {
             Some("自我迭代") => self_evolution.push(r.clone()),
             Some("規則" | "專案規則" | "記憶核心") => rules_rows.push(r.clone()),
             _ => {}
+        }
+    }
+    if let Some(err) = exit_error {
+        if exit_code != Some(1) || fail_c == 0 {
+            return doctor_failure(err);
         }
     }
     json!({
@@ -1216,6 +1224,38 @@ mod tests {
         // 結束碼 0 但輸出不是陣列：不是檢查結果，照舊回報失敗。
         let odd = doctor_view(interpret_process_output(true, Some(0), "{\"note\": 1}", ""));
         assert_eq!(odd["error"], "doctor.py 執行失敗");
+    }
+
+    // PR #18 審查 R1：非 0 結束但沒有 FAIL 列（當掉時剛好印出 [] 或只有 ok 列）不能顯示成健檢通過。
+    #[test]
+    fn doctor_only_trusts_exit_1_with_a_fail_row() {
+        let ok_row = r#"{"area": "規則", "name": "a", "status": "ok"}"#;
+        let fail_row = r#"{"area": "規則", "name": "b", "status": "fail"}"#;
+        let cases: [(Option<i32>, String, bool); 7] = [
+            (Some(2), "[]".into(), false),
+            (Some(2), format!("[{ok_row}]"), false),
+            (Some(2), format!("[{ok_row}, {fail_row}]"), false),
+            (Some(1), "[]".into(), false),
+            (Some(1), format!("[{ok_row}]"), false),
+            (Some(1), format!("[{ok_row}, {fail_row}]"), true),
+            (None, format!("[{fail_row}]"), false),
+        ];
+        for (code, stdout, shown) in cases {
+            let view = doctor_view(interpret_process_output(false, code, &stdout, "fatal crash"));
+            let label = format!("exit {code:?} / {stdout}");
+            assert_eq!(view["ok"], false, "{label}");
+            assert_eq!(view["error"].is_null(), shown, "{label}");
+            assert_eq!(!view["rows"].as_array().unwrap().is_empty(), shown, "{label}");
+            if !shown {
+                assert!(view["error"].as_str().unwrap().ends_with("fatal crash"), "{label}");
+                // 執行失敗走短效期，很快會重試
+                assert!(TimedCache::make_slot(view).expires_at <= Instant::now() + NEGATIVE_CACHE_TTL, "{label}");
+            }
+        }
+        // 結束碼 0：照常，沒有 FAIL 就是 ok
+        let clean = doctor_view(interpret_process_output(true, Some(0), &format!("[{ok_row}]"), ""));
+        assert_eq!(clean["ok"], true);
+        assert!(clean["error"].is_null());
     }
 
     #[test]

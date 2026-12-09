@@ -167,3 +167,37 @@ test("用量帳本吃掃描結果與自己同步走訪，算出同一份快照",
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// PR #18 審查 R1：同一個 accountId 有兩個來源時，原本是「走訪比較慢的那個蓋掉另一個」，結果跟 I/O 快慢有關。
+test("同一個帳號有多個來源：各算各的，帳本經掃描結果與同步走訪相同，活躍時間取全部裡最新的", async () => {
+  const root = mkdtempSync(join(tmpdir(), "deskcat-scan-dup-"));
+  try {
+    const big = join(root, "big");
+    const small = join(root, "small");
+    const now = Math.floor(Date.now() / 1000);
+    const line = (id) =>
+      `${JSON.stringify({ type: "assistant", timestamp: new Date((now - 60) * 1000).toISOString(), requestId: id, message: { id, model: "claude-fable-5-2", usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } })}\n`;
+    for (let i = 0; i < 40; i++) {
+      mkdirSync(join(big, "projects", `p${i}`, "sub"), { recursive: true });
+      writeFileSync(join(big, "projects", `p${i}`, "sub", "a.jsonl"), line(`big-${i}`), "utf8");
+    }
+    mkdirSync(join(small, "projects"), { recursive: true });
+    writeFileSync(join(small, "projects", "only.jsonl"), line("small-1"), "utf8");
+    const t = now - 5;
+    utimesSync(join(small, "projects", "only.jsonl"), t, t);
+    const a = { kind: "claude", accountId: "claude:dup", configDir: big };
+    const b = { kind: "claude", accountId: "claude:dup", configDir: small };
+    for (const sources of [[a, b], [b, a]]) {
+      const scan = await scanTranscripts(sources);
+      assert.equal(scan.usageFiles(a, 0).length, 40);
+      assert.deepEqual(scan.usageFiles(b, 0).map((p) => basename(p)), ["only.jsonl"]);
+      const viaSync = new UsageLedger(join(root, "sync.json")).computeSnapshot(sources, now);
+      const viaScan = new UsageLedger(join(root, "scan.json")).computeSnapshot(sources, now, (s, since) => scan.usageFiles(s, since));
+      assert.equal(viaSync.today["claude:dup"].requests, 41);
+      assert.deepEqual(viaScan, viaSync);
+      assert.ok(scan.activityTs("claude:dup") >= t, "活躍時間要看得到兩個來源");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

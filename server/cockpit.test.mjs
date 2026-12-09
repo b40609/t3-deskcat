@@ -10,6 +10,7 @@ import {
   CockpitSnapshotReader,
   findOmniKitRoot,
   getOmniKitCockpit,
+  getOmniKitDispatchStats,
   getOmniKitDoctor,
   getOmniKitWorkbench,
   isContractAtLeast21,
@@ -732,14 +733,16 @@ test("setOmniKitThreadDeferred truncates title/note by Unicode code points witho
 
 // ------------------------------------------------------------------ 2026-12-09：Doctor 結束碼與 stale-while-revalidate
 
-test("runProcessJson：非 0 結束碼但 stdout 是合法 JSON 時帶回 data，ok 仍為 false", async () => {
+test("runProcessJson：非 0 結束碼一律 data=null；stdout 的 JSON 另放 failedData，只有明確要它的呼叫端會看", async () => {
   const withJson = await runProcessJson(process.execPath, ["-e", 'console.log(JSON.stringify([{status:"fail",item:"x"}]));process.exit(1)']);
   assert.equal(withJson.ok, false);
   assert.equal(withJson.code, 1);
-  assert.deepEqual(withJson.data, [{ status: "fail", item: "x" }]);
+  assert.equal(withJson.data, null, "失敗行程的輸出不能出現在 data（其他呼叫端只看 data）");
+  assert.deepEqual(withJson.failedData, [{ status: "fail", item: "x" }]);
   const noJson = await runProcessJson(process.execPath, ["-e", 'console.error("boom");process.exit(2)']);
   assert.equal(noJson.ok, false);
   assert.equal(noJson.data, null);
+  assert.equal(noJson.failedData, null);
   assert.equal(noJson.error, "boom");
 });
 
@@ -751,10 +754,10 @@ test("Doctor：有 FAIL 時 doctor.py exit 1，仍要顯示完整檢查列，且
     { area: "T3 健康", status: "fail", item: "備援模型", detail: "漏設思考程度" },
     { area: "自我迭代", status: "warn", item: "到期巡檢", detail: "即將到期" },
   ];
-  // 真實 runProcessJson 對 exit 1 的回傳形狀：ok=false、data=完整列、error=stdout 最後一行
+  // 真實 runProcessJson 對 exit 1 的回傳形狀：ok=false、data=null、failedData=完整列、error=stdout 最後一行
   const run = async () => {
     spawns += 1;
-    return { ok: false, code: 1, data: rows, error: "]" };
+    return { ok: false, code: 1, data: null, failedData: rows, error: "]" };
   };
   const first = await getOmniKitDoctor({ omnikitRoot: "X:/fake-omnikit", run });
   assert.equal(first.error, null, "檢查有 FAIL 不是執行失敗，不能把 stdout 最後一行當錯誤訊息");
@@ -851,4 +854,153 @@ test("開指揮台預熱：閒置超過 1 分鐘後第一次活動暖三個慢�
   assert.equal(noteCockpitActivity(deps), false, "30 秒輪詢不算重新開啟");
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(scripts.length, count);
+});
+
+// ------------------------------------------------------------------ 2026-12-09：PR #18 跨家審查 R1 的回歸
+
+test("Doctor：只有「exit 1 而且有 FAIL 列」算檢查結果；其他非 0 一律是執行失敗，不能顯示成健檢通過", async () => {
+  const okRow = { area: "規則", status: "ok", item: "a", detail: "ok" };
+  const failRow = { area: "規則", status: "fail", item: "b", detail: "壞了" };
+  const cases = [
+    // [結束碼, stdout 的列, 預期是否當成檢查結果]
+    [2, [], false], // 當掉但剛好印出空陣列
+    [2, [okRow], false], // 當掉、沒有 FAIL 列
+    [2, [okRow, failRow], false], // 結束碼不是 doctor.py 的「有 FAIL」
+    [1, [], false], // exit 1 卻沒有任何列
+    [1, [okRow], false], // exit 1 卻沒有 FAIL 列
+    [1, [okRow, failRow], true],
+    [-1, [failRow], false], // 被訊號中斷
+  ];
+  for (const [code, rows, shown] of cases) {
+    resetCockpitCliCachesForTest();
+    let spawns = 0;
+    const run = async () => {
+      spawns += 1;
+      return { ok: false, code, data: null, failedData: rows, error: "fatal crash" };
+    };
+    const res = await getOmniKitDoctor({ omnikitRoot: "X:/fake-omnikit", run });
+    const label = `exit ${code}、${rows.length} 列`;
+    assert.equal(res.ok, false, label);
+    assert.equal(res.rows.length, shown ? rows.length : 0, label);
+    assert.equal(res.error, shown ? null : "fatal crash", label);
+    // 執行失敗走 5 秒退避後要能重跑；檢查結果則照新鮮期快取
+    ageCockpitCliCachesForTest(10_000);
+    await getOmniKitDoctor({ omnikitRoot: "X:/fake-omnikit", run });
+    assert.equal(spawns, shown ? 1 : 2, label);
+  }
+  // 結束碼 0：照常，沒有 FAIL 就是 ok
+  resetCockpitCliCachesForTest();
+  const clean = await getOmniKitDoctor({ omnikitRoot: "X:/fake-omnikit", run: async () => ({ ok: true, code: 0, data: [okRow], error: null }) });
+  assert.equal(clean.ok, true);
+  assert.equal(clean.error, null);
+});
+
+test("分派統計：due／pending 指令非 0 結束時不算數，就算 stdout 剛好是 JSON 也不能變成卡片", async () => {
+  resetCockpitCliCachesForTest();
+  const res = await getOmniKitDispatchStats({
+    omnikitRoot: "X:/fake-omnikit",
+    run: async (_bin, args) =>
+      args.includes("stats")
+        ? runProcessJson(process.execPath, ["-e", "console.log(JSON.stringify({ total: 1 }))"])
+        : runProcessJson(process.execPath, ["-e", 'console.log(JSON.stringify([{ id: "BOGUS" }])); console.error("failed"); process.exit(1)']),
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.stats, { total: 1 });
+  assert.deepEqual(res.due_cards, []);
+  assert.deepEqual(res.pending_cards, []);
+});
+
+test("SWR：退避中有人強制重跑時算更新中；已經在重跑就不再提舊錯誤", async () => {
+  resetCockpitCliCachesForTest();
+  let mode = "ok";
+  let release;
+  const run = async () => {
+    if (mode === "ok") return { ok: true, code: 0, data: { active_profile: "v1", items: [] }, error: null };
+    if (mode === "fail") return { ok: false, code: 1, data: null, error: "transient fail" };
+    await new Promise((r) => (release = r));
+    return { ok: true, code: 0, data: { active_profile: "v2", items: [] }, error: null };
+  };
+  const opts = { omnikitRoot: "X:/fake-omnikit", run };
+  await getOmniKitWorkbench(opts);
+  mode = "fail";
+  ageCockpitCliCachesForTest(61_000);
+  await getOmniKitWorkbench(opts); // 觸發背景重跑（會失敗）
+  await new Promise((r) => setTimeout(r, 15));
+  const backingOff = await getOmniKitWorkbench(opts);
+  assert.deepEqual([backingOff.stale, backingOff.refreshing, backingOff.refresh_error], [true, false, "transient fail"]);
+
+  // (A) 退避期內有人強制重跑：並行的一般讀取要看到「更新中」，而且不再帶舊錯誤
+  mode = "slow";
+  const forced = getOmniKitWorkbench({ ...opts, force: true });
+  await new Promise((r) => setTimeout(r, 15));
+  const during = await getOmniKitWorkbench(opts);
+  assert.deepEqual([during.stale, during.refreshing, during.refresh_error], [true, true, undefined]);
+  release();
+  assert.equal((await forced).active_profile, "v2");
+
+  // (B) 很久以前的失敗：過了退避、下一輪背景重跑開始時不能還掛著舊錯誤
+  resetCockpitCliCachesForTest();
+  mode = "ok";
+  await getOmniKitWorkbench(opts);
+  mode = "fail";
+  const forcedFail = await getOmniKitWorkbench({ ...opts, force: true });
+  assert.equal(forcedFail.error, "transient fail");
+  ageCockpitCliCachesForTest(65_000);
+  mode = "slow";
+  const nextRound = await getOmniKitWorkbench(opts);
+  assert.deepEqual([nextRound.stale, nextRound.refreshing, nextRound.refresh_error], [true, true, undefined]);
+  release();
+  await new Promise((r) => setTimeout(r, 15));
+});
+
+test("SWR：回出去的是副本，呼叫端改它不會污染快取（成功值與失敗值都一樣）", async () => {
+  resetCockpitCliCachesForTest();
+  const never = async () => {
+    throw new Error("不該重跑");
+  };
+  const first = await getOmniKitWorkbench({
+    omnikitRoot: "X:/fake-omnikit",
+    run: async () => ({ ok: true, code: 0, data: { active_profile: "v1", items: [{ id: "orig" }] }, error: null }),
+  });
+  first.items.push({ id: "MUTATED" });
+  first.items[0].id = "MUTATED-TOO";
+  const second = await getOmniKitWorkbench({ omnikitRoot: "X:/fake-omnikit", run: never });
+  assert.deepEqual(second.items, [{ id: "orig" }]);
+
+  resetCockpitCliCachesForTest();
+  const err1 = await getOmniKitWorkbench({ omnikitRoot: "X:/fake-omnikit", run: async () => ({ ok: false, code: 1, data: null, error: "orig-err" }) });
+  err1.error = "MUTATED-ERR";
+  const err2 = await getOmniKitWorkbench({ omnikitRoot: "X:/fake-omnikit", run: never });
+  assert.notEqual(err1, err2);
+  assert.equal(err2.error, "orig-err");
+});
+
+test("記憶搜尋：因併發上限被擋下的查詢不佔快取位置，也不擠掉別人的有效結果", async () => {
+  resetCockpitCliCachesForTest();
+  const calls = [];
+  const okRun = async (_bin, args) => {
+    calls.push(args[3]);
+    return { ok: true, code: 0, data: { results: [{ doc_id: args[3] }] }, error: null };
+  };
+  const deps = { omnikitRoot: "X:/fake-omnikit" };
+  for (let i = 0; i < 32; i++) await searchOmniKitMem({ projectId: "OmniKit", query: `q-${i}` }, { ...deps, run: okRun });
+  const resolvers = [];
+  const slowRun = async (_bin, args) => {
+    calls.push(args[3]);
+    await new Promise((r) => resolvers.push(r));
+    return { ok: true, code: 0, data: { results: [] }, error: null };
+  };
+  // 兩支慢查詢佔滿併發：它們各擠掉一筆最舊的（q-0、q-1），這是正常的 LRU
+  const p1 = searchOmniKitMem({ projectId: "OmniKit", query: "slow-1" }, { ...deps, run: slowRun });
+  const p2 = searchOmniKitMem({ projectId: "OmniKit", query: "slow-2" }, { ...deps, run: slowRun });
+  await new Promise((r) => setTimeout(r, 15));
+  const busy = await searchOmniKitMem({ projectId: "OmniKit", query: "overflow" }, { ...deps, run: slowRun });
+  assert.equal(busy.ok, false);
+  resolvers.forEach((r) => r());
+  await Promise.all([p1, p2]);
+  const before = calls.length;
+  // 被擋下的 overflow 不該再擠掉下一筆（q-2）
+  const q2 = await searchOmniKitMem({ projectId: "OmniKit", query: "q-2" }, { ...deps, run: okRun });
+  assert.equal(q2.ok, true);
+  assert.equal(calls.length, before, "q-2 還在快取裡，不用重跑");
 });

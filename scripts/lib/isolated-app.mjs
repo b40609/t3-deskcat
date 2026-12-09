@@ -130,7 +130,8 @@ export async function startIsolatedApp(opts = {}) {
   symlinkSync(join(repoRoot, "node_modules"), join(APP, "node_modules"), "junction");
 
   if (opts.snapshot) writeFileSync(SNAP_PATH, JSON.stringify(opts.snapshot), "utf8");
-  if (opts.settings) writeFileSync(join(STATE_DIR, "settings.json"), JSON.stringify(opts.settings), "utf8");
+  // 臨時實例預設只聽 loopback：不在這台機器真實的 Tailscale 介面開埠（要測手機連線的腳本自己明確打開）。
+  writeFileSync(join(STATE_DIR, "settings.json"), JSON.stringify({ mobileEnabled: false, ...opts.settings }), "utf8");
   if (opts.setup) await opts.setup({ home: HOME, stateDir: STATE_DIR });
   // 自動接力固定關閉且沒有任何執行器：臨時實例永遠不會對外派工。
   writeFileSync(join(STATE_DIR, "auto-relay.json"), JSON.stringify({ enabled: false }), "utf8");
@@ -152,6 +153,8 @@ export async function startIsolatedApp(opts = {}) {
     "OMNIKIT_REPO_ROOT",
     "OMNIKIT_COCKPIT_PORT",
     "DESKCAT_AGY_LATCH_FILE",
+    "DESKCAT_AGY_PROFILES_DIR",
+    "XDG_CONFIG_HOME",
     "T3_DESKCAT_INCLUDE_AGY",
   ]) delete env[k];
   // OMNIKIT_STATE_DIR 明確指到獨立根：就算有 OmniKit 腳本被叫起來，也只會寫臨時目錄，絕不碰真實 ~/.omnikit
@@ -161,6 +164,8 @@ export async function startIsolatedApp(opts = {}) {
     HOME,
     APPDATA,
     LOCALAPPDATA,
+    // Windows 上有些程式用這兩個組出家目錄：一起指到獨立根
+    ...(/^[A-Za-z]:/.test(HOME) ? { HOMEDRIVE: HOME.slice(0, 2), HOMEPATH: HOME.slice(2) } : {}),
     OMNIKIT_STATE_DIR: join(HOME, ".omnikit"),
     DESKCAT_PORT: String(port),
     DESKCAT_INCLUDE_AGY: "0",

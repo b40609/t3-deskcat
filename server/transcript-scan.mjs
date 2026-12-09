@@ -66,9 +66,22 @@ export function usageSourceOf(acc) {
   return { kind: "antigravity", accountId: acc.id, brainDirs };
 }
 
+/** 一個來源的身分：帳號＋它讀的目錄。同一個帳號可以有多個來源（各算各的，和同步版逐一走訪一致）。 */
+function sourceKey(src) {
+  const where = src.kind === "antigravity" ? (src.brainDirs ?? []).join("|") : src.configDir;
+  return `${src.accountId}\u0000${src.kind}\u0000${where}`;
+}
+
 export class TranscriptScan {
-  constructor(byAccount) {
-    this.byAccount = byAccount;
+  /** @param entries 依 `sources` 原順序排好的 `{ key, accountId, kind, files }` */
+  constructor(entries) {
+    this.bySource = new Map();
+    this.byAccount = new Map();
+    for (const e of entries) {
+      this.bySource.set(e.key, e);
+      if (!this.byAccount.has(e.accountId)) this.byAccount.set(e.accountId, []);
+      this.byAccount.get(e.accountId).push(e);
+    }
   }
 
   has(accountId) {
@@ -77,7 +90,7 @@ export class TranscriptScan {
 
   /** 等同 usage.mjs `filesOf(src, sinceMs)`：這個來源在 `sinceMs` 之後有動過的紀錄檔。 */
   usageFiles(src, sinceMs) {
-    return (this.byAccount.get(src.accountId)?.files ?? []).filter((f) => f.mtimeMs >= sinceMs).map((f) => f.path);
+    return (this.bySource.get(sourceKey(src))?.files ?? []).filter((f) => f.mtimeMs >= sinceMs).map((f) => f.path);
   }
 
   /**
@@ -86,30 +99,32 @@ export class TranscriptScan {
    * Node 端原本漏了這個分支，Codex 帳號永遠被當閒置（600 秒才查一次額度，而不是使用中的 120 秒）。
    */
   activityTs(accountId) {
-    const entry = this.byAccount.get(accountId);
-    if (!entry) return 0;
     let latest = 0;
-    for (const f of entry.files) {
-      if (entry.kind === "claude" && f.level > CLAUDE_ACTIVITY_LEVELS) continue;
-      const t = Math.floor(f.mtimeMs / 1000);
-      if (t > latest) latest = t;
+    for (const entry of this.byAccount.get(accountId) ?? []) {
+      for (const f of entry.files) {
+        if (entry.kind === "claude" && f.level > CLAUDE_ACTIVITY_LEVELS) continue;
+        const t = Math.floor(f.mtimeMs / 1000);
+        if (t > latest) latest = t;
+      }
     }
     return latest;
   }
 }
 
-/** @param sources `usageSourceOf()` 的陣列。同一個 accountId 出現多次時以最後一個為準。 */
+/**
+ * @param sources `usageSourceOf()` 的陣列。結果只跟 `sources` 的內容有關，和各來源走訪完成的先後無關；
+ * 同一個 accountId 有多個來源時各自保留（`usageFiles(src)` 回該來源的檔案，`activityTs` 取全部裡最新的）。
+ */
 export async function scanTranscripts(sources) {
-  const byAccount = new Map();
-  await Promise.all(
+  const entries = await Promise.all(
     sources.map(async (src) => {
       const files = [];
       if (src.kind === "claude") await walkJsonl(join(src.configDir, "projects"), 1, CLAUDE_USAGE_LEVELS, files);
       else if (src.kind === "codex") await walkJsonl(join(src.configDir, "sessions"), 1, CODEX_USAGE_LEVELS, files);
       else if (src.kind === "antigravity") await Promise.all(src.brainDirs.map((bd) => walkAgTranscripts(bd, files)));
       files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)); // 平行走訪的完成順序不固定
-      byAccount.set(src.accountId, { kind: src.kind, files });
+      return { key: sourceKey(src), accountId: src.accountId, kind: src.kind, files };
     }),
   );
-  return new TranscriptScan(byAccount);
+  return new TranscriptScan(entries);
 }
