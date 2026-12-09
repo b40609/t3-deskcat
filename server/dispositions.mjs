@@ -258,9 +258,12 @@ export class DispositionStore {
     if (!KIND_SET.has(kind) || !projectId) throw httpError("缺少待決項目識別（kind、projectId）", 400);
     const key = dispositionKey(kind, projectId, threadId);
     if (prior) {
-      // A receipt written before the key was escaped still holds the old form of the same item's key.
-      const sameItem = prior.key === key
-        || (prior.key_v !== RECEIPT_KEY_VERSION && prior.key === legacyDispositionKey(kind, projectId, threadId));
+      // A receipt written before the key was escaped holds the old form of the key, so it is compared
+      // with the old form only; comparing it with the new form would match a different item
+      // (an old receipt for "a%7Cb" against a new request for "a|b").
+      const sameItem = prior.key_v === RECEIPT_KEY_VERSION
+        ? prior.key === key
+        : prior.key === legacyDispositionKey(kind, projectId, threadId);
       if (!sameItem || prior.action !== action || prior.by !== by) {
         throw httpError("這個 requestId 已用於其他處置", 409);
       }

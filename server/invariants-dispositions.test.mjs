@@ -414,6 +414,58 @@ test("回歸：升級前留下的回執（舊鍵）重送同一個 requestId 仍
   assert.throws(() => send("req-pct-0001", "claim", "needs_me", "proj", "t1"), (e) => e.code === 409);
 });
 
+test("回歸：舊回執只和舊鍵比；新鍵剛好等於舊回執鍵的別的項目重用 requestId 仍是 409", () => {
+  const store = newStore();
+  const old = (n, requestId, key) => ({
+    ok: true, receipt_id: `R0000${n}-${requestId.slice(0, 8)}`, request_id: requestId, key, action: "claim",
+    state: "claim", state_label: "已認領", rev: 1, changed: true, at: "2026-12-01T00:00:00.000Z", by: "desktop", effect: "e", replayed: false,
+  });
+  // 改版前處置過代號本身就含 "%7C"、"%25" 的項目，回執存的是沒跳脫的鍵。
+  writeFileSync(store.path, JSON.stringify({
+    version: 1,
+    seq: 3,
+    records: {},
+    receipts: [old(1, "req-old-pipe", "needs_me|a%7Cb|c"), old(2, "req-old-pct1", "sick|50%25|t"), old(3, "req-old-thrd", "needs_me|p|x%7Cy")],
+  }));
+  const send = (requestId, kind, projectId, threadId) =>
+    store.apply({ requestId, action: "claim", kind, projectId, threadId }, { isLoopback: true, attentionQueue: [] });
+  // 別的項目：新鍵剛好等於上面的舊鍵。
+  assert.throws(() => send("req-old-pipe", "needs_me", "a|b", "c"), (e) => e.code === 409);
+  assert.throws(() => send("req-old-pct1", "sick", "50%", "t"), (e) => e.code === 409);
+  assert.throws(() => send("req-old-thrd", "needs_me", "p", "x|y"), (e) => e.code === 409);
+  // 原本的項目重送照樣回原回執，鍵換成新格式。
+  const r = send("req-old-pipe", "needs_me", "a%7Cb", "c");
+  assert.deepEqual([r.replayed, r.receipt_id, r.key], [true, "R00001-req-old-", "needs_me|a%257Cb|c"]);
+  assert.equal(JSON.parse(readFileSync(store.path, "utf8")).seq, 3);
+});
+
+test("屬性：舊回執重用 requestId 時，只有兩個項目的舊鍵相同才算重送（和改版前一樣），其他一律 409", () => {
+  const legacy = (t) => `${t[0]}|${t[1]}|${t[2]}`;
+  fc.assert(
+    fc.property(triple, triple, (first, second) => {
+      fc.pre(first[1] !== "" && second[1] !== "");
+      const store = newStore();
+      const receipt = {
+        ok: true, receipt_id: "R00001-req-lega", request_id: "req-legacy-01", key: legacy(first), action: "claim",
+        state: "claim", state_label: "已認領", rev: 1, changed: true, at: "2026-12-01T00:00:00.000Z", by: "desktop", effect: "e", replayed: false,
+      };
+      writeFileSync(store.path, JSON.stringify({ version: 1, seq: 1, records: {}, receipts: [receipt] }));
+      const send = () => store.apply(
+        { requestId: "req-legacy-01", action: "claim", kind: second[0], projectId: second[1], threadId: second[2] },
+        { isLoopback: true, attentionQueue: [] },
+      );
+      if (legacy(first) === legacy(second)) {
+        const r = send();
+        assert.equal(r.replayed, true);
+        assert.equal(r.key, dispositionKey(...second));
+      } else {
+        assert.throws(send, (e) => e.code === 409);
+      }
+    }),
+    { numRuns: 300 },
+  );
+});
+
 test("屬性：新寫的回執只認自己的項目；長得像舊鍵的別的項目重用同一個 requestId 一律 409", () => {
   const check = (first, second) => {
     const same = first[0] === second[0] && first[1] === second[1] && first[2] === second[2];
