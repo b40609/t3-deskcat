@@ -2,6 +2,7 @@ import { call, getActionToken, isDesktop, isRemote, isTauri, RemoteError, saveSe
 import { setLang } from "./i18n";
 import type { AccountQuota, AppSettings, DashboardSnapshot } from "./types";
 import { quotaRowView, tightestWindow } from "../shared/cockpit-quota.mjs";
+import { dispositionKey as sharedDispositionKey } from "../shared/disposition-key.mjs";
 import { safeOpenUrl } from "./warroom";
 
 type TabKey = "overview" | "previews" | "memory" | "workbench" | "dispatch" | "doctor";
@@ -429,8 +430,7 @@ window.addEventListener("hashchange", () => {
   });
 });
 
-const dispositionKey = (item: Record<string, unknown>) =>
-  `${String(item.kind ?? "")}|${String(item.project_id ?? "")}|${String(item.thread_id ?? "")}`;
+const dispositionKey = (item: Record<string, unknown>) => sharedDispositionKey(item.kind, item.project_id, item.thread_id);
 
 function newRequestId(): string {
   const b = new Uint8Array(12);
