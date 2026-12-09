@@ -190,7 +190,7 @@ function findUv() {
 const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
 const MAX_STDERR_BYTES = 64 * 1024;
 
-function sliceCodePoints(value, maxCodePoints) {
+export function sliceCodePoints(value, maxCodePoints) {
   return Array.from(String(value ?? "")).slice(0, maxCodePoints).join("");
 }
 
