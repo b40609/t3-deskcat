@@ -876,14 +876,18 @@ let failed = false;
 
   // (a) 第一次給「2 秒後重設」的舊視窗，之後給重設後的新視窗
   let calls = 0;
-  const t0 = nowSec();
+  let resetAt = 0; // 第一次回應的當下才決定「3 秒後重設」，啟動瀏覽器花多久都不影響
   snapshotOverride = () => {
     calls += 1;
-    return calls === 1 ? claudeWith(t0 - 30, 40, t0 + 2) : claudeWith(nowSec(), 95, nowSec() + 18000);
+    if (calls === 1) {
+      resetAt = nowSec() + 3;
+      return claudeWith(nowSec() - 30, 40, resetAt);
+    }
+    return claudeWith(nowSec(), 95, nowSec() + 18000);
   };
   const a = await openCockpit(chromium, { viewport: { width: 1280, height: 860 } }, "/cockpit.html?host=desktop");
   const beforeReset = await claudeRowOf(a.page);
-  await a.page.waitForTimeout(2600);
+  await a.page.waitForTimeout(Math.max(0, (resetAt + 1) * 1000 - Date.now()) + 200); // 等到確定過了重設時間
   const afterRefresh = await refreshAndWait(a.page, (row) => row.pending === 0 && row.text.includes("剩餘 95%"));
   const callsA = calls;
   await a.browser.close();
@@ -900,6 +904,55 @@ let failed = false;
   // 503 那一次瀏覽器會記一筆資源載入失敗，那是這個情境刻意造成的；其他錯誤照樣算
   const unexpectedErrors = [...a.errors, ...b.errors].filter((e) => !/503/.test(e));
   await b.browser.close();
+
+  // (c) PR #19 審查 R2：開頁那次的 get_snapshot 很慢，比手動刷新的那一次晚回來，不能把新視窗蓋回舊的
+  calls = 0;
+  let releaseSlow;
+  const slowGate = new Promise((r) => (releaseSlow = r));
+  snapshotOverride = async () => {
+    calls += 1;
+    if (calls === 1) {
+      await slowGate;
+      return claudeWith(nowSec() - 300, 12, nowSec() - 60); // 已過重設時間的舊視窗
+    }
+    return claudeWith(nowSec(), 95, nowSec() + 18000);
+  };
+  const c = await openCockpit(chromium, { viewport: { width: 1280, height: 860 } }, "/cockpit.html?host=desktop");
+  const freshFirst = await refreshAndWait(c.page, (row) => row.source === "deskcat" && row.text.includes("剩餘 95%"));
+  releaseSlow();
+  await c.page.waitForTimeout(500);
+  const afterLateOld = await claudeRowOf(c.page);
+  await c.browser.close();
+
+  // (d) 使用者在 Doctor 分頁關掉開關時，剛好有一個輪詢的 get_snapshot 在途（帶著舊設定），回來後不能把開關彈回去
+  let blockNext = false;
+  let releasePoll;
+  const pollGate = new Promise((r) => (releasePoll = r));
+  let blocked = 0;
+  snapshotOverride = async () => {
+    if (blockNext) {
+      blockNext = false;
+      blocked += 1;
+      await pollGate;
+    }
+    return SNAPSHOT_SETTINGS; // showPet: true
+  };
+  const d = await openCockpit(chromium, { viewport: { width: 1280, height: 860 } }, "/cockpit.html?host=desktop");
+  await d.page.click('.ctab[data-tab="doctor"]');
+  await d.page.waitForSelector("#chk-deskcat-pet", { timeout: 10000 });
+  await d.page.waitForTimeout(300);
+  const checkedAtStart = await d.page.locator("#chk-deskcat-pet").isChecked();
+  blockNext = true;
+  await d.page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  for (let i = 0; i < 30 && blocked === 0; i += 1) await d.page.waitForTimeout(100);
+  await d.page.click("#chk-deskcat-pet");
+  await d.page.waitForTimeout(300);
+  const checkedAfterUser = await d.page.locator("#chk-deskcat-pet").isChecked();
+  releasePoll();
+  await d.page.waitForTimeout(500);
+  const checkedAfterLatePoll = await d.page.locator("#chk-deskcat-pet").isChecked();
+  unexpectedErrors.push(...[...c.errors, ...d.errors].filter((e) => !/503/.test(e)));
+  await d.browser.close();
   snapshotOverride = null;
 
   report.checks.deskSnapshotRefresh = {
@@ -908,6 +961,9 @@ let failed = false;
     refreshRefetchesSnapshot: callsA >= 2,
     failedFirstLoadFallsBackToCollector: afterFailedLoad?.source === "collector",
     refreshRecoversDeskcatWindows: afterRecovery?.source === "deskcat",
+    lateOldSnapshotDoesNotRevert: freshFirst?.pending === 0 && afterLateOld?.pending === 0 && !!afterLateOld?.text.includes("剩餘 95%"),
+    pollWasInFlightDuringToggle: blocked === 1 && checkedAtStart === true && checkedAfterUser === false,
+    lateSnapshotKeepsUserToggle: checkedAfterLatePoll === false,
     noUnexpectedErrors: unexpectedErrors.length === 0,
   };
   if (unexpectedErrors.length) report.checks.deskSnapshotRefreshErrors = unexpectedErrors;

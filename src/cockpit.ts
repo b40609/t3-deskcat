@@ -2557,18 +2557,29 @@ function switchTab(next: TabKey) {
   }
 }
 
+let deskSnapshotSeq = 0;
+/** 讓所有在途的 `loadDeskSnapshot()` 作廢，回傳新的序號。 */
+function bumpDeskSnapshotSeq(): number {
+  deskSnapshotSeq += 1;
+  return deskSnapshotSeq;
+}
+
 /**
  * DeskCat 面板的帳號視窗與外觀設定。總覽的 Claude／Codex 額度列靠它逐視窗顯示，
  * 所以開頁、按「刷新快照」、每 30 秒輪詢都要重抓：只抓開頁那一次的話，頁面開著跨過重設時間後
  * 會一直卡在「已過重設時間，待更新」，開頁那次剛好失敗也永遠切不回逐視窗。失敗就沿用上一份。
  */
 async function loadDeskSnapshot(): Promise<void> {
+  // 開頁、手動刷新、輪詢會同時發出好幾個請求，回來的順序不一定：只採用最後發出的那一個。
+  // 使用者在 Doctor 分頁改設定時也會把序號往前推（見 bumpDeskSnapshotSeq），在途的舊快照就不會把剛改的值蓋回去。
+  const seq = bumpDeskSnapshotSeq();
   let snap: DashboardSnapshot;
   try {
     snap = await call<DashboardSnapshot>("get_snapshot");
   } catch {
     return;
   }
+  if (seq !== deskSnapshotSeq) return;
   if (snap?.settings && JSON.stringify(snap.settings) !== JSON.stringify(appSettings)) {
     appSettings = snap.settings;
     applyAppearance(appSettings);
@@ -3072,12 +3083,15 @@ function bindEvents() {
         petPrivacyMask: target.id === "chk-deskcat-privacy" ? target.checked : appSettings.petPrivacyMask,
       };
       appSettings = next;
+      bumpDeskSnapshotSeq(); // 在途的快照是改之前的設定，不能讓它蓋回來
       const patch = target.id === "chk-deskcat-pet" ? { showPet: next.showPet } : { petPrivacyMask: next.petPrivacyMask };
       try {
         await saveSettings(patch, next as unknown as Record<string, unknown>);
         showToast(target.id === "chk-deskcat-pet" ? (target.checked ? "已開啟桌面浮動卡片" : "已關閉桌面浮動卡片") : "已更新密碼遮爪設定");
       } catch (err) {
         showToast(`儲存設定失敗：${(err as Error).message}`);
+      } finally {
+        bumpDeskSnapshotSeq(); // 儲存期間發出的快照可能比寫入早到伺服器，一樣不採用
       }
     }
   });

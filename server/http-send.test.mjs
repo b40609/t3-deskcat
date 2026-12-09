@@ -297,7 +297,7 @@ function lockyFs(plan) {
     ...nodeFs,
     openSync(path, flags) {
       calls.open += 1;
-      const code = plan[calls.open - 1];
+      const code = calls.unlocked ? null : plan[calls.open - 1];
       if (code) throw Object.assign(new Error(`${code}: simulated`), { code });
       return nodeFs.openSync(path, flags);
     },
@@ -350,8 +350,9 @@ test("屬性：靜態檔快取的 get() 遇到任何開檔錯誤序列都不丟�
             assert.deepEqual(got, { unavailable: true });
           }
           assert.ok(calls.slept.length <= retries, "同步等待不超過重試額度");
-          // 鎖解開之後下一次就拿到新內容
-          if (!readsNew) assert.deepEqual(createStaticCache().get(file, type).buf, Buffer.from(v2));
+          // 鎖解開之後，同一個快取下一次就拿到新內容（不會一直送上一份）
+          calls.unlocked = true;
+          assert.deepEqual(cache.get(file, type).buf, Buffer.from(v2));
         },
       ),
       { numRuns: 60 },
