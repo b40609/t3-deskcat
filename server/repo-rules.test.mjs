@@ -34,21 +34,39 @@ function walkFiles(root) {
   return out.sort();
 }
 
-/** repo 會提交的檔案：已追蹤的加上沒被 .gitignore 忽略的新檔（相對路徑、正斜線）。 */
+/**
+ * 在 `cwd` 跑 git。拿掉所有 `GIT_` 開頭的環境變數：在 git hook 裡跑 `npm test` 時，
+ * `GIT_DIR`、`GIT_INDEX_FILE` 這類變數會讓 git 改去操作別的 repo。
+ */
+function git(args, cwd) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  return execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64 * 1024 * 1024 });
+}
+
+/**
+ * repo 會提交的檔案：已追蹤的加上沒被 .gitignore 忽略的新檔（相對路徑、正斜線）。
+ * 只認 repo 裡的 .gitignore，不吃個人的全域忽略清單（core.excludesFile）和 .git/info/exclude，結果才不會因機器而異。
+ * `root` 不是 repo 根目錄（例如沒有 .git 的複本放在別的 repo 底下）或沒有 git 時，改成走訪目錄。
+ */
 function listFiles(root) {
   let listed;
   try {
-    listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
-      cwd: root,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      maxBuffer: 64 * 1024 * 1024,
-    });
+    if (git(["rev-parse", "--show-prefix"], root).trim() !== "") return walkFiles(root);
+    listed = git(["ls-files", "-z", "--cached", "--others", "--exclude-per-directory=.gitignore"], root);
   } catch {
     return walkFiles(root);
   }
   return [...new Set(listed.split("\0").filter(Boolean))].filter((rel) => existsSync(join(root, rel))).sort();
 }
+
+const HAS_GIT = (() => {
+  try {
+    git(["--version"], ROOT);
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
 const ALL_FILES = listFiles(ROOT);
 /** `dir` 底下（或整個 repo，dir 為 ""）符合條件的檔案。 */
@@ -71,18 +89,41 @@ function eachNode(node, visit) {
 
 const stringValue = (node) => (node && ts.isStringLiteralLike(node) ? node.text : null);
 
-/** `cmd === "xxx"`（或反過來寫）裡的指令名稱。 */
-function comparedCommands(source, name) {
-  const out = new Set();
-  eachNode(parse(source, name), (node) => {
-    if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken) return;
-    for (const [id, lit] of [[node.left, node.right], [node.right, node.left]]) {
-      const value = stringValue(lit);
-      if (ts.isIdentifier(id) && id.text === "cmd" && value) out.add(value);
-    }
+/** 叫 `fnName` 的函式（函式宣告、方法，或指定給同名變數的函式）。 */
+function functionsNamed(sf, fnName) {
+  const out = [];
+  eachNode(sf, (node) => {
+    if ((ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isMethodDeclaration(node)) && node.name?.text === fnName) out.push(node);
+    else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === fnName &&
+      node.initializer && (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))) out.push(node.initializer);
   });
   return out;
 }
+
+/** `fnName` 函式裡 `cmd === "xxx"`（或反過來寫）的指令名稱；同一檔其他函式裡的 `cmd` 是別的東西，不算。 */
+function comparedCommands(source, name, fnName) {
+  const scopes = functionsNamed(parse(source, name), fnName);
+  if (!scopes.length) throw new Error(`${name} 裡找不到 ${fnName}`);
+  const out = new Set();
+  for (const scope of scopes) {
+    eachNode(scope, (node) => {
+      if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken) return;
+      for (const [id, lit] of [[node.left, node.right], [node.right, node.left]]) {
+        const value = stringValue(lit);
+        if (ts.isIdentifier(id) && id.text === "cmd" && value) out.add(value);
+      }
+    });
+  }
+  return out;
+}
+
+const COMMAND_NAME = /^[a-z0-9_]+$/;
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** `texts` 裡有沒有提到指令：前後不能接英數或底線（`/api/invoke/get_snapshot`、"get_snapshot" 都算，get_snapshot_x 不算）。 */
+const mentionedIn = (texts, cmd) => {
+  const pattern = new RegExp(`(?<![a-z0-9_])${escapeRegExp(cmd)}(?![a-z0-9_])`);
+  return texts.some((text) => pattern.test(text));
+};
 
 /** 前端用 `invoke("xxx")`、`call("xxx")` 呼叫的指令；`obj.call("xxx")` 這種屬性呼叫不算。 */
 function invokedCommands(source, name) {
@@ -109,7 +150,7 @@ const sortedArray = (set) => [...set].sort();
 
 // ---------------------------------------------------------------- 指令接線：前端、橋接層、伺服器三邊要對得起來
 
-const serverCommands = sortedArray(comparedCommands(read("server/index.mjs"), "index.mjs"));
+const serverCommands = sortedArray(comparedCommands(read("server/index.mjs"), "index.mjs", "handleInvoke"));
 const frontendFiles = files("src", (rel) => rel.endsWith(".ts"));
 const frontendCommands = sortedArray(new Set(frontendFiles.flatMap((rel) => [...invokedCommands(read(rel), rel)])));
 
@@ -125,13 +166,25 @@ const COMMANDS_WITHOUT_CALLER = {
 
 test("指令接線：檢查器只認程式碼，不認註解、字串與屬性呼叫", () => {
   const server = [
-    'if (cmd === "real_one") {}',
-    'if ("flipped" === cmd) {}',
-    '// if (cmd === "in_comment") {}',
-    'const s = `cmd === "in_template"`;',
-    'if (other === "not_cmd") {}',
+    'function launchLogin(cmd) { if (cmd === "claude auth login") {} }',
+    "async function handleInvoke(cmd, args) {",
+    '  if (cmd === "real_one") {}',
+    '  if ("flipped" === cmd) {}',
+    '  // if (cmd === "in_comment") {}',
+    '  const s = `cmd === "in_template"`;',
+    '  if (other === "not_cmd") {}',
+    '  if (cmd === "claude (v2") {}',
+    "}",
   ].join("\n");
-  assert.deepEqual(sortedArray(comparedCommands(server, "s.mjs")), ["flipped", "real_one"]);
+  // 只看 handleInvoke 裡的；名稱格式不對的照樣列出來，交給下面的格式檢查擋。
+  assert.deepEqual(sortedArray(comparedCommands(server, "s.mjs", "handleInvoke")), ["claude (v2", "flipped", "real_one"]);
+  assert.deepEqual(sortedArray(comparedCommands("const call = async (cmd) => cmd === \"x_1\";", "c.ts", "call")), ["x_1"]);
+  assert.throws(() => comparedCommands(server, "s.mjs", "dispatch"), /找不到 dispatch/);
+  // 指令名稱照字面比對，不當成正規表示式。
+  assert.equal(mentionedIn(["/api/invoke/get_snapshot"], "get_snapshot"), true);
+  assert.equal(mentionedIn(['"get_snapshot_x"'], "get_snapshot"), false);
+  assert.equal(mentionedIn(["axb"], "a.b"), false);
+  assert.equal(mentionedIn(["run claude (v2 now"], "claude (v2"), true);
   const front = [
     'invoke("a_cmd");',
     'call<Foo>("b_cmd", { x: 1 });',
@@ -152,6 +205,8 @@ test("指令接線：伺服器掃得到指令，前端也掃得到呼叫（確�
     assert.ok(serverCommands.includes(known), `伺服器應該有 ${known}`);
     assert.ok(frontendCommands.includes(known), `前端應該會呼叫 ${known}`);
   }
+  // 指令名稱對應 Tauri 的 Rust 函式名，只會有小寫英數與底線。
+  assert.deepEqual([...serverCommands, ...frontendCommands].filter((cmd) => !COMMAND_NAME.test(cmd)), []);
 });
 
 test("指令接線：前端呼叫的指令伺服器都有處理，只在 Tauri 殼內的要列名", () => {
@@ -160,7 +215,7 @@ test("指令接線：前端呼叫的指令伺服器都有處理，只在 Tauri �
 });
 
 test("指令接線：橋接層點名的指令（特殊處理、帶動作權杖）伺服器都有處理", () => {
-  const named = sortedArray(comparedCommands(read("src/bridge.ts"), "bridge.ts"));
+  const named = sortedArray(comparedCommands(read("src/bridge.ts"), "bridge.ts", "call"));
   assert.ok(named.length >= 8, `橋接層只掃到 ${named.length} 個指令`);
   assert.deepEqual(named.filter((cmd) => !serverCommands.includes(cmd)), []);
 });
@@ -172,9 +227,7 @@ test("指令接線：伺服器處理的指令都有呼叫者，沒有的要列�
     ...files("", (rel) => /^[^/]+\.html$/.test(rel)).map((rel) => read(rel).replace(/<!--[\s\S]*?-->/g, "")),
     ...files("scripts", (rel) => rel.endsWith(".ps1")).map((rel) => codeLines(read(rel).replace(/<#[\s\S]*?#>/g, "")).join("\n")),
   ];
-  // 前後不能接英數或底線：`/api/invoke/get_snapshot`、"get_snapshot" 都算，get_snapshot_x 不算。
-  const mentioned = (cmd) => texts.some((text) => new RegExp(`(?<![a-z0-9_])${cmd}(?![a-z0-9_])`).test(text));
-  const orphans = serverCommands.filter((cmd) => !mentioned(cmd));
+  const orphans = serverCommands.filter((cmd) => !mentionedIn(texts, cmd));
   assert.deepEqual(orphans, Object.keys(COMMANDS_WITHOUT_CALLER).sort());
 });
 
@@ -259,7 +312,7 @@ test("文件：AGENTS.md 用來判斷部署成敗的兩句話，部署腳本真�
 
 // ---------------------------------------------------------------- 測試本身不能是假綠燈
 
-test("檔案清單：.gitignore 忽略的檔案不算；沒有 git 時跳過點開頭的目錄", () => {
+test("檔案清單：只認 repo 的 .gitignore；不是 repo 根目錄或沒有 git 時走訪目錄、跳過點開頭的目錄", () => {
   const dir = mkdtempSync(join(tmpdir(), "deskcat-rules-"));
   try {
     for (const [rel, text] of [
@@ -273,9 +326,20 @@ test("檔案清單：.gitignore 忽略的檔案不算；沒有 git 時跳過點�
       mkdirSync(join(dir, rel, ".."), { recursive: true });
       writeFileSync(join(dir, rel), text);
     }
-    assert.deepEqual(walkFiles(dir), [".github/workflows/ci.yml", ".gitignore", "notes.log", "server/a.test.mjs"]);
-    execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "ignore" });
-    assert.deepEqual(listFiles(dir), [".github/workflows/ci.yml", ".gitignore", "node_modules/p/index.js", "server/a.test.mjs"]);
+    const walked = [".github/workflows/ci.yml", ".gitignore", "notes.log", "server/a.test.mjs"];
+    assert.deepEqual(walkFiles(dir), walked);
+    // 還不是 repo（暫存目錄就算位在別的 repo 底下，也不是那個 repo 的根目錄）：走訪目錄。
+    assert.deepEqual(listFiles(dir), walked);
+    if (HAS_GIT) {
+      git(["init", "-q"], dir);
+      // .gitignore 沒寫 node_modules/，所以它算；個人全域忽略清單裡寫了也一樣算。
+      assert.deepEqual(listFiles(dir), [".github/workflows/ci.yml", ".gitignore", "node_modules/p/index.js", "server/a.test.mjs"]);
+      // repo 裡的子目錄不是根目錄：走訪那個子目錄。
+      assert.deepEqual(listFiles(join(dir, "server")), ["a.test.mjs"]);
+    } else {
+      // 沒有 git：整個 repo 的清單就是走訪的結果。
+      assert.deepEqual(ALL_FILES, walkFiles(ROOT));
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -286,9 +350,48 @@ test("檔案清單：.gitignore 忽略的檔案不算；沒有 git 時跳過點�
 const TEST_FNS = new Set(["test", "it", "describe", "suite"]);
 const MARKERS = new Set(["skip", "only", "todo"]);
 
-/** 測試檔裡的 skip／only／todo：`test.only(...)`、`test(..., { skip })`、測試函式裡的 `t.skip()`。資料物件與註解不算。 */
+/** 這個檔從 node:test 匯入的測試函式叫什麼：預設匯入、具名匯入（含 `as` 改名），以及 `* as` 命名空間。 */
+function nodeTestImports(sf) {
+  const fns = new Set();
+  const namespaces = new Set();
+  for (const statement of sf.statements) {
+    if (!ts.isImportDeclaration(statement) || stringValue(statement.moduleSpecifier) !== "node:test") continue;
+    const clause = statement.importClause;
+    if (!clause || clause.isTypeOnly) continue;
+    if (clause.name) fns.add(clause.name.text);
+    const bindings = clause.namedBindings;
+    if (bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const el of bindings.elements) {
+        const imported = (el.propertyName ?? el.name).text;
+        if (TEST_FNS.has(imported) || imported === "default") fns.add(el.name.text);
+      }
+    }
+  }
+  return { fns, namespaces };
+}
+
+/**
+ * 測試檔裡的 skip／only／todo。只認從 node:test 匯入的測試函式：
+ * `test.only(...)`、`test(..., { skip })`、測試函式裡的 `t.skip()`、`t.todo()`，
+ * 以及子測試 `t.test(..., { skip })`、`t.test.only(...)` 和子測試函式裡的 `st.skip()`。
+ * 資料物件、註解、沒從 node:test 匯入的同名變數（例如迴圈變數 `it`）都不算。
+ * 已知不處理：區域變數遮蔽匯入的名稱、把測試函式先存進別的變數再呼叫。
+ */
 function testMarkers(source, name) {
+  const sf = parse(source, name);
+  const { fns, namespaces } = nodeTestImports(sf);
   const found = [];
+  const handled = new Set();
+  const isName = (node, names) => ts.isIdentifier(node) && names.has(node.text);
+  /** `test`、`ns.test` 這類註冊測試的函式，回傳顯示用的名稱。 */
+  const testFn = (node) => {
+    if (isName(node, fns)) return node.text;
+    if (ts.isPropertyAccessExpression(node) && isName(node.expression, namespaces) && TEST_FNS.has(node.name.text)) {
+      return `${node.expression.text}.${node.name.text}`;
+    }
+    return null;
+  };
   const markOptions = (args) => {
     for (const arg of args) {
       if (!ts.isObjectLiteralExpression(arg)) continue;
@@ -298,34 +401,38 @@ function testMarkers(source, name) {
       }
     }
   };
-  const markContext = (args) => {
-    for (const fn of args) {
-      if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) continue;
-      const first = fn.parameters[0]?.name;
-      if (!first || !ts.isIdentifier(first)) continue;
-      eachNode(fn.body, (node) => {
-        if (
-          ts.isCallExpression(node) &&
-          ts.isPropertyAccessExpression(node.expression) &&
-          ts.isIdentifier(node.expression.expression) &&
-          node.expression.expression.text === first.text &&
-          MARKERS.has(node.expression.name.text)
-        ) {
-          found.push(`${first.text}.${node.expression.name.text}()`);
-        }
-      });
-    }
+  /** 一個註冊測試的呼叫：`.skip()` 這類變體、選項物件，以及測試函式裡用第一個參數（TestContext）做的事。 */
+  const register = (call, label) => {
+    if (handled.has(call)) return;
+    handled.add(call);
+    if (label) found.push(label);
+    markOptions(call.arguments);
+    for (const fn of call.arguments) if (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) markContext(fn);
   };
-  eachNode(parse(source, name), (node) => {
-    if (!ts.isCallExpression(node)) return;
+  const markContext = (fn) => {
+    const first = fn.parameters[0]?.name;
+    if (!first || !ts.isIdentifier(first)) return;
+    const ctx = new Set([first.text]);
+    eachNode(fn.body, (node) => {
+      if (!ts.isCallExpression(node) || handled.has(node) || !ts.isPropertyAccessExpression(node.expression)) return;
+      const { expression: target, name: { text: method } } = node.expression;
+      if (isName(target, ctx) && MARKERS.has(method)) {
+        handled.add(node);
+        found.push(`${first.text}.${method}()`);
+      } else if (isName(target, ctx) && method === "test") {
+        register(node, null);
+      } else if (ts.isPropertyAccessExpression(target) && isName(target.expression, ctx) && target.name.text === "test" && MARKERS.has(method)) {
+        register(node, `${first.text}.test.${method}()`);
+      }
+    });
+  };
+  eachNode(sf, (node) => {
+    if (!ts.isCallExpression(node) || handled.has(node)) return;
     const callee = node.expression;
-    if (ts.isIdentifier(callee) && TEST_FNS.has(callee.text)) {
-      markOptions(node.arguments);
-      markContext(node.arguments);
-    } else if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && TEST_FNS.has(callee.expression.text)) {
-      if (MARKERS.has(callee.name.text)) found.push(`${callee.expression.text}.${callee.name.text}()`);
-      markOptions(node.arguments);
-      markContext(node.arguments);
+    if (testFn(callee)) return register(node, null);
+    if (ts.isPropertyAccessExpression(callee) && MARKERS.has(callee.name.text)) {
+      const base = testFn(callee.expression);
+      if (base) register(node, `${base}.${callee.name.text}()`);
     }
   });
   return found;
@@ -333,16 +440,41 @@ function testMarkers(source, name) {
 
 test("測試：檢查器抓得到 skip／only／todo，資料物件與註解不算", () => {
   const sample = [
+    'import test, { describe as group, it } from "node:test";',
     "// 不要用 test.skip()",
     'test("a", { skip: "沒有環境" }, () => {});',
     'test.only("b", () => {});',
-    'describe.todo("c");',
+    'group.todo("c");',
     'test("d", (t) => { if (x) t.skip("沒有環境"); const s = { todo: 0, skip: 1 }; list.skip(3); });',
     'it("e", { only: true }, async (ctx) => { ctx.todo(); });',
     'const page = { skip: 0, limit: 10 };',
     'const text = `test.only("f")`;',
   ].join("\n");
-  assert.deepEqual(testMarkers(sample, "x.test.mjs"), ["{ skip }", "test.only()", "describe.todo()", "t.skip()", "{ only }", "ctx.todo()"]);
+  assert.deepEqual(testMarkers(sample, "x.test.mjs"), ["{ skip }", "test.only()", "group.todo()", "t.skip()", "{ only }", "ctx.todo()"]);
+  // 子測試：選項、`t.test.only()`、子測試函式裡的 `st.skip()`；`st.diagnostic()` 不算。
+  const subtests = [
+    'import { test } from "node:test";',
+    'test("outer", async (t) => {',
+    '  await t.test("s1", { skip: true }, () => {});',
+    '  await t.test("s2", { only: true }, () => {});',
+    '  await t.test("s3", { todo: "later" }, () => {});',
+    '  await t.test("s4", (st) => { st.skip("bypass"); st.diagnostic("x"); });',
+    '  await t.test.only("s5", async (st) => { await st.test("s6", (t) => { t.todo(); }); });',
+    "});",
+  ].join("\n");
+  assert.deepEqual(testMarkers(subtests, "s.test.mjs"), ["{ skip }", "{ only }", "{ todo }", "st.skip()", "t.test.only()", "t.todo()"]);
+  // 命名空間匯入。
+  const namespaced = 'import * as nt from "node:test";\nnt.test.skip("a");\nnt.it("b", { todo: true });\nnt.mock.fn({ skip: 1 });';
+  assert.deepEqual(testMarkers(namespaced, "n.test.mjs"), ["nt.test.skip()", "{ todo }"]);
+  // 沒從 node:test 匯入的 it、describe、suite 是一般變數。
+  const local = [
+    'import { test } from "node:test";',
+    'test("h", () => { for (const it of items) it.check({ todo: 0, done: 5 }); it.skip(2); describe.only({ skip: 1 }); });',
+    "const suite = { skip() {} };",
+    "suite.skip();",
+  ].join("\n");
+  assert.deepEqual(testMarkers(local, "l.test.mjs"), []);
+  assert.deepEqual(testMarkers('test.only("x", () => {});', "none.test.mjs"), []);
 });
 
 const testFiles = files("", isTestFile);
