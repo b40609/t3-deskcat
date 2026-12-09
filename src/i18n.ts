@@ -53,10 +53,6 @@ export function setLang(pref?: string | null): boolean {
   return changed;
 }
 
-export function getLang(): Lang {
-  return lang;
-}
-
 /** BCP 47 tag for Intl date and number formatting. */
 export function locale(): string {
   return LOCALES[lang];

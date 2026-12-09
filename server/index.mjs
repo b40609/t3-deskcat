@@ -4,7 +4,7 @@
 
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, homedir, networkInterfaces, platform } from "node:os";
 import { extname, join, resolve } from "node:path";
 import QRCode from "qrcode";
@@ -48,7 +48,6 @@ import { scanTranscripts, usageSourceOf } from "./transcript-scan.mjs";
 import { readAntigravityObservation, historicalAntigravityQuota, observationConfigDir, saveOfficialAntigravityObservation } from "./agy-observation.mjs";
 import {
   AgyActivityRefresher,
-  DEFAULT_AGY_ACTIVE_REFRESH_SECS,
   normalizeAgyActiveRefreshSecs,
 } from "./agy-activity-refresh.mjs";
 import { createAgyConnect } from "./agy-connect.mjs";
@@ -1591,9 +1590,6 @@ async function handleInvoke(cmd, args, ctx = {}) {
       url: ts ? `http://${ts}:${currentPort}` : null,
       error: ts ? null : "找不到 Tailscale：請確認已安裝並登入 Tailscale",
     };
-  }
-  if (cmd === "tailscale_ip") {
-    return getTailscaleIp();
   }
   if (cmd === "tailscale_state") {
     requireLoopback();

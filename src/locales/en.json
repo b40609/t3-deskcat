@@ -161,7 +161,6 @@
   "時間已過 {p}%：{hint}": "{p}% of time elapsed: {hint}",
   "填色超過刻度代表用得比時間快": "Fill past the marker means using faster than time",
   "填色短於刻度代表用得比時間快": "Fill behind the marker means using faster than time",
-  "明天{time}": "Tomorrow {time}",
   "明天": "Tomorrow",
   "{m} 分鐘後": "in {m}m",
   "{label} 照目前速度 {when} 用完": "{label} runs out {when} at current pace",
