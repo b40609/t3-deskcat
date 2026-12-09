@@ -14,6 +14,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { commitTmpSync } from "./atomic-write.mjs";
 import { dirname } from "node:path";
+import { dispositionKey } from "../shared/disposition-key.mjs";
 
 export const ACTION_TOKEN_HEADER = "x-deskcat-action-token";
 export const ACTION_SCOPE = "set_omnikit_disposition";
@@ -51,8 +52,21 @@ function writeJsonAtomic(path, obj) {
   commitTmpSync(tmp, path);
 }
 
-export function dispositionKey(kind, projectId, threadId) {
-  return `${kind}|${projectId}|${threadId}`;
+export { dispositionKey };
+
+/**
+ * Re-files every record under the key its own fields give today. Records written before "%" and "|"
+ * were escaped sit under the old key; without this they could no longer be found or cleared.
+ */
+function rekeyRecords(records) {
+  // Object.fromEntries defines plain data properties, so a hand-edited "__proto__" key stays a key.
+  return Object.fromEntries(
+    Object.entries(records).map(([oldKey, rec]) => {
+      if (!rec || typeof rec !== "object" || typeof rec.kind !== "string") return [oldKey, rec];
+      const key = dispositionKey(rec.kind, rec.project_id, rec.thread_id);
+      return [key, rec.key === key ? rec : { ...rec, key }];
+    }),
+  );
 }
 
 function cleanField(v) {
@@ -81,7 +95,7 @@ export class DispositionStore {
     return {
       version: 1,
       seq: Number.isInteger(doc?.seq) ? doc.seq : 0,
-      records: doc?.records && typeof doc.records === "object" ? doc.records : {},
+      records: doc?.records && typeof doc.records === "object" ? rekeyRecords(doc.records) : {},
       receipts: Array.isArray(doc?.receipts) ? doc.receipts : [],
     };
   }
