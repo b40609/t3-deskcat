@@ -30,6 +30,7 @@ if (!npxCli) {
 const dir = mkdtempSync(join(tmpdir(), "deskcat-loc-"));
 const out = { tool: "cloc 2.6.0", files: files.length, groups: {}, total: 0 };
 const rest = new Set(files);
+let failed = false;
 try {
 for (const [name, re] of GROUPS) {
   const mine = [...rest].filter((f) => re.test(f));
@@ -40,7 +41,9 @@ for (const [name, re] of GROUPS) {
   const r = spawnSync(process.execPath, [npxCli, "--yes", "cloc@2.6.0", `--list-file=${list}`, "--json", "--quiet"], { cwd: repo, encoding: "utf8" });
   if (r.status !== 0 || !r.stdout.includes("{")) {
     console.error(`cloc 執行失敗（exit ${r.status}）：${String(r.stderr || r.error?.message || "").trim().slice(0, 300)}`);
-    process.exit(1);
+    process.exitCode = 1; // 不用 process.exit：它會跳過下面的 finally，留下暫存目錄
+    failed = true;
+    break;
   }
   const j = JSON.parse(r.stdout.slice(r.stdout.indexOf("{")));
   const byLang = Object.fromEntries(Object.entries(j).filter(([k]) => k !== "header" && k !== "SUM").map(([k, v]) => [k, v.code]));
@@ -50,7 +53,9 @@ for (const [name, re] of GROUPS) {
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
-if (process.argv.includes("--json")) console.log(JSON.stringify(out, null, 2));
+if (failed) {
+  // 已印出原因
+} else if (process.argv.includes("--json")) console.log(JSON.stringify(out, null, 2));
 else {
   for (const [name, g] of Object.entries(out.groups)) console.log(`${String(g.code).padStart(7)}  ${name}（${g.files} 檔）  ${Object.entries(g.byLang).map(([k, v]) => `${k} ${v}`).join("、")}`);
   console.log(`${String(out.total).padStart(7)}  合計（${out.files} 檔，${out.tool}，程式碼行）`);
