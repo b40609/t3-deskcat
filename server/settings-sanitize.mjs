@@ -239,7 +239,7 @@ export function sanitizeModelPrices(val, fallback = {}) {
     let valid = true;
     for (const f of REQUIRED_FIELDS) {
       if (typeof entry[f] === "number" && Number.isFinite(entry[f]) && entry[f] >= 0) {
-        clean[f] = entry[f];
+        clean[f] = entry[f] || 0; // -0 passes ">= 0" but JSON writes it back as 0
       } else {
         valid = false;
         break;
@@ -247,7 +247,7 @@ export function sanitizeModelPrices(val, fallback = {}) {
     }
     if (!valid) continue;
     if (typeof entry.cacheWrite1h === "number" && Number.isFinite(entry.cacheWrite1h) && entry.cacheWrite1h >= 0) {
-      clean.cacheWrite1h = entry.cacheWrite1h;
+      clean.cacheWrite1h = entry.cacheWrite1h || 0;
     }
     out[model] = clean;
   }

@@ -39,13 +39,40 @@ const wild = fc.oneof(
   fc.array(utf16, { maxLength: 5 }),
 );
 
+/** 頭像：多半是真的 data URL（含壞字元、超長），偶爾是亂值。 */
+const avatarArb = fc.oneof(
+  utf16.map((tail) => `data:image/png;base64,${tail}`),
+  fc.constantFrom("data:image/png;base64,AAAA", `data:image/png;base64,${"A".repeat(300_000)}`, "data:text/html,x", "https://x/a.png"),
+  wild,
+);
 const prefArb = fc.oneof(
   wild,
   fc.record(
-    { alias: wild, hidden: wild, excludeScore: wild, notifyThreshold: wild, avatar: wild, junk: wild },
+    {
+      alias: fc.oneof(utf16, wild),
+      hidden: fc.oneof(fc.boolean(), wild),
+      excludeScore: fc.oneof(fc.boolean(), wild),
+      notifyThreshold: fc.oneof(fc.integer({ min: -5, max: 120 }), fc.double(), wild),
+      avatar: avatarArb,
+      junk: wild,
+    },
     { requiredKeys: [] },
   ),
 );
+
+/** 價格：多半是合法的非負數，夾雜 -0、負數、NaN、無限大與亂值。 */
+const priceNum = fc.oneof(
+  { weight: 6, arbitrary: fc.double({ min: 0, max: 500, noNaN: true }) },
+  { weight: 2, arbitrary: fc.constantFrom(-0, 0, 0.25, 3, 15, 75) },
+  { weight: 1, arbitrary: fc.constantFrom(-1, Number.NaN, Infinity, -Infinity, "3", null) },
+  { weight: 1, arbitrary: wild },
+);
+const priceEntryArb = fc.oneof(
+  { weight: 5, arbitrary: fc.record({ input: priceNum, output: priceNum, cacheRead: priceNum, cacheWrite: priceNum, cacheWrite1h: priceNum, junk: wild }, { requiredKeys: ["input", "output", "cacheRead", "cacheWrite"] }) },
+  { weight: 1, arbitrary: fc.record({ input: priceNum, output: priceNum, cacheRead: priceNum, cacheWrite: priceNum }, { requiredKeys: [] }) },
+  { weight: 1, arbitrary: wild },
+);
+const modelKey = fc.oneof(fc.constantFrom("claude-opus-5-5", "gpt-6", "gemini-4-neon", "__proto__", " "), utf16);
 
 const KEYS = [...ALLOWED_SETTINGS_KEYS];
 /** 長得像設定的物件：鍵多半是真的設定鍵，值什麼都有。 */
@@ -53,7 +80,7 @@ const settingsLike = fc
   .tuple(
     fc.dictionary(fc.oneof(fc.constantFrom(...KEYS), fc.constantFrom("junk", "constructor", "prototype"), utf16), wild, { maxKeys: 14 }),
     fc.option(fc.dictionary(utf16, prefArb, { maxKeys: 5 }), { nil: undefined }),
-    fc.option(fc.dictionary(utf16, wild, { maxKeys: 4 }), { nil: undefined }),
+    fc.option(fc.dictionary(modelKey, priceEntryArb, { maxKeys: 4 }), { nil: undefined }),
   )
   .map(([base, prefs, prices]) => {
     const out = { ...base };
@@ -125,6 +152,8 @@ function assertValidSettings(s) {
   }
   for (const entry of Object.values(s.modelPrices)) {
     for (const f of ["input", "output", "cacheRead", "cacheWrite"]) assert.ok(Number.isFinite(entry[f]) && entry[f] >= 0);
+    if ("cacheWrite1h" in entry) assert.ok(Number.isFinite(entry.cacheWrite1h) && entry.cacheWrite1h >= 0);
+    for (const f of Object.keys(entry)) assert.ok(["input", "output", "cacheRead", "cacheWrite", "cacheWrite1h"].includes(f), `價格多出欄位：${f}`);
   }
   assert.ok(Array.from(s.drawerHotkey).length <= 64 && s.drawerHotkey === s.drawerHotkey.trim());
   if ("hotkey" in s) assert.ok(Array.from(s.hotkey).length <= 64 && s.hotkey === s.hotkey.trim());
@@ -391,4 +420,31 @@ test("屬性（9a314f6）：別名照字元數截到 40 個，任何輸入都不
     }),
     { numRuns: 200 },
   );
+});
+
+// ---------------------------------------------------------------- 產生器沒有空轉
+
+test("產生器：真的產生得出留得下來的帳號偏好、頭像與價格（上面的斷言不是空轉）", () => {
+  const seen = { prefs: 0, alias: 0, avatar: 0, notify: 0, hidden: 0, prices: 0, price1h: 0 };
+  for (const raw of fc.sample(settingsLike, { numRuns: 2000, seed: 20261209 })) {
+    const s = sanitizeSettings(raw).settings;
+    const prefs = Object.values(s.accountPrefs);
+    const prices = Object.values(s.modelPrices);
+    if (prefs.length) seen.prefs += 1;
+    if (prefs.some((p) => "alias" in p)) seen.alias += 1;
+    if (prefs.some((p) => "avatar" in p)) seen.avatar += 1;
+    if (prefs.some((p) => "notifyThreshold" in p)) seen.notify += 1;
+    if (prefs.some((p) => "hidden" in p)) seen.hidden += 1;
+    if (prices.length) seen.prices += 1;
+    if (prices.some((p) => "cacheWrite1h" in p)) seen.price1h += 1;
+  }
+  for (const [what, n] of Object.entries(seen)) assert.ok(n >= 50, `2000 筆裡只有 ${n} 筆留得下 ${what}`);
+});
+
+test("回歸：價格是 -0 時存成 0，寫進 settings.json 再讀回來一模一樣", () => {
+  const raw = JSON.parse('{"modelPrices":{"m":{"input":-0,"output":1,"cacheRead":-0,"cacheWrite":0,"cacheWrite1h":-0}}}');
+  const { settings } = sanitizeSettings(raw);
+  assert.deepEqual(settings.modelPrices, { m: { input: 0, output: 1, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0 } });
+  for (const v of Object.values(settings.modelPrices.m)) assert.ok(!Object.is(v, -0));
+  assert.deepEqual(JSON.parse(JSON.stringify(settings)), settings);
 });

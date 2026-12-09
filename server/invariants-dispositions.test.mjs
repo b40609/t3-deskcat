@@ -277,3 +277,163 @@ test("屬性：格式不對的 requestId、動作或項目種類一律 400，而
   );
   assert.equal(readFileSafe(store.path), null);
 });
+
+// ---------------------------------------------------------------- 舊檔升級：搬鍵不丟紀錄、舊回執照樣重送
+
+const rec = (fields) => ({ title: "", state: "claim", state_label: "已認領", rev: 1, updated_at: "2026-12-01T00:00:00.000Z", by: "desktop", ...fields });
+
+test("回歸：同一個項目新舊兩把鍵都有紀錄時留 rev 大的，不會被舊的蓋回去", () => {
+  const fresh = rec({ key: "needs_me|a%7Cb|c", kind: "needs_me", project_id: "a|b", thread_id: "c", state: "follow_up", rev: 5, title: "新版" });
+  const stale = rec({ key: "needs_me|a|b|c", kind: "needs_me", project_id: "a|b", thread_id: "c", rev: 1, title: "舊版" });
+  for (const records of [{ [fresh.key]: fresh, [stale.key]: stale }, { [stale.key]: stale, [fresh.key]: fresh }]) {
+    const store = newStore();
+    writeFileSync(store.path, JSON.stringify({ version: 1, seq: 5, records, receipts: [] }));
+    assert.deepEqual(store.list({ isLoopback: true }).records, [fresh]);
+  }
+  const load = (records) => {
+    const store = newStore();
+    writeFileSync(store.path, JSON.stringify({ version: 1, seq: 5, records, receipts: [] }));
+    return store.list({ isLoopback: true }).records;
+  };
+  // rev 一樣時，留原本就在新鍵上的那一筆（兩種先後順序都一樣）。
+  const tie = { ...stale, rev: 5 };
+  assert.deepEqual(load({ [tie.key]: tie, [fresh.key]: fresh }), [fresh]);
+  assert.deepEqual(load({ [fresh.key]: fresh, [tie.key]: tie }), [fresh]);
+  // 比的是 rev，不是放在哪把鍵：舊鍵上的那一筆比較新（例如退版後又升版）就留它，並搬到新鍵。
+  const newerOnOldKey = { ...stale, rev: 8, title: "退版期間寫的" };
+  const moved = { ...newerOnOldKey, key: fresh.key };
+  assert.deepEqual(load({ [newerOnOldKey.key]: newerOnOldKey, [fresh.key]: fresh }), [moved]);
+  assert.deepEqual(load({ [fresh.key]: fresh, [newerOnOldKey.key]: newerOnOldKey }), [moved]);
+});
+
+test("回歸：缺欄位或壞掉的條目留在原鍵，不會把完整的紀錄擠掉，寫回磁碟後也還在", () => {
+  const whole = rec({ key: "needs_me|proj|", kind: "needs_me", project_id: "proj", thread_id: "", rev: 3, title: "完整" });
+  const legacy = rec({ key: "needs_me|a|b|c", kind: "needs_me", project_id: "a|b", thread_id: "c", rev: 4, title: "舊鍵" });
+  const noThread = { kind: "needs_me", project_id: "proj", state: "follow_up", rev: 9, title: "缺 thread_id" };
+  const noProject = { kind: "needs_me", thread_id: "t", state: "claim", rev: 9, title: "缺 project_id" };
+  const store = newStore();
+  writeFileSync(store.path, JSON.stringify({
+    version: 1,
+    seq: 9,
+    records: { [whole.key]: whole, "broken-1": noThread, "broken-2": noProject, "broken-3": [1, 2], [legacy.key]: legacy, "needs_me|a%7Cb|c": null },
+    receipts: [],
+  }));
+  const expected = {
+    [whole.key]: whole,
+    "broken-1": noThread,
+    "broken-2": noProject,
+    "broken-3": [1, 2],
+    "needs_me|a%7Cb|c": { ...legacy, key: "needs_me|a%7Cb|c" },
+  };
+  assert.deepEqual(store.list({ isLoopback: true }).records, Object.values(expected));
+  // 對別的項目寫一筆，整份紀錄寫回磁碟。
+  const other = { kind: "sick", project_id: "other", thread_id: "t1", title: "他項" };
+  store.apply({ requestId: "req-other-01", action: "claim", kind: "sick", projectId: "other", threadId: "t1" }, { isLoopback: true, attentionQueue: [other] });
+  const onDisk = JSON.parse(readFileSync(store.path, "utf8")).records;
+  assert.deepEqual(Object.keys(onDisk), [...Object.keys(expected), "sick|other|t1"]);
+  for (const [key, value] of Object.entries(expected)) assert.deepEqual(onDisk[key], value);
+});
+
+/** 舊檔裡的一筆條目：完整紀錄放在新鍵或舊鍵，或是缺欄位的壞條目。 */
+const fileEntry = fc.oneof(
+  { weight: 5, arbitrary: fc.record({ t: triple, legacyKey: fc.boolean(), rev: fc.integer({ min: 0, max: 6 }) }) },
+  { weight: 1, arbitrary: fc.record({ broken: fc.constantFrom(null, 7, "x", [], {}, { kind: "sick" }, { kind: "sick", project_id: "p" }, { kind: "sick", project_id: "", thread_id: "" }, { project_id: "p", thread_id: "t" }), at: fc.oneof(part.map((p) => `junk:${p}`), triple.map((t) => dispositionKey(...t))) }) },
+);
+
+test("屬性：舊檔怎麼混（新鍵、舊鍵、壞條目），載入後每個有紀錄的項目都還在，而且是 rev 最大的那一筆", () => {
+  fc.assert(
+    fc.property(fc.array(fileEntry, { maxLength: 8 }), (entries) => {
+      const records = {};
+      const best = new Map(); // 新鍵 -> 這個項目在檔案裡 rev 最大的值
+      for (const e of entries) {
+        if ("broken" in e) {
+          records[e.at] = e.broken;
+          continue;
+        }
+        const [kind, projectId, threadId] = e.t;
+        if (!projectId) continue; // 伺服器不會寫出沒有專案代號的紀錄
+        const key = e.legacyKey ? `${kind}|${projectId}|${threadId}` : dispositionKey(kind, projectId, threadId);
+        records[key] = rec({ key, kind, project_id: projectId, thread_id: threadId, rev: e.rev, title: `${key}#${e.rev}` });
+      }
+      for (const r of Object.values(records)) {
+        if (!r || typeof r !== "object" || typeof r.thread_id !== "string" || !r.project_id || typeof r.kind !== "string") continue;
+        const key = dispositionKey(r.kind, r.project_id, r.thread_id);
+        best.set(key, Math.max(best.get(key) ?? -1, r.rev));
+      }
+      const store = newStore();
+      writeFileSync(store.path, JSON.stringify({ version: 1, seq: 1, records, receipts: [] }));
+      const loaded = store.load().records;
+      // 每個完整紀錄的項目都找得到，放在新鍵上，rev 是最大的那一筆，內容沒被動過（除了 key）。
+      for (const [key, rev] of best) {
+        assert.equal(loaded[key]?.key, key);
+        assert.equal(loaded[key].rev, rev, `${key} 被舊的蓋回去`);
+        assert.equal(dispositionKey(loaded[key].kind, loaded[key].project_id, loaded[key].thread_id), key);
+      }
+      // 壞條目留在原鍵，除非那把鍵屬於某個完整紀錄。
+      for (const [key, value] of Object.entries(JSON.parse(JSON.stringify(records)))) {
+        const complete = value && typeof value === "object" && typeof value.kind === "string" && typeof value.thread_id === "string" && Boolean(value.project_id);
+        if (!complete && !best.has(key)) assert.deepEqual(loaded[key], value);
+      }
+      // 沒有多出來的條目，載入兩次結果相同。
+      assert.ok(Object.keys(loaded).length <= Object.keys(records).length);
+      writeFileSync(store.path, JSON.stringify({ version: 1, seq: 1, records: loaded, receipts: [] }));
+      assert.deepEqual(store.load().records, loaded);
+    }),
+    { numRuns: 300 },
+  );
+});
+
+test("回歸：升級前留下的回執（舊鍵）重送同一個 requestId 仍回原回執，不是 409", () => {
+  const store = newStore();
+  const receipt = (n, requestId, key, action = "claim") => ({
+    ok: true, receipt_id: `R0000${n}-${requestId.slice(0, 8)}`, request_id: requestId, key, action,
+    state: action === "clear" ? null : action, state_label: "已認領", rev: 1, changed: true, at: "2026-12-01T00:00:00.000Z", by: "desktop", effect: "e", replayed: false,
+  });
+  const pct = rec({ key: "needs_me|proj%1|t1", kind: "needs_me", project_id: "proj%1", thread_id: "t1", title: "含百分號" });
+  const pipe = rec({ key: "needs_me|a|b|c", kind: "needs_me", project_id: "a|b", thread_id: "c", title: "含直線" });
+  writeFileSync(store.path, JSON.stringify({
+    version: 1,
+    seq: 3,
+    records: { [pct.key]: pct, [pipe.key]: pipe },
+    receipts: [receipt(1, "req-pct-0001", pct.key), receipt(2, "req-pipe-001", pipe.key), receipt(3, "req-gone-001", "sick|x|y|z", "clear")],
+  }));
+  const send = (requestId, action, kind, projectId, threadId) =>
+    store.apply({ requestId, action, kind, projectId, threadId }, { isLoopback: true, attentionQueue: [] });
+
+  const a = send("req-pct-0001", "claim", "needs_me", "proj%1", "t1");
+  assert.deepEqual([a.replayed, a.receipt_id, a.key], [true, "R00001-req-pct-", "needs_me|proj%251|t1"]);
+  const b = send("req-pipe-001", "claim", "needs_me", "a|b", "c");
+  assert.deepEqual([b.replayed, b.receipt_id, b.key], [true, "R00002-req-pipe", "needs_me|a%7Cb|c"]);
+  // 紀錄已經撤銷、只剩回執的項目也一樣。
+  const c = send("req-gone-001", "clear", "sick", "x|y", "z");
+  assert.deepEqual([c.replayed, c.receipt_id, c.key], [true, "R00003-req-gone", "sick|x%7Cy|z"]);
+  // 重送沒有寫入任何東西。
+  assert.equal(JSON.parse(readFileSync(store.path, "utf8")).seq, 3);
+  // 同一個 requestId 換成別的動作或別的項目，還是 409。
+  assert.throws(() => send("req-pct-0001", "follow_up", "needs_me", "proj%1", "t1"), (e) => e.code === 409);
+  assert.throws(() => send("req-pct-0001", "claim", "needs_me", "proj", "t1"), (e) => e.code === 409);
+});
+
+test("屬性：新寫的回執只認自己的項目；長得像舊鍵的別的項目重用同一個 requestId 一律 409", () => {
+  const check = (first, second) => {
+    const same = first[0] === second[0] && first[1] === second[1] && first[2] === second[2];
+    const store = newStore();
+    const item = (t) => ({ kind: t[0], project_id: t[1], thread_id: t[2], title: "x" });
+    const send = (t) => store.apply({ requestId: "req-same-0001", action: "claim", kind: t[0], projectId: t[1], threadId: t[2] }, { isLoopback: true, attentionQueue: [item(first), item(second)] });
+    const original = send(first);
+    assert.equal(original.replayed, false);
+    if (same) assert.deepEqual(send(second), { ...original, replayed: true });
+    else assert.throws(() => send(second), (e) => e.code === 409);
+  };
+  // 第二個項目沒跳脫的舊式鍵，剛好等於第一個項目的新鍵。
+  check(["needs_me", "a|b", "c"], ["needs_me", "a%7Cb", "c"]);
+  check(["sick", "50%", "t"], ["sick", "50%25", "t"]);
+  check(["needs_me", "a", "b|c"], ["needs_me", "a", "b%7Cc"]);
+  fc.assert(
+    fc.property(triple, triple, (first, second) => {
+      fc.pre(first[1] !== "" && second[1] !== "");
+      check(first, second);
+    }),
+    { numRuns: 300 },
+  );
+});

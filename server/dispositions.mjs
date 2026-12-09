@@ -54,19 +54,54 @@ function writeJsonAtomic(path, obj) {
 
 export { dispositionKey };
 
+/** Receipts carry this once their `key` is in the escaped form; older receipts have no marker. */
+const RECEIPT_KEY_VERSION = 2;
+
+/** The key as it was built before "%" and "|" were escaped. Only used to recognise old receipts. */
+function legacyDispositionKey(kind, projectId, threadId) {
+  return `${kind}|${projectId}|${threadId}`;
+}
+
+/** True when the record's own fields are enough to recompute its key (what apply() always writes). */
+function hasItemFields(rec) {
+  return Boolean(rec) && typeof rec === "object" && !Array.isArray(rec)
+    && typeof rec.kind === "string"
+    && typeof rec.project_id === "string" && rec.project_id !== ""
+    && typeof rec.thread_id === "string";
+}
+
+function revOf(rec) {
+  return Number.isInteger(rec?.rev) ? rec.rev : 0;
+}
+
+/** Which of two entries that land on the same key is kept. */
+function outranks(a, b) {
+  if (a.complete !== b.complete) return a.complete;
+  const ra = revOf(a.rec);
+  const rb = revOf(b.rec);
+  if (ra !== rb) return ra > rb;
+  return a.home && !b.home;
+}
+
 /**
  * Re-files every record under the key its own fields give today. Records written before "%" and "|"
  * were escaped sit under the old key; without this they could no longer be found or cleared.
+ *
+ * Entries without the item fields (hand-edited or damaged) stay under the key they have. When two
+ * entries land on one key, a complete record beats an incomplete entry, then the higher `rev` wins,
+ * then the one that was already filed under that key — so a record is never replaced by an older copy.
  */
 function rekeyRecords(records) {
+  const byKey = new Map();
+  for (const [oldKey, rec] of Object.entries(records)) {
+    const complete = hasItemFields(rec);
+    const key = complete ? dispositionKey(rec.kind, rec.project_id, rec.thread_id) : oldKey;
+    const entry = { complete, home: key === oldKey, rec: complete && rec.key !== key ? { ...rec, key } : rec };
+    const kept = byKey.get(key);
+    if (!kept || outranks(entry, kept)) byKey.set(key, entry);
+  }
   // Object.fromEntries defines plain data properties, so a hand-edited "__proto__" key stays a key.
-  return Object.fromEntries(
-    Object.entries(records).map(([oldKey, rec]) => {
-      if (!rec || typeof rec !== "object" || typeof rec.kind !== "string") return [oldKey, rec];
-      const key = dispositionKey(rec.kind, rec.project_id, rec.thread_id);
-      return [key, rec.key === key ? rec : { ...rec, key }];
-    }),
-  );
+  return Object.fromEntries([...byKey].map(([key, entry]) => [key, entry.rec]));
 }
 
 function cleanField(v) {
@@ -223,10 +258,13 @@ export class DispositionStore {
     if (!KIND_SET.has(kind) || !projectId) throw httpError("缺少待決項目識別（kind、projectId）", 400);
     const key = dispositionKey(kind, projectId, threadId);
     if (prior) {
-      if (prior.key !== key || prior.action !== action || prior.by !== by) {
+      // A receipt written before the key was escaped still holds the old form of the same item's key.
+      const sameItem = prior.key === key
+        || (prior.key_v !== RECEIPT_KEY_VERSION && prior.key === legacyDispositionKey(kind, projectId, threadId));
+      if (!sameItem || prior.action !== action || prior.by !== by) {
         throw httpError("這個 requestId 已用於其他處置", 409);
       }
-      return { ...prior, replayed: true };
+      return { ...prior, key, replayed: true };
     }
     const live = (Array.isArray(attentionQueue) ? attentionQueue : []).find(
       (it) => it && it.kind === kind && String(it.project_id ?? "") === projectId && String(it.thread_id ?? "") === threadId,
@@ -268,6 +306,7 @@ export class DispositionStore {
       receipt_id: `R${String(doc.seq).padStart(5, "0")}-${requestId.slice(0, 8)}`,
       request_id: requestId,
       key,
+      key_v: RECEIPT_KEY_VERSION,
       action,
       state: record?.state ?? null,
       state_label: record ? DISPOSITION_STATES[record.state] : "已撤銷",

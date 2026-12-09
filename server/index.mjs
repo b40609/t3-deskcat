@@ -45,7 +45,7 @@ import {
 } from "./providers.mjs";
 import { setPriceOverrides, UsageLedger } from "./usage.mjs";
 import { scanTranscripts, usageSourceOf } from "./transcript-scan.mjs";
-import { antigravityCachedView, readAntigravityObservation, historicalAntigravityQuota, observationConfigDir, saveOfficialAntigravityObservation } from "./agy-observation.mjs";
+import { readAntigravityObservation, historicalAntigravityQuota, observationConfigDir, saveOfficialAntigravityObservation } from "./agy-observation.mjs";
 import {
   AgyActivityRefresher,
   DEFAULT_AGY_ACTIVE_REFRESH_SECS,

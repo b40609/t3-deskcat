@@ -501,10 +501,13 @@ test("屬性（07f0c00）：一週的額度才用不到 15%，或這一週開始
       const f = computeForecast(weekly(elapsed, used), { samples: {} }, NOW);
       if (used < LONG_MIN_USED_PCT || elapsed < LONG_MIN_ELAPSED) return assert.equal(f, null);
       // 門檻都過了：照這一週到目前為止的平均速度推，會在重設前用完才警告。
-      const exhaustAt = NOW + Math.round(((100 - used) * elapsed) / used);
+      // 程式先算速度再除、最後取整到秒，和這裡的算式在浮點數上可能差 1 秒，所以以 1 秒為容許誤差。
+      const ideal = NOW + ((100 - used) * elapsed) / used;
       const resetAt = NOW - elapsed + 7 * DAY;
-      if (exhaustAt < resetAt) assert.deepEqual([f.label, f.exhaustAt, f.resetAt], ["Wk", exhaustAt, resetAt]);
-      else assert.equal(f, null);
+      if (f === null) return assert.ok(ideal >= resetAt - 1, `該警告卻沒警告：${ideal} < ${resetAt}`);
+      assert.deepEqual([f.label, f.resetAt], ["Wk", resetAt]);
+      assert.ok(Math.abs(f.exhaustAt - ideal) <= 1, `耗盡時間 ${f.exhaustAt} 和平均速度推出來的 ${ideal} 差超過 1 秒`);
+      assert.ok(f.exhaustAt < resetAt, "重設前用不完就不該警告");
     }),
     { numRuns: 1000 },
   );
