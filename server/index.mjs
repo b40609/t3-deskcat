@@ -28,7 +28,7 @@ import {
   profileHomeForAccount,
 } from "./antigravity-cli.mjs";
 import { credStamp, discoverAccounts, recentActivityTs, t3DisabledInstanceIds } from "./discovery.mjs";
-import { decodeInvokeCommand, validateInvokeRequest, wrapSafeRequestHandler } from "./http-guard.mjs";
+import { decodeInvokeCommand, parseInvokeBody, validateInvokeRequest, wrapSafeRequestHandler } from "./http-guard.mjs";
 import { createStaticCache, IMMUTABLE_CACHE, sendBody } from "./http-send.mjs";
 import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
 import { applySettingsPatch, DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
@@ -2197,12 +2197,9 @@ async function handleRequest(req, res) {
     } catch (err) {
       return send(res, err.code === 413 ? 413 : 400, "text/plain", err.message);
     }
-    let args = {};
-    try {
-      args = raw.trim() ? JSON.parse(raw) : {};
-    } catch {
-      args = {};
-    }
+    const body = parseInvokeBody(raw);
+    if (!body.ok) return send(res, body.status, "text/plain; charset=utf-8", body.error);
+    const args = body.args;
     try {
       const out = await handleInvoke(cmd, args, { isLoopback: isLoopbackIp(peer), headers: req.headers });
       return send(res, 200, "application/json; charset=utf-8", JSON.stringify(out));

@@ -82,6 +82,26 @@ export function decodeInvokeCommand(pathname) {
 }
 
 /**
+ * Parses the body of `POST /api/invoke/<cmd>`: empty means `{}`, anything else must be a JSON object.
+ * A broken or truncated body used to be treated as `{}`, so a state-changing command still ran with every
+ * argument missing (`set_auto_relay_enabled` read `enabled` as false and switched auto-relay off).
+ */
+export function parseInvokeBody(raw) {
+  const text = typeof raw === "string" ? raw : "";
+  if (!text.trim()) return { ok: true, args: {} };
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return { ok: false, status: 400, error: "bad request: body is not valid JSON" };
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return { ok: false, status: 400, error: "bad request: body must be a JSON object" };
+  }
+  return { ok: true, args: value };
+}
+
+/**
  * Wraps an async HTTP request handler so any unhandled sync throw or rejected promise
  * returns HTTP 500 cleanly instead of crashing the Node.js process.
  */

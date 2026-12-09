@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { decodeInvokeCommand, validateInvokeRequest, wrapSafeRequestHandler } from "./http-guard.mjs";
+import fc from "fast-check";
+import { decodeInvokeCommand, parseInvokeBody, validateInvokeRequest, wrapSafeRequestHandler } from "./http-guard.mjs";
 
 test("validateInvokeRequest accepts same-origin loopback and Tailscale invokes", () => {
   assert.deepEqual(
@@ -153,4 +154,50 @@ test("wrapSafeRequestHandler catches async rejections and sync throws with HTTP 
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(res2._out.status, 500);
   assert.equal(logged, 2);
+});
+
+// 壞掉或被截斷的 body 以前被當成 {}，改狀態的指令照樣執行（set_auto_relay_enabled 會把自動接力關掉）。
+test("parseInvokeBody：空白是 {}，JSON 物件原樣通過，其他一律 400", () => {
+  assert.deepEqual(parseInvokeBody(""), { ok: true, args: {} });
+  assert.deepEqual(parseInvokeBody("  \n"), { ok: true, args: {} });
+  assert.deepEqual(parseInvokeBody('{"enabled":true}'), { ok: true, args: { enabled: true } });
+  for (const bad of ['{"enabled":tr', "enabled=true", "null", "5", '"x"', "[1]", "true"]) {
+    const r = parseInvokeBody(bad);
+    assert.equal(r.ok, false, bad);
+    assert.equal(r.status, 400, bad);
+    assert.equal("args" in r, false, bad);
+  }
+  assert.deepEqual(parseInvokeBody(undefined), { ok: true, args: {} });
+});
+
+test("屬性：任意字串都不會讓 parseInvokeBody 丟例外；通過的一定是物件，而且和 JSON.parse 的結果相同", () => {
+  const anyBody = fc.oneof(
+    fc.string(),
+    fc.json(),
+    fc.json().map((s) => s.slice(0, Math.max(0, s.length - 1))), // 被截斷的 JSON
+    fc.dictionary(fc.string(), fc.jsonValue()).map((o) => JSON.stringify(o)),
+  );
+  fc.assert(
+    fc.property(anyBody, (raw) => {
+      const r = parseInvokeBody(raw);
+      let parsed;
+      let valid = true;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        valid = false;
+      }
+      const isObject = valid && parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+      if (!raw.trim()) {
+        assert.deepEqual(r, { ok: true, args: {} });
+      } else if (isObject) {
+        assert.equal(r.ok, true);
+        assert.deepEqual(r.args, parsed);
+      } else {
+        assert.equal(r.ok, false);
+        assert.equal(r.status, 400);
+      }
+    }),
+    { numRuns: 500 },
+  );
 });
