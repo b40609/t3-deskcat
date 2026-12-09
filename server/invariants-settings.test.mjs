@@ -381,4 +381,14 @@ test("屬性（9a314f6）：別名照字元數截到 40 個，任何輸入都不
     }),
     { numRuns: 400 },
   );
+  // 超過 40 個字元、而且第 40 個附近就是 emoji 的長別名：留下的剛好是前 40 個字元。
+  const long = fc.array(fc.constantFrom("😀", "a", "貓", "👩‍💻", "é", "🇹🇼"), { minLength: 41, maxLength: 80 }).map((a) => a.join(""));
+  fc.assert(
+    fc.property(long, (raw) => {
+      const alias = sanitizeAccountPrefs({ x: { alias: raw } }).x.alias;
+      assert.equal(alias, Array.from(raw).slice(0, 40).join(""));
+      assert.equal(Array.from(alias).length, 40);
+    }),
+    { numRuns: 200 },
+  );
 });

@@ -489,6 +489,31 @@ test("屬性（07f0c00）：有預測就一定是「重設之前會用完」；�
   );
 });
 
+test("屬性（07f0c00）：一週的額度才用不到 15%，或這一週開始還不到 12 小時，都不預測耗盡", () => {
+  const weekly = (elapsed, used) => ({
+    id: "claude:a",
+    provider: "claude",
+    status: "ok",
+    primaryWindows: [{ label: "Wk", remainingPercent: 100 - used, resetAt: NOW - elapsed + 7 * DAY }],
+  });
+  fc.assert(
+    fc.property(fc.integer({ min: 0, max: 7 * DAY - 1 }), fc.integer({ min: 0, max: 99 }), (elapsed, used) => {
+      const f = computeForecast(weekly(elapsed, used), { samples: {} }, NOW);
+      if (used < LONG_MIN_USED_PCT || elapsed < LONG_MIN_ELAPSED) return assert.equal(f, null);
+      // 門檻都過了：照這一週到目前為止的平均速度推，會在重設前用完才警告。
+      const exhaustAt = NOW + Math.round(((100 - used) * elapsed) / used);
+      const resetAt = NOW - elapsed + 7 * DAY;
+      if (exhaustAt < resetAt) assert.deepEqual([f.label, f.exhaustAt, f.resetAt], ["Wk", exhaustAt, resetAt]);
+      else assert.equal(f, null);
+    }),
+    { numRuns: 1000 },
+  );
+  // 剛過門檻的邊界：第 12 小時、剛好 15%。
+  assert.equal(computeForecast(weekly(LONG_MIN_ELAPSED, 14), { samples: {} }, NOW), null);
+  assert.equal(computeForecast(weekly(LONG_MIN_ELAPSED - 1, 15), { samples: {} }, NOW), null);
+  assert.equal(computeForecast(weekly(LONG_MIN_ELAPSED, 15), { samples: {} }, NOW).exhaustAt, NOW + Math.round((85 * LONG_MIN_ELAPSED) / 15));
+});
+
 test("屬性（07f0c00）：長週期視窗的預測完全不看最近幾十分鐘的樣本（突然用很兇也不會被外推成整週）", () => {
   const longWin = fc.record({ label: fc.constantFrom("Wk", "Mo", "3d"), remainingPercent: fc.integer({ min: 1, max: 100 }), resetAt: fc.oneof(fc.constant(null), fc.integer({ min: NOW + 1, max: NOW + 31 * DAY })) });
   fc.assert(

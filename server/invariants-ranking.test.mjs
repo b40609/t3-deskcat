@@ -235,8 +235,10 @@ test("屬性：每種策略排出來的結果都只是重新排列，而且和�
   fc.assert(
     fc.property(scenario, ({ accounts, forecasts, order }) => {
       const shuffled = order.map((i) => accounts[i]);
+      const originalOrder = accounts.map((a) => a.id);
       for (const strategy of STRATEGIES) {
         const ranked = rankPool(accounts, strategy, forecasts, NOW);
+        assert.deepEqual(accounts.map((a) => a.id), originalOrder, "排序改到了傳進來的清單");
         assert.deepEqual([...ranked].sort((a, b) => a.id.localeCompare(b.id)), [...accounts].sort((a, b) => a.id.localeCompare(b.id)));
         assert.deepEqual(rankPool(shuffled, strategy, forecasts, NOW).map((a) => a.id), ranked.map((a) => a.id));
       }
@@ -293,6 +295,12 @@ test("屬性：可用、壞掉、只有本機統計三種判斷互不矛盾，�
         assert.ok(Object.hasOwn(ACCOUNT_HEALTH_TIER, health));
         if (isBrokenAccount(acc)) assert.equal(health, "error");
         if (isLocalUsageOnly(acc)) assert.equal(health, "local");
+        // 查詢出錯的帳號一定算壞掉；憑證過期或閒置但還留著上次額度的不算（DC-07）。
+        if (acc.status === "error") assert.ok(isBrokenAccount(acc) && !isUsableAccount(acc));
+        if (acc.status === "ok" || acc.status === "stale") assert.ok(isUsableAccount(acc) && !isBrokenAccount(acc));
+        if ((acc.status === "expired" || acc.status === "idle") && acc.primaryWindows.length) assert.ok(isUsableAccount(acc) && !isBrokenAccount(acc));
+        if (acc.status === "expired" && !acc.primaryWindows.length) assert.ok(isBrokenAccount(acc));
+        if (acc.status === "cooldown") assert.ok(!isUsableAccount(acc) && health === "exhausted");
       }
     }),
     { numRuns: 300 },

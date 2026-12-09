@@ -195,7 +195,10 @@ test("屬性（6f9fa76 P2-7）：/api/invoke 只放行「帶自訂標頭、Host 
 const urlish = fc.oneof(
   fc.tuple(
     fc.constantFrom("https://", "HTTPS://", "http://", "http://127.0.0.1", "http://localhost", "HTTP://LOCALHOST", "t3://", "t3-thread://", "T3://", "javascript:", "file:///", "data:", "ms-settings:", "\\\\host\\share", ""),
-    fc.string({ maxLength: 40 }),
+    fc.oneof(
+      fc.string({ maxLength: 40 }),
+      fc.array(fc.constantFrom("a", "/", ".", ":", "?", "#", "@", "\u0000", "\u0007", "\u001b", "\u007f", "\t", " ", "\\", "　"), { maxLength: 12 }).map((a) => a.join("")),
+    ),
   ).map(([scheme, rest]) => scheme + rest),
   utf16,
   fc.anything(),
@@ -223,7 +226,7 @@ test("屬性（1310e7f）：開啟連結只放行 https、本機 http、t3 連�
     }),
     { numRuns: 2000 },
   );
-  for (const bad of ["https:///evil", "https://", "t3://", "t3-thread://", "http://127.0.0.1.evil.example", "http://localhost@evil.example", "http://evil.example", "javascript:alert(1)", "https://a b", "https://a\\b", `https://${"a".repeat(2050)}`]) {
+  for (const bad of ["https:///evil", "https://", "t3://", "t3-thread://", "http://127.0.0.1.evil.example", "http://localhost@evil.example", "http://evil.example", "javascript:alert(1)", "https://a b", "https://a\\b", "https://a\u0000b", "https://a\u001bb", "https://a\u007fb", "t3://a\nb",`https://${"a".repeat(2050)}`]) {
     assert.equal(safeOpenUrl(bad), null, bad);
   }
   for (const good of ["https://example.com/x?y#z", "http://127.0.0.1:8765/cockpit.html", "http://localhost", "t3://thread/abc", "  t3-thread://v2/abc  "]) {
