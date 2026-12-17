@@ -33,6 +33,7 @@ import { decodeInvokeCommand, parseInvokeBody, validateInvokeRequest, wrapSafeRe
 import { createStaticCache, IMMUTABLE_CACHE, sendBody } from "./http-send.mjs";
 import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
 import { computeBurnRate, computeForecast } from "./forecast.mjs";
+import { HistoryStore } from "./history-store.mjs";
 import { QuotaCache } from "./quota-cache.mjs";
 import { applySettingsPatch, DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
 import { DEFAULT_RETRY_DELAYS_MS, isTransientFsError, withFileLock, writeFileAtomic, writeFileAtomicSync } from "./atomic-write.mjs";
@@ -113,8 +114,6 @@ const MAX_BODY = 12 * 1024 * 1024;
 const SCHEDULER_TICK_MS = 30_000;
 const ACTIVE_WINDOW_SECS = 15 * 60;
 const agyConnect = createAgyConnect();
-const BUCKET_SECS = 300;
-const HISTORY_KEEP_SECS = 24 * 3600;
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -345,55 +344,8 @@ function displayName(settings, acc) {
 }
 
 // ============================================================================
-// History + Forecast + Ranking
+// Forecast + Ranking
 // ============================================================================
-
-class HistoryStore {
-  constructor() {
-    this.samples = {};
-    this.dirty = false;
-    if (existsSync(HISTORY_PATH)) {
-      try {
-        const parsed = JSON.parse(readFileSync(HISTORY_PATH, "utf8"));
-        this.samples = parsed?.samples ?? {};
-      } catch {}
-    }
-  }
-  record(key, ts, val) {
-    const arr = (this.samples[key] ??= []);
-    const last = arr[arr.length - 1];
-    if (last && ts - last[0] < BUCKET_SECS) {
-      if (last[1] !== val) { last[1] = val; this.dirty = true; }
-    } else {
-      arr.push([ts, val]);
-      this.dirty = true;
-    }
-    const kept = arr.filter(([t]) => ts - t <= HISTORY_KEEP_SECS);
-    if (kept.length !== arr.length) {
-      this.samples[key] = kept;
-      this.dirty = true;
-    }
-  }
-  pruneAccounts(liveIds) {
-    const keep = liveIds instanceof Set ? liveIds : new Set(liveIds ?? []);
-    let changed = false;
-    for (const key of Object.keys(this.samples)) {
-      const sep = key.indexOf("|");
-      const accId = sep >= 0 ? key.slice(0, sep) : key;
-      if (!keep.has(accId)) {
-        delete this.samples[key];
-        changed = true;
-      }
-    }
-    if (changed) this.dirty = true;
-    return changed;
-  }
-  save() {
-    if (!this.dirty) return;
-    writeJsonAtomic(HISTORY_PATH, { samples: this.samples });
-    this.dirty = false;
-  }
-}
 
 /** Shapes one shared-ranking selection into the snapshot's `SmartPick` JSON (zh-TW text). */
 function toSmartPick(settings, entry, forecasts, now) {
@@ -696,7 +648,7 @@ const state = {
   // Starts at boot time so a restarted server never reports a lower rev than an open panel saw.
   settingsRev: Date.now(),
   cache: new QuotaCache({ path: CACHE_PATH, write: writeJsonAtomic }),
-  history: new HistoryStore(),
+  history: new HistoryStore({ path: HISTORY_PATH, write: writeJsonAtomic }),
   notifyState: new NotifyStateStore(),
   ledger: new UsageLedger(LEDGER_PATH),
   credStamps: new Map(),
@@ -1352,8 +1304,10 @@ async function _doRefresh(reason) {
   state.discovered = liveDiscovered;
   const discoveredById = new Map(liveDiscovered.map((a) => [a.id, a]));
 
+  const doneTs = nowSec();
+  const liveIdentities = new Map(liveDiscovered.map((a) => [a.id, a.canonicalId ?? null]));
   state.cache.prune(keepCacheIds);
-  state.history.pruneAccounts(liveIds);
+  state.history.reconcileAccounts(liveIdentities, doneTs);
   state.notifyState.pruneAccounts(liveIds);
   agyRefresher.pruneAccounts(liveIds);
   for (const id of Array.from(state.credStamps.keys())) {
@@ -1368,7 +1322,6 @@ async function _doRefresh(reason) {
   state.usageToday = Object.fromEntries(Object.entries(state.usageToday).filter(([id]) => liveIds.has(id)));
   state.usageSummary = Object.fromEntries(Object.entries(state.usageSummary).filter(([id]) => liveIds.has(id)));
 
-  const doneTs = nowSec();
   for (const acc of accounts) {
     if (acc.status === "ok") {
       state.history.record(acc.id, doneTs, acc.effectiveRemaining);
@@ -1377,6 +1330,7 @@ async function _doRefresh(reason) {
       }
     }
   }
+  state.history.prune(doneTs);
 
   state.cache.save();
   state.history.save();
@@ -1920,10 +1874,12 @@ async function handleInvoke(cmd, args, ctx = {}) {
       for (const id of nextIgnored) state.inactiveAccountIds.add(id);
       const kept = state.snapshot.accounts.filter((a) => !nextIgnored.has(a.id));
       state.discovered = state.discovered.filter((a) => !nextIgnored.has(a.id));
+      const now = nowSec();
       const keptIds = new Set(kept.map((a) => a.id));
+      const keptIdentities = new Map(state.discovered.map((a) => [a.id, a.canonicalId ?? null]));
       state.cache.prune(keptIds);
       state.cache.save();
-      state.history.pruneAccounts(keptIds);
+      state.history.reconcileAccounts(keptIdentities, now);
       state.history.save();
       state.notifyState.pruneAccounts(keptIds);
       state.notifyState.save();
@@ -1932,7 +1888,6 @@ async function handleInvoke(cmd, args, ctx = {}) {
         if (!keptIds.has(id)) state.credStamps.delete(id);
       }
       const byId = new Map(state.discovered.map((a) => [a.id, a]));
-      const now = nowSec();
       writeQuotaContract(kept, byId, state.cache, now);
       state.snapshot = buildSnapshot(kept, now);
       return decorateSnapshot(state.snapshot);

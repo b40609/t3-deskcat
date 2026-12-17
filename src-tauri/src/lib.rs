@@ -2117,6 +2117,7 @@ async fn run_refresh(
     let mut log_events: Vec<String> = Vec::new();
     if let Ok(mut guard) = state.0.lock() {
         let now = Utc::now().timestamp();
+        let mut ok_ids: HashSet<String> = HashSet::new();
         for res in all_results {
             if !res.freshly_observed {
                 accounts.push(res.outcome.quota);
@@ -2148,23 +2149,15 @@ async fn run_refresh(
                 ));
             }
             if raw_status == "ok" && reconciled.status == "ok" {
-                guard.history.record(&reconciled.id, now, reconciled.effective_remaining);
-                for w in reconciled
-                    .primary_windows
-                    .iter()
-                    .filter(|w| !w.label.contains(' '))
-                {
-                    guard.history.record(
-                        &forecast::window_key(&reconciled.id, &w.label),
-                        now,
-                        w.remaining_percent,
-                    );
-                }
+                ok_ids.insert(reconciled.id.clone());
             }
             accounts.push(reconciled);
         }
         accounts.retain(|a| a.status != "expired");
-        let live_ids: HashSet<String> = accounts.iter().map(|a| a.id.clone()).collect();
+        let live_identities: HashMap<String, Option<String>> = accounts
+            .iter()
+            .map(|a| (a.id.clone(), binding_meta.get(&a.id).map(|m| m.canonical_id.clone())))
+            .collect();
         guard.cache.prune(&keep_cache_ids);
         guard.cache.save();
         guard.cred_stamps.retain(|id, _| keep_cache_ids.contains(id));
@@ -2173,7 +2166,19 @@ async fn run_refresh(
             account.agy_connected = agy_profile_signed_in.get(&account.account_id).copied();
         }
         quota_contract::write_contract(&contract);
-        guard.history.prune_accounts(&live_ids);
+        guard.history.reconcile_accounts(&live_identities, now);
+        for acc in &accounts {
+            if ok_ids.contains(&acc.id) {
+                guard.history.record(&acc.id, now, acc.effective_remaining);
+                for w in acc.primary_windows.iter().filter(|w| !w.label.contains(' ')) {
+                    guard.history.record(
+                        &forecast::window_key(&acc.id, &w.label),
+                        now,
+                        w.remaining_percent,
+                    );
+                }
+            }
+        }
         guard.history.prune(now);
         guard.history.save();
 

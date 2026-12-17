@@ -574,6 +574,8 @@ test("端對端隔離伺服器：移除、停用、登出、過期不顯示假 1
     const diskHistory = JSON.parse(readFileSync(join(stateDir, "history.json"), "utf8"));
     assert.equal("claude:kai" in diskHistory.samples, false);
     assert.equal("claude:kai|5h" in diskHistory.samples, false);
+    assert.deepEqual(diskHistory.quarantined?.["claude:kai"]?.samples?.["claude:kai"], [[nowSec - 100, 50]]);
+    assert.deepEqual(diskHistory.quarantined?.["claude:kai"]?.samples?.["claude:kai|5h"], [[nowSec - 100, 50]]);
     const diskNotify = JSON.parse(readFileSync(join(stateDir, "notify_state.json"), "utf8"));
     assert.equal("claude:kai" in diskNotify.low_notified, false);
     assert.equal("claude:kai|5h" in diskNotify.pending_resets, false);
@@ -609,6 +611,171 @@ test("端對端隔離伺服器：移除、停用、登出、過期不顯示假 1
     );
     const diskCache3 = JSON.parse(readFileSync(join(stateDir, "quota_cache.json"), "utf8"));
     assert.equal("ag:ag_live" in diskCache3.last_good, false, "removed account must be pruned from quota_cache.json");
+  } finally {
+    if (srv) await srv.stop();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("端對端隔離伺服器：設定短暫失讀、ignore 與登出隔離歷史於 quarantined，重啟保留不復活，同身分復原且 24h 後過期", async () => {
+  const root = mkdtempSync(join(tmpdir(), "dc-hist-e2e-"));
+  const home = join(root, "home");
+  const appdata = join(root, "appdata", "Roaming");
+  const localAppdata = join(root, "appdata", "Local");
+  const stateDir = join(appdata, "t3-deskcat");
+  const t3Userdata = join(home, ".t3", "userdata");
+  const t3Caches = join(home, ".t3", "caches");
+  for (const d of [home, stateDir, localAppdata, t3Userdata, t3Caches]) {
+    mkdirSync(d, { recursive: true });
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const oldTs = nowSec - 1200;
+  const futureIso = new Date((nowSec + 4 * 3600) * 1000).toISOString();
+  const validSettings = {
+    providerInstances: {
+      ag_live: { driver: "antigravity", displayName: "LiveAG", enabled: true, config: {} },
+    },
+  };
+  const setCache = (status, usedPercent) =>
+    writeJson(join(t3Caches, "ag_live.json"), {
+      auth: { status },
+      usageLimits: {
+        checkedAt: new Date().toISOString(),
+        windows: [{ id: "gemini-5h", usedPercent, resetsAt: futureIso }],
+      },
+    });
+
+  writeJson(join(t3Userdata, "settings.json"), validSettings);
+  setCache("authenticated", 30); // 70% remaining
+  writeJson(join(stateDir, "history.json"), {
+    samples: { "ag:ag_live": [[oldTs, 70]], "ag:ag_live|5h": [[oldTs, 70]] },
+  });
+  writeJson(join(stateDir, "settings.json"), { mobileEnabled: false, launchAtStartup: false, notifyEnabled: false });
+  writeJson(join(stateDir, "auto-relay.json"), { enabled: false });
+
+  const startServer = async () => {
+    const port = await makeFreePort();
+    const env = { ...process.env };
+    for (const k of [
+      "CLAUDE_CONFIG_DIR",
+      "CODEX_HOME",
+      "T3CODE_HOME",
+      "T3CODE_CLI_PATH",
+      "OMNIKIT_REPO_ROOT",
+      "OMNIKIT_COCKPIT_PORT",
+      "DESKCAT_AGY_LATCH_FILE",
+      "DESKCAT_AGY_PROFILES_DIR",
+      "XDG_CONFIG_HOME",
+      "T3_DESKCAT_INCLUDE_AGY",
+    ]) delete env[k];
+    Object.assign(env, {
+      HOME: home,
+      USERPROFILE: home,
+      APPDATA: appdata,
+      LOCALAPPDATA: localAppdata,
+      ...(/^[A-Za-z]:/.test(home) ? { HOMEDRIVE: home.slice(0, 2), HOMEPATH: home.slice(2) } : {}),
+      OMNIKIT_STATE_DIR: join(home, ".omnikit"),
+      DESKCAT_PORT: String(port),
+      DESKCAT_INCLUDE_AGY: "0",
+    });
+    const child = spawn(process.execPath, ["server/index.mjs"], {
+      cwd: REPO_ROOT,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const origin = `http://127.0.0.1:${port}`;
+    await waitForSnapshot(origin);
+    return {
+      origin,
+      stop: async () => {
+        if (child.exitCode == null) {
+          child.kill();
+          await new Promise((r) => child.once("exit", r)).catch(() => {});
+        }
+      },
+    };
+  };
+
+  const readHistory = () => JSON.parse(readFileSync(join(stateDir, "history.json"), "utf8"));
+  let srv = null;
+  try {
+    // Boot #1: healthy account records history + identity.
+    srv = await startServer();
+    const snap1 = await invoke(srv.origin, "get_snapshot");
+    assert.deepEqual(snap1.accounts.map((a) => [a.id, a.effectiveRemaining]), [["ag:ag_live", 70]]);
+    const h1 = readHistory();
+    assert.equal(h1.samples["ag:ag_live"][0][0], oldTs);
+    assert.equal(h1.samples["ag:ag_live"][0][1], 70);
+    assert.ok(h1.identities?.["ag:ag_live"]);
+    const cid = h1.identities["ag:ag_live"];
+
+    // 1. Transient settings corruption -> moved to quarantined, NOT permanently deleted, NOT in snapshot.
+    writeFileSync(join(t3Userdata, "settings.json"), "{broken-json", "utf8");
+    const snapCorrupt = await invoke(srv.origin, "rescan_accounts");
+    assert.deepEqual(snapCorrupt.accounts, []);
+    const hCorrupt = readHistory();
+    assert.equal("ag:ag_live" in hCorrupt.samples, false);
+    assert.equal(hCorrupt.quarantined?.["ag:ag_live"]?.canonicalId, cid);
+    assert.equal(hCorrupt.quarantined["ag:ag_live"].samples["ag:ag_live"][0][0], oldTs);
+    const qAt = hCorrupt.quarantined["ag:ag_live"].quarantinedAt;
+
+    // 2. Restart while still unreadable -> stays quarantined, does NOT revive account.
+    await srv.stop();
+    srv = await startServer();
+    const snapRestart = await invoke(srv.origin, "get_snapshot");
+    assert.deepEqual(snapRestart.accounts, []);
+    const hRestart = readHistory();
+    assert.equal("ag:ag_live" in hRestart.samples, false);
+    assert.equal(hRestart.quarantined?.["ag:ag_live"]?.quarantinedAt, qAt);
+
+    // 3. Settings restored while account is logged out -> stays quarantined, never revives invalid account.
+    writeJson(join(t3Userdata, "settings.json"), validSettings);
+    setCache("unauthenticated", 10);
+    const snapOut = await invoke(srv.origin, "rescan_accounts");
+    assert.deepEqual(snapOut.accounts, []);
+    const hOut = readHistory();
+    assert.equal("ag:ag_live" in hOut.samples, false);
+    assert.equal(hOut.quarantined?.["ag:ag_live"]?.quarantinedAt, qAt);
+
+    // 4. Same identity returns with fresh 55% quota -> live quota is 55% (not old 70%), history restored + merged.
+    setCache("authenticated", 45);
+    const snapBack = await invoke(srv.origin, "rescan_accounts");
+    assert.deepEqual(snapBack.accounts.map((a) => [a.id, a.effectiveRemaining]), [["ag:ag_live", 55]]);
+    const hBack = readHistory();
+    assert.equal(hBack.quarantined, undefined);
+    assert.equal(hBack.samples["ag:ag_live"][0][0], oldTs);
+    assert.equal(hBack.samples["ag:ag_live"][0][1], 70);
+    assert.equal(hBack.samples["ag:ag_live"][hBack.samples["ag:ag_live"].length - 1][1], 55);
+
+    // 5. Ignoring & un-ignoring via update_settings quarantines then restores history.
+    await invoke(srv.origin, "update_settings", { patch: { ignoredAccounts: ["ag:ag_live"] } });
+    const hIgn = readHistory();
+    assert.equal("ag:ag_live" in hIgn.samples, false);
+    assert.equal(hIgn.quarantined?.["ag:ag_live"]?.canonicalId, cid);
+    await invoke(srv.origin, "update_settings", { patch: { ignoredAccounts: [] } });
+    const hUnign = readHistory();
+    assert.equal(hUnign.quarantined, undefined);
+    assert.equal(hUnign.samples["ag:ag_live"][0][0], oldTs);
+
+    // 6. Quarantine past 24h TTL is purged on restart and is NOT restored even after re-login.
+    setCache("unauthenticated", 0);
+    await invoke(srv.origin, "rescan_accounts");
+    await srv.stop();
+    const expiredDoc = readHistory();
+    expiredDoc.quarantined["ag:ag_live"].quarantinedAt = nowSec - DAY - 10;
+    writeJson(join(stateDir, "history.json"), expiredDoc);
+
+    srv = await startServer();
+    const hExpired = readHistory();
+    assert.equal(hExpired.quarantined, undefined);
+    setCache("authenticated", 20); // 80% remaining
+    const snapAfterTtl = await invoke(srv.origin, "rescan_accounts");
+    assert.deepEqual(snapAfterTtl.accounts.map((a) => [a.id, a.effectiveRemaining]), [["ag:ag_live", 80]]);
+    const hAfterTtl = readHistory();
+    assert.equal(hAfterTtl.samples["ag:ag_live"].some(([t]) => t === oldTs), false);
+    assert.equal(hAfterTtl.samples["ag:ag_live"][hAfterTtl.samples["ag:ag_live"].length - 1][1], 80);
   } finally {
     if (srv) await srv.stop();
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
