@@ -12,6 +12,7 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { resolveT3Launcher } from "./auto-relay.mjs";
+import { filterCockpitAccountsSummary } from "./account-lifecycle.mjs";
 import {
   attachCapabilitiesToCockpitView,
   loadOrCreatePreviewSecret,
@@ -334,12 +335,13 @@ export async function getOmniKitCockpit({
   probeLegacy = probeLegacyCockpitPort,
   watchdogMarkerPath = defaultWatchdogMarkerPath(),
   previewSecret = getPreviewSecret(),
+  excludedAccounts = null,
 } = {}) {
   const [snap, legacyPort3780] = await Promise.all([
     reader.read(),
     probeLegacy().catch(() => false),
   ]);
-  const decorated = attachCapabilitiesToCockpitView(snap, previewSecret);
+  const decorated = filterCockpitAccountsSummary(attachCapabilitiesToCockpitView(snap, previewSecret), excludedAccounts);
   return {
     ...decorated,
     patches: readPatchesSummary(omnikitRoot),
@@ -357,9 +359,10 @@ export async function refreshOmniKitCockpit({
   collectorOpts = {},
   omnikitRoot = findOmniKitRoot(),
   previewSecret = getPreviewSecret(),
+  excludedAccounts = null,
 } = {}) {
   const refresh = await runCollector(collectorOpts);
-  const view = await getOmniKitCockpit({ reader, omnikitRoot, previewSecret });
+  const view = await getOmniKitCockpit({ reader, omnikitRoot, previewSecret, excludedAccounts });
   return { ...view, refresh };
 }
 

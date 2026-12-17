@@ -76,6 +76,28 @@ export class QuotaCache {
     }
   }
 
+  /** Drops all cached state for accounts absent from `keepIds` (removed/disabled/logged-out/expired). */
+  prune(keepIds) {
+    const keep = keepIds instanceof Set ? keepIds : new Set(keepIds ?? []);
+    let changed = false;
+    for (const map of [this.last_good, this.backoff, this.last_attempt, this.last_error, this.last_expired]) {
+      for (const id of Object.keys(map)) {
+        if (!keep.has(id)) {
+          delete map[id];
+          changed = true;
+        }
+      }
+    }
+    for (const id of Array.from(this.last_idle)) {
+      if (!keep.has(id)) {
+        this.last_idle.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) this.dirty = true;
+    return changed;
+  }
+
   hasPassedReset(id, now) {
     const cached = this.last_good[id];
     if (!cached) return false;
@@ -144,19 +166,29 @@ export class QuotaCache {
       this.last_good[fresh.id] = structuredClone(fresh);
       return fresh;
     }
-    if (fresh.status === "expired" || fresh.status === "idle") {
-      const status = fresh.status;
+    if (fresh.status === "expired") {
+      delete this.backoff[fresh.id];
+      delete this.last_error[fresh.id];
+      // Drop last_good so an expired/revoked credential can never resurface stale quotas or roll over to 100%.
+      delete this.last_good[fresh.id];
+      const note = fresh.error ?? "憑證已過期";
+      this.last_expired[fresh.id] = note;
+      this.last_idle.delete(fresh.id);
+      return { ...fresh, primaryWindows: [], extraWindows: [], effectiveRemaining: 0, error: note };
+    }
+    if (fresh.status === "idle") {
       delete this.backoff[fresh.id];
       delete this.last_error[fresh.id];
       const note = fresh.error ?? "憑證已過期";
       this.last_expired[fresh.id] = note;
-      if (status === "idle") this.last_idle.add(fresh.id);
-      else this.last_idle.delete(fresh.id);
-      return this._cachedView(fresh, now, status, note) ?? fresh;
+      this.last_idle.add(fresh.id);
+      return this._cachedView(fresh, now, "idle", note) ?? fresh;
     }
+    const wasRevoked =
+      Object.prototype.hasOwnProperty.call(this.last_expired, fresh.id) &&
+      !this.last_idle.has(fresh.id) &&
+      !Object.prototype.hasOwnProperty.call(this.last_good, fresh.id);
     if (fresh.status === "cooldown") {
-      delete this.last_expired[fresh.id];
-      this.last_idle.delete(fresh.id);
       const b = this.backoff[fresh.id] ?? { next_allowed_at: 0, strikes: 0, is_rate_limit: true };
       if (!b.is_rate_limit) { b.strikes = 0; b.is_rate_limit = true; }
       b.strikes = Math.min(10, (b.strikes ?? 0) + 1);
@@ -169,11 +201,14 @@ export class QuotaCache {
       const mins = Math.max(1, Math.ceil(wait / 60));
       const note = `429 冷卻，${mins} 分後重試`;
       this.last_error[fresh.id] = note;
+      if (wasRevoked) {
+        return { ...fresh, status: "expired", primaryWindows: [], extraWindows: [], effectiveRemaining: 0, error: this.last_expired[fresh.id] };
+      }
+      delete this.last_expired[fresh.id];
+      this.last_idle.delete(fresh.id);
       return this._cachedView(fresh, now, "stale", note) ?? { ...fresh, error: note };
     }
     // Transient network / 5xx error
-    delete this.last_expired[fresh.id];
-    this.last_idle.delete(fresh.id);
     const b = this.backoff[fresh.id] ?? { next_allowed_at: 0, strikes: 0, is_rate_limit: false };
     if (b.is_rate_limit && b.next_allowed_at <= now) b.strikes = 0;
     b.is_rate_limit = false;
@@ -183,14 +218,21 @@ export class QuotaCache {
     this.backoff[fresh.id] = b;
     const note = fresh.error ?? "暫時連線失敗";
     this.last_error[fresh.id] = note;
+    if (wasRevoked) {
+      return { ...fresh, status: "expired", primaryWindows: [], extraWindows: [], effectiveRemaining: 0, error: this.last_expired[fresh.id] };
+    }
+    delete this.last_expired[fresh.id];
+    this.last_idle.delete(fresh.id);
     return this._cachedView(fresh, now, "stale", note) ?? fresh;
   }
 
   skipped(id, fallback, now) {
     if (Object.prototype.hasOwnProperty.call(this.last_expired, id)) {
       const note = this.last_expired[id];
-      const status = this.last_idle.has(id) ? "idle" : "expired";
-      return this._cachedView(fallback, now, status, note) ?? { ...fallback, status, error: note };
+      if (!this.last_idle.has(id)) {
+        return { ...fallback, status: "expired", primaryWindows: [], extraWindows: [], effectiveRemaining: 0, error: note };
+      }
+      return this._cachedView(fallback, now, "idle", note) ?? { ...fallback, status: "idle", error: note };
     }
     const br = this.backoffRemaining(id, now);
     if (br) {

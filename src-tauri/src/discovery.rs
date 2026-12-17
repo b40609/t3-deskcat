@@ -207,15 +207,32 @@ fn canonical_dir_id(provider: &str, dir: &Path) -> String {
 
 #[derive(Default)]
 struct Seen {
-    paths: HashSet<PathBuf>,
+    paths: HashSet<String>,
     ids: HashSet<String>,
 }
 
 impl Seen {
+    fn norm(path: &Path) -> String {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let s = canon
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('\\', "/");
+        if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+    }
+
     /// True the first time this credential file (and id) shows up.
     fn first(&mut self, path: &Path, id: &str) -> bool {
-        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let key = Self::norm(path);
         !self.ids.contains(id) && self.paths.insert(key) && self.ids.insert(id.to_string())
+    }
+
+    /// Reserves a credential path / id so disabled or invalid T3 instances cannot fall back to `native_cli`.
+    fn block(&mut self, path: Option<&Path>, id: &str) {
+        if let Some(p) = path {
+            self.paths.insert(Self::norm(p));
+        }
+        self.ids.insert(id.to_string());
     }
 }
 
@@ -332,6 +349,8 @@ pub fn t3_disabled_instance_ids() -> HashSet<String> {
 }
 
 fn discover_t3(home: &Path, seen: &mut Seen, accounts: &mut Vec<DiscoveredAccount>) {
+    use crate::providers::CredentialState;
+
     let t3_userdata = t3_userdata_dir(home);
     let Ok(raw) = fs::read_to_string(t3_userdata.join("settings.json")) else {
         return;
@@ -342,8 +361,16 @@ fn discover_t3(home: &Path, seen: &mut Seen, accounts: &mut Vec<DiscoveredAccoun
     let Some(instances) = json.get("providerInstances").and_then(Value::as_object) else {
         return;
     };
+    let now = chrono::Utc::now().timestamp();
+    let disabled_ids = t3_disabled_instance_ids_from(&json);
 
-    for (instance_id, cfg) in instances {
+    // Enabled instances first so a disabled instance sharing a folder cannot shadow an enabled one,
+    // while still blocking `native_cli` fallback when no enabled instance owns that folder.
+    let (disabled, enabled): (Vec<_>, Vec<_>) = instances
+        .iter()
+        .partition(|(id, _)| disabled_ids.contains(id.as_str()));
+
+    for (instance_id, cfg) in enabled {
         let driver = cfg.get("driver").and_then(Value::as_str).unwrap_or("");
         let display_name = cfg
             .get("displayName")
@@ -363,7 +390,14 @@ fn discover_t3(home: &Path, seen: &mut Seen, accounts: &mut Vec<DiscoveredAccoun
                 let dir = home_path.unwrap_or_else(|| home.join(".claude"));
                 let cred = dir.join(".credentials.json");
                 let id = format!("claude:{instance_id}");
-                if cred.exists() && seen.first(&cred, &id) {
+                if !cred.exists() {
+                    continue;
+                }
+                if crate::providers::claude::inspect_claude_credentials(&cred, now) != CredentialState::Valid {
+                    seen.block(Some(&cred), &id);
+                    continue;
+                }
+                if seen.first(&cred, &id) {
                     accounts.push(DiscoveredAccount::Claude {
                         id,
                         name: display_name,
@@ -379,44 +413,79 @@ fn discover_t3(home: &Path, seen: &mut Seen, accounts: &mut Vec<DiscoveredAccoun
                     .join(sha256_hex(instance_id))
                     .join("antigravity-acp");
                 let cache_path = t3_cache_path(home, instance_id);
-                // Listed when T3 has set the instance up (acp folder) or cached it; never
-                // decided by looking at credential files.
-                if acp_dir.is_dir() || cache_path.is_file() {
-                    let id = format!("ag:{instance_id}");
-                    if seen.first(&cache_path, &id) {
-                        accounts.push(DiscoveredAccount::Antigravity {
-                            id,
-                            name: display_name,
-                            cache_path,
-                            acp_dir,
-                            origin: AccountOrigin::t3(instance_id),
-                        });
-                    }
+                let id = format!("ag:{instance_id}");
+                if !(acp_dir.is_dir() || cache_path.is_file()) {
+                    continue;
+                }
+                if cache_path.is_file() && crate::providers::antigravity::is_t3_cache_auth_invalid(&cache_path) {
+                    seen.block(Some(&cache_path), &id);
+                    continue;
+                }
+                if seen.first(&cache_path, &id) {
+                    accounts.push(DiscoveredAccount::Antigravity {
+                        id,
+                        name: display_name,
+                        cache_path,
+                        acp_dir,
+                        origin: AccountOrigin::t3(instance_id),
+                    });
                 }
             }
             "codex" => {
                 // If this T3 Codex instance declares its own `homePath` (e.g. `~/.codex-anne`),
                 // never fall back to the default `~/.codex/auth.json` — otherwise an unauthenticated
-                // secondary instance collides with the primary account and disappears from the panel.
+                // secondary instance collides with the primary account.
                 let auth = match home_path {
-                    Some(dir) => {
-                        let p = dir.join("auth.json");
-                        (p.exists() || dir.is_dir()).then_some(p)
-                    }
+                    Some(dir) => Some(dir.join("auth.json")),
                     None => default_codex_auth(home),
                 };
-                if let Some(path) = auth {
-                    let id = format!("codex:{instance_id}");
-                    let name = if display_name == "codex" { "Codex".to_string() } else { display_name };
-                    if seen.first(&path, &id) {
-                        accounts.push(DiscoveredAccount::Codex {
-                            id,
-                            name,
-                            auth_path: path,
-                            origin: AccountOrigin::t3(instance_id),
-                        });
-                    }
+                let id = format!("codex:{instance_id}");
+                let Some(path) = auth else {
+                    seen.block(None, &id);
+                    continue;
+                };
+                if !path.exists()
+                    || crate::providers::codex::inspect_codex_auth(&path, now) != CredentialState::Valid
+                {
+                    seen.block(Some(&path), &id);
+                    continue;
                 }
+                let name = if display_name == "codex" { "Codex".to_string() } else { display_name };
+                if seen.first(&path, &id) {
+                    accounts.push(DiscoveredAccount::Codex {
+                        id,
+                        name,
+                        auth_path: path,
+                        origin: AccountOrigin::t3(instance_id),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (instance_id, cfg) in disabled {
+        let driver = cfg.get("driver").and_then(Value::as_str).unwrap_or("");
+        let home_path = cfg
+            .get("config")
+            .and_then(|c| c.get("homePath"))
+            .and_then(Value::as_str)
+            .map(|p| expand_tilde(home, p));
+        match driver {
+            "claudeAgent" => {
+                let cred = home_path.unwrap_or_else(|| home.join(".claude")).join(".credentials.json");
+                seen.block(Some(&cred), &format!("claude:{instance_id}"));
+            }
+            "antigravity" => {
+                let cache_path = t3_cache_path(home, instance_id);
+                seen.block(Some(&cache_path), &format!("ag:{instance_id}"));
+            }
+            "codex" => {
+                let auth = match home_path {
+                    Some(dir) => Some(dir.join("auth.json")),
+                    None => default_codex_auth(home),
+                };
+                seen.block(auth.as_deref(), &format!("codex:{instance_id}"));
             }
             _ => {}
         }
@@ -435,6 +504,13 @@ fn add_claude(
         return;
     }
     let (id, name) = id_and_name(home, dir, "claude", ".claude", "Claude");
+    let now = chrono::Utc::now().timestamp();
+    if crate::providers::claude::inspect_claude_credentials(&cred, now)
+        != crate::providers::CredentialState::Valid
+    {
+        seen.block(Some(&cred), &id);
+        return;
+    }
     if seen.first(&cred, &id) {
         accounts.push(DiscoveredAccount::Claude {
             id,
@@ -457,6 +533,13 @@ fn add_codex(
         return;
     }
     let (id, name) = id_and_name(home, dir, "codex", ".codex", "Codex");
+    let now = chrono::Utc::now().timestamp();
+    if crate::providers::codex::inspect_codex_auth(&auth, now)
+        != crate::providers::CredentialState::Valid
+    {
+        seen.block(Some(&auth), &id);
+        return;
+    }
     if seen.first(&auth, &id) {
         accounts.push(DiscoveredAccount::Codex {
             id,
@@ -687,8 +770,19 @@ mod tests {
             .collect();
         assert_eq!(names, vec![".claude-kai", ".claude_x"]);
 
-        // a profile dir with credentials is discovered with its own id
+        // empty/logged-out credentials file is ignored
         fs::write(tmp.join(".claude-kai").join(".credentials.json"), "{}").unwrap();
+        let mut seen_empty = Seen::default();
+        let mut acc_empty = Vec::new();
+        add_claude(&tmp, &tmp.join(".claude-kai"), AccountOrigin::native_cli(), &mut seen_empty, &mut acc_empty);
+        assert!(acc_empty.is_empty());
+
+        // a profile dir with valid credentials is discovered with its own id
+        fs::write(
+            tmp.join(".claude-kai").join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"tok"}}"#,
+        )
+        .unwrap();
         let mut seen = Seen::default();
         let mut acc = Vec::new();
         add_claude(&tmp, &tmp.join(".claude-kai"), AccountOrigin::native_cli(), &mut seen, &mut acc);
@@ -806,7 +900,56 @@ mod tests {
             discover_t3(&tmp, &mut seen, &mut accounts);
             let ids: Vec<&str> = accounts.iter().map(|a| a.id()).collect();
             assert!(ids.contains(&"codex:codex"), "primary missing: {ids:?}");
-            assert!(ids.contains(&"codex:codex_anne"), "secondary Anne missing: {ids:?}");
+            assert!(!ids.contains(&"codex:codex_anne"), "unauthenticated Anne must not appear: {ids:?}");
+
+            // Once Anne signs in with her own auth.json, she appears alongside Kai without colliding.
+            fs::write(anne_codex.join("auth.json"), r#"{"tokens":{"access_token":"t-anne"}}"#).unwrap();
+            let mut seen2 = Seen::default();
+            let mut accounts2 = Vec::new();
+            discover_t3(&tmp, &mut seen2, &mut accounts2);
+            let ids2: Vec<&str> = accounts2.iter().map(|a| a.id()).collect();
+            assert!(ids2.contains(&"codex:codex"), "primary missing after relogin: {ids2:?}");
+            assert!(ids2.contains(&"codex:codex_anne"), "Anne missing after relogin: {ids2:?}");
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn t3_disabled_blocks_native_fallback_unless_enabled_sibling_shares_folder() {
+        let tmp = std::env::temp_dir().join(format!("dc-t3-dis-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let claude_dir = tmp.join(".claude");
+        let shared_dir = tmp.join(".claude-shared");
+        let t3_userdata = tmp.join(".t3").join("userdata");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+        fs::create_dir_all(&t3_userdata).unwrap();
+        fs::write(claude_dir.join(".credentials.json"), r#"{"claudeAiOauth":{"accessToken":"t1"}}"#).unwrap();
+        fs::write(shared_dir.join(".credentials.json"), r#"{"claudeAiOauth":{"accessToken":"t2"}}"#).unwrap();
+        fs::write(
+            t3_userdata.join("settings.json"),
+            serde_json::json!({
+                "providerInstances": {
+                    "claudeAgent": { "driver": "claudeAgent", "enabled": false, "config": {} },
+                    "claude_off": { "driver": "claudeAgent", "enabled": false, "config": { "homePath": "~/.claude-shared" } },
+                    "claude_on": { "driver": "claudeAgent", "enabled": true, "config": { "homePath": "~/.claude-shared" } },
+                    "antigravity": { "driver": "antigravity", "enabled": false, "config": {} }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.join(".t3").join("caches")).unwrap();
+        fs::write(tmp.join(".t3").join("caches").join("antigravity.json"), r#"{}"#).unwrap();
+
+        if std::env::var_os("T3CODE_HOME").is_none() {
+            let mut seen = Seen::default();
+            let mut accounts = Vec::new();
+            discover_t3(&tmp, &mut seen, &mut accounts);
+            add_claude(&tmp, &claude_dir, AccountOrigin::native_cli(), &mut seen, &mut accounts);
+            add_claude(&tmp, &shared_dir, AccountOrigin::native_cli(), &mut seen, &mut accounts);
+            let ids: Vec<&str> = accounts.iter().map(|a| a.id()).collect();
+            assert_eq!(ids, vec!["claude:claude_on"]);
         }
         let _ = fs::remove_dir_all(&tmp);
     }

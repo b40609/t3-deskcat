@@ -5,7 +5,7 @@
 //! `%APPDATA%\t3-deskcat\history.json`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -82,6 +82,17 @@ impl History {
         let before = self.samples.len();
         self.samples.retain(|_, s| !s.is_empty());
         if removed || self.samples.len() != before {
+            self.dirty = true;
+        }
+    }
+
+    pub fn prune_accounts(&mut self, live_ids: &HashSet<String>) {
+        let before = self.samples.len();
+        self.samples.retain(|key, _| {
+            let acc_id = key.split_once('|').map(|(id, _)| id).unwrap_or(key.as_str());
+            live_ids.contains(acc_id)
+        });
+        if self.samples.len() != before {
             self.dirty = true;
         }
     }

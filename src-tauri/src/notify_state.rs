@@ -8,7 +8,7 @@
 //! Persisted to `%APPDATA%\t3-deskcat\notify_state.json`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -49,6 +49,13 @@ impl NotifyState {
                 let _ = fs::rename(&tmp, &path);
             }
         }
+    }
+
+    pub fn prune_accounts(&mut self, live_ids: &HashSet<String>) {
+        self.low_notified.retain(|id, _| live_ids.contains(id));
+        self.zero_notified.retain(|id, _| live_ids.contains(id));
+        self.prev_effective.retain(|id, _| live_ids.contains(id));
+        self.pending_resets.retain(|_, (_, id, _)| live_ids.contains(id));
     }
 
     /// Queue alerts raised during quiet hours (same title only once).

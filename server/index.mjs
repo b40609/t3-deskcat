@@ -27,7 +27,8 @@ import {
   launchAgyProfileLogin,
   profileHomeForAccount,
 } from "./antigravity-cli.mjs";
-import { credStamp, discoverAccounts, recentActivityTs, t3DisabledInstanceIds } from "./discovery.mjs";
+import { credStamp, discoverAccountLifecycle, recentActivityTs, t3DisabledInstanceIds } from "./discovery.mjs";
+import { buildCockpitExclusions, filterLiveAccounts } from "./account-lifecycle.mjs";
 import { decodeInvokeCommand, parseInvokeBody, validateInvokeRequest, wrapSafeRequestHandler } from "./http-guard.mjs";
 import { createStaticCache, IMMUTABLE_CACHE, sendBody } from "./http-send.mjs";
 import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
@@ -373,6 +374,20 @@ class HistoryStore {
       this.dirty = true;
     }
   }
+  pruneAccounts(liveIds) {
+    const keep = liveIds instanceof Set ? liveIds : new Set(liveIds ?? []);
+    let changed = false;
+    for (const key of Object.keys(this.samples)) {
+      const sep = key.indexOf("|");
+      const accId = sep >= 0 ? key.slice(0, sep) : key;
+      if (!keep.has(accId)) {
+        delete this.samples[key];
+        changed = true;
+      }
+    }
+    if (changed) this.dirty = true;
+    return changed;
+  }
   save() {
     if (!this.dirty) return;
     writeJsonAtomic(HISTORY_PATH, { samples: this.samples });
@@ -455,7 +470,7 @@ function computeHudPicks(accounts, settings, forecasts, now) {
 
 function computeOverallScore(accounts, settings) {
   const included = accounts.filter(
-    (a) => !isHidden(settings, a.id) && !settings?.accountPrefs?.[a.id]?.excludeScore && isUsableAccount(a),
+    (a) => !a.t3Disabled && !isHidden(settings, a.id) && !settings?.accountPrefs?.[a.id]?.excludeScore && isUsableAccount(a),
   );
   if (!included.length) return 0;
   if (settings.scoreMode === "max_avg") {
@@ -596,6 +611,28 @@ class NotifyStateStore {
     } catch {}
   }
 
+  pruneAccounts(liveIds) {
+    const keep = liveIds instanceof Set ? liveIds : new Set(liveIds ?? []);
+    let changed = false;
+    for (const map of [this.low_notified, this.zero_notified, this.prev_effective]) {
+      for (const id of Object.keys(map)) {
+        if (!keep.has(id)) {
+          delete map[id];
+          changed = true;
+        }
+      }
+    }
+    for (const [key, entry] of Object.entries(this.pending_resets)) {
+      const accId = Array.isArray(entry) ? entry[1] : null;
+      if (!accId || !keep.has(accId)) {
+        delete this.pending_resets[key];
+        changed = true;
+      }
+    }
+    if (changed) this.dirty = true;
+    return changed;
+  }
+
   save() {
     if (!this.dirty) return;
     writeJsonAtomic(NOTIFY_STATE_PATH, {
@@ -665,6 +702,7 @@ const state = {
   credStamps: new Map(),
   allDiscovered: [],
   discovered: [],
+  inactiveAccountIds: new Set(),
   activeAccountId: null,
   hotkeyError: null,
   snapshot: null,
@@ -870,8 +908,8 @@ function evaluateNotifications(accounts, now = nowSec()) {
       if (Number(resetAt) <= now) {
         delete ns.pending_resets[key];
         ns.dirty = true;
-        if (!isHidden(s, accId)) {
-          const name = nameById.get(accId) ?? accId;
+        if (nameById.has(accId) && !isHidden(s, accId)) {
+          const name = nameById.get(accId);
           const lbl = label === "Wk" ? "每週" : label === "5h" ? "5 小時" : label;
           pendingAlerts.push([`✨ ${name} 的 ${lbl} 額度已重設`, `${name} 的 ${lbl} 限制已重設，可以繼續使用`]);
         }
@@ -1103,12 +1141,23 @@ async function _doRefresh(reason) {
   reloadSettingsIfChanged();
   setPriceOverrides(state.settings.modelPrices);
 
-  const allDiscovered = discoverAccounts(state.settings.extraAccountDirs);
+  const lifecycle = discoverAccountLifecycle(state.settings.extraAccountDirs, { now });
+  const allDiscovered = lifecycle.accounts;
   state.allDiscovered = allDiscovered;
   const ignoredSet = new Set(Array.isArray(state.settings.ignoredAccounts) ? state.settings.ignoredAccounts : []);
-  const discovered = allDiscovered.filter((a) => !ignoredSet.has(a.id));
+  // Read once per refresh; defensive guard against concurrent T3 settings edits.
+  const t3Disabled = t3DisabledInstanceIds();
+  const inactiveIds = new Set([...lifecycle.excludedIds, ...ignoredSet]);
+  const discovered = [];
+  for (const acc of allDiscovered) {
+    if (ignoredSet.has(acc.id)) continue;
+    if (acc.t3InstanceId && t3Disabled.has(acc.t3InstanceId)) {
+      inactiveIds.add(acc.id);
+      continue;
+    }
+    discovered.push(acc);
+  }
   state.discovered = discovered;
-  const discoveredById = new Map(discovered.map((a) => [a.id, a]));
 
   const idKey = discovered.map((a) => a.id).join(",");
   if (idKey !== state.loggedIds) {
@@ -1146,7 +1195,7 @@ async function _doRefresh(reason) {
     if (stamp) {
       const prev = state.credStamps.get(acc.id);
       state.credStamps.set(acc.id, stamp);
-      const credMtime = Number(stamp.split(":")[0]) || 0;
+      const credMtime = Math.floor((Number(stamp.split(":")[0]) || 0) / 1000);
       const lastAttempt = state.cache.last_attempt[acc.id] ?? 0;
       const refreshedOffline = !prev && state.cache.isKnownExpired(acc.id) && credMtime > lastAttempt;
       if ((prev && prev !== stamp) || refreshedOffline) {
@@ -1159,8 +1208,6 @@ async function _doRefresh(reason) {
   const results = new Map();
   const claudeDue = [];
   const codexDue = [];
-  // Read once per refresh; read/parse failure = nothing disabled (never blocks refreshing).
-  const t3Disabled = t3DisabledInstanceIds();
   state.agyProfileSignedIn = Object.fromEntries(
     discovered.filter((acc) => acc.kind === "antigravity").map((acc) => [acc.id, hasProfileSignin(acc.id)]),
   );
@@ -1198,11 +1245,13 @@ async function _doRefresh(reason) {
         continue;
       }
     } else if (acc.provider === "antigravity") {
-      if (acc.t3InstanceId && t3Disabled.has(acc.t3InstanceId)) {
-        results.set(acc.id, { ...placeholder, status: "idle", error: "T3 已停用這個實例，不查詢額度", t3Disabled: true });
+      const t3 = acc.kind === "antigravity" ? (await fetchAntigravityQuota(acc)).quota : null;
+      if (t3?.status === "expired") {
+        state.cache.clearLastGood(acc.id);
+        state.agyT3CacheUpdatedAt.delete(acc.id);
+        results.set(acc.id, state.cache.reconcile(t3, null, now));
         continue;
       }
-      const t3 = acc.kind === "antigravity" ? (await fetchAntigravityQuota(acc)).quota : null;
       const observed = readAntigravityObservation(CONFIG_DIR, acc.id, acc.name, now);
       const t3WithWindows = t3 && (t3.primaryWindows.length || t3.extraWindows.length) ? { ...t3, quotaSource: "t3_cache" } : null;
       state.agyT3CacheUpdatedAt.set(acc.id, t3WithWindows?.updatedAt ?? 0);
@@ -1285,7 +1334,40 @@ async function _doRefresh(reason) {
 
   await runCodexPool();
 
-  const accounts = discovered.map((acc) => results.get(acc.id)).filter(Boolean);
+  for (const acc of discovered) {
+    const res = results.get(acc.id);
+    if (!res || res.status === "expired" || res.t3Disabled) {
+      inactiveIds.add(acc.id);
+    }
+  }
+  state.inactiveAccountIds = inactiveIds;
+
+  const accounts = filterLiveAccounts(results, discovered);
+  const liveIds = new Set(accounts.map((a) => a.id));
+  // Keep `last_expired` / `last_attempt` entries for accounts still on disk with valid local expiry
+  // so 401-revoked credentials stay throttled instead of re-hitting APIs every 30s (their `last_good`
+  // is already dropped on `reconcile`). Everything removed/disabled/logged-out/locally-expired is purged.
+  const keepCacheIds = new Set(discovered.map((a) => a.id));
+  const liveDiscovered = discovered.filter((a) => liveIds.has(a.id));
+  state.discovered = liveDiscovered;
+  const discoveredById = new Map(liveDiscovered.map((a) => [a.id, a]));
+
+  state.cache.prune(keepCacheIds);
+  state.history.pruneAccounts(liveIds);
+  state.notifyState.pruneAccounts(liveIds);
+  agyRefresher.pruneAccounts(liveIds);
+  for (const id of Array.from(state.credStamps.keys())) {
+    if (!keepCacheIds.has(id)) state.credStamps.delete(id);
+  }
+  for (const id of Array.from(state.agyT3CacheUpdatedAt.keys())) {
+    if (!liveIds.has(id)) state.agyT3CacheUpdatedAt.delete(id);
+  }
+  state.agyProfileSignedIn = Object.fromEntries(
+    Object.entries(state.agyProfileSignedIn).filter(([id]) => liveIds.has(id)),
+  );
+  state.usageToday = Object.fromEntries(Object.entries(state.usageToday).filter(([id]) => liveIds.has(id)));
+  state.usageSummary = Object.fromEntries(Object.entries(state.usageSummary).filter(([id]) => liveIds.has(id)));
+
   const doneTs = nowSec();
   for (const acc of accounts) {
     if (acc.status === "ok") {
@@ -1299,7 +1381,7 @@ async function _doRefresh(reason) {
   state.cache.save();
   state.history.save();
   writeQuotaContract(accounts, discoveredById, state.cache, doneTs);
-  state.activeAccountId = detectActiveAccountId(discovered, doneTs);
+  state.activeAccountId = detectActiveAccountId(liveDiscovered, doneTs);
   evaluateNotifications(accounts, doneTs);
 
   state.snapshot = buildSnapshot(accounts, doneTs);
@@ -1424,13 +1506,19 @@ async function handleInvoke(cmd, args, ctx = {}) {
     requireLoopback(); // spawns the local OmniKit collector
     return await refreshWarRoom();
   }
+  const currentCockpitExclusions = () =>
+    buildCockpitExclusions({
+      t3Disabled: t3DisabledInstanceIds(),
+      inactiveIds: state.inactiveAccountIds,
+      ignoredIds: state.settings.ignoredAccounts,
+    });
   if (cmd === "get_omnikit_cockpit") {
     noteCockpitActivity(); // 有人開指揮台：先在背景把 Doctor／工作台／分派統計暖起來
-    return await getOmniKitCockpit();
+    return await getOmniKitCockpit({ excludedAccounts: currentCockpitExclusions() });
   }
   if (cmd === "refresh_omnikit_cockpit") {
     requireLoopback();
-    return await refreshOmniKitCockpit();
+    return await refreshOmniKitCockpit({ excludedAccounts: currentCockpitExclusions() });
   }
   if (cmd === "get_omnikit_doctor") {
     return await getOmniKitDoctor({ force: isLoopback && Boolean(args?.force) });
@@ -1829,8 +1917,20 @@ async function handleInvoke(cmd, args, ctx = {}) {
       return decorateSnapshot(await runRefresh("discover"));
     }
     if (addedAny && state.snapshot) {
+      for (const id of nextIgnored) state.inactiveAccountIds.add(id);
       const kept = state.snapshot.accounts.filter((a) => !nextIgnored.has(a.id));
       state.discovered = state.discovered.filter((a) => !nextIgnored.has(a.id));
+      const keptIds = new Set(kept.map((a) => a.id));
+      state.cache.prune(keptIds);
+      state.cache.save();
+      state.history.pruneAccounts(keptIds);
+      state.history.save();
+      state.notifyState.pruneAccounts(keptIds);
+      state.notifyState.save();
+      agyRefresher.pruneAccounts(keptIds);
+      for (const id of Array.from(state.credStamps.keys())) {
+        if (!keptIds.has(id)) state.credStamps.delete(id);
+      }
       const byId = new Map(state.discovered.map((a) => [a.id, a]));
       const now = nowSec();
       writeQuotaContract(kept, byId, state.cache, now);

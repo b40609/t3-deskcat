@@ -14,6 +14,8 @@ const windowArb = fc.record({
 });
 const deskArb = fc.record({
   id: fc.constantFrom("claude:cl_a", "codex:main", "claude:default", "ag:x"),
+  status: fc.constantFrom("ok", "stale", "idle", "expired", "error"),
+  t3Disabled: fc.boolean(),
   primaryWindows: fc.array(windowArb, { maxLength: 4 }),
   updatedAt: fc.oneof(fc.constant(0), fc.integer({ min: NOW - 10 * 86_400, max: NOW })),
 });
@@ -61,7 +63,7 @@ test("屬性：對得上 DeskCat 帳號就逐視窗顯示（數量與標籤不�
       const id = `${summary.provider}:${summary.instance || "default"}`;
       const match =
         summary.provider === "claude" || summary.provider === "codex"
-          ? desk.find((a) => a.id === id && a.primaryWindows.length > 0)
+          ? desk.find((a) => a.id === id && a.status !== "expired" && !a.t3Disabled && a.primaryWindows.length > 0)
           : undefined;
       if (match) {
         assert.equal(view.source, "deskcat");

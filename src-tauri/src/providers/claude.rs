@@ -1,5 +1,5 @@
 use crate::models::{AccountQuota, ProviderKind, QuotaWindow};
-use crate::providers::{parse_retry_after, FetchOutcome};
+use crate::providers::{parse_retry_after, CredentialState, FetchOutcome};
 use chrono::Utc;
 use reqwest::Client;
 use serde_json::Value;
@@ -232,9 +232,38 @@ fn build_claude_quota(
     }
 }
 
+/// Non-secret structural liveness check for a Claude `.credentials.json` file.
+/// Never logs, retains, or returns any token value.
+pub fn inspect_claude_credentials(credentials_path: &Path, now: i64) -> CredentialState {
+    let raw = match fs::read_to_string(credentials_path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return CredentialState::Missing,
+        Err(_) => return CredentialState::Corrupt,
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return CredentialState::Corrupt;
+    };
+    drop(raw);
+    let Some(oauth) = parsed.get("claudeAiOauth").filter(|v| v.is_object()) else {
+        return CredentialState::LoggedOut;
+    };
+    let has_token = oauth
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_token {
+        return CredentialState::LoggedOut;
+    }
+    if token_expired(oauth, now) {
+        return CredentialState::Expired;
+    }
+    CredentialState::Valid
+}
+
 /// Reads Claude Code's local `cachedUsageUtilization` snapshot from `.claude.json`
-/// (zero network requests). Returns `Some(quota)` only when a record newer than
-/// `min_timestamp` is present.
+/// (zero network requests). Returns `Some(quota)` only when credentials are currently
+/// valid and a record newer than `min_timestamp` is present.
 pub fn read_local_claude_quota(
     id: &str,
     name: &str,
@@ -242,6 +271,9 @@ pub fn read_local_claude_quota(
     min_timestamp: i64,
     now: i64,
 ) -> Option<AccountQuota> {
+    if inspect_claude_credentials(credentials_path, now) != CredentialState::Valid {
+        return None;
+    }
     let config_dir = credentials_path.parent()?;
     let mut candidates = vec![config_dir.join(".claude.json")];
     // Default `~/.claude` stores its state file at `~/.claude.json`.

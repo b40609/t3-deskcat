@@ -1,5 +1,5 @@
 use crate::models::{AccountQuota, ProviderKind, QuotaWindow};
-use crate::providers::{parse_retry_after, FetchOutcome};
+use crate::providers::{parse_retry_after, CredentialState, FetchOutcome};
 use chrono::{DateTime, Local, Utc};
 use reqwest::Client;
 use serde_json::Value;
@@ -218,9 +218,38 @@ async fn fetch_codex_quota_at(
     })
 }
 
+/// Non-secret structural liveness check for a Codex `auth.json` file.
+/// Never logs, retains, or returns any token value.
+pub fn inspect_codex_auth(auth_path: &Path, now: i64) -> CredentialState {
+    let raw = match fs::read_to_string(auth_path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return CredentialState::Missing,
+        Err(_) => return CredentialState::Corrupt,
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return CredentialState::Corrupt;
+    };
+    drop(raw);
+    let Some(tokens) = parsed.get("tokens").filter(|v| v.is_object()) else {
+        return CredentialState::LoggedOut;
+    };
+    let access_token = tokens
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if access_token.is_empty() {
+        return CredentialState::LoggedOut;
+    }
+    if jwt_expired(access_token, now) {
+        return CredentialState::Expired;
+    }
+    CredentialState::Valid
+}
+
 /// Reads the freshest `rate_limits` block directly from Codex's local session `.jsonl`
-/// rollout logs (zero network requests). Returns `Some(quota)` only when a record newer
-/// than `min_timestamp` is found.
+/// rollout logs (zero network requests). Returns `Some(quota)` only when credentials
+/// are valid and a record newer than `min_timestamp` is found.
 pub fn read_local_codex_quota(
     id: &str,
     name: &str,
@@ -228,6 +257,9 @@ pub fn read_local_codex_quota(
     min_timestamp: i64,
     now: i64,
 ) -> Option<AccountQuota> {
+    if inspect_codex_auth(&codex_home.join("auth.json"), now) != CredentialState::Valid {
+        return None;
+    }
     let today = Local::now().date_naive();
     let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
     for d in [today, today.pred_opt().unwrap_or(today)] {

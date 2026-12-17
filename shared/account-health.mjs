@@ -25,31 +25,32 @@ export function isLocalUsageOnly(a) {
   return a?.status === "idle" && !hasQuotaWindows(a);
 }
 
-/** True when the account's token expired while idle, yet last-known quota windows remain. */
-export function isExpiredWithLastKnown(a) {
-  return a?.status === "expired" && hasQuotaWindows(a);
+/** Expired credentials no longer reuse last-known quota windows (always false; kept for ABI parity). */
+export function isExpiredWithLastKnown(_a) {
+  return false;
 }
 
 /**
- * True when the account has usable quota numbers (fresh, cached stale, or idle/expired
- * with last-known primary windows). Strictly mirrors Rust `ranking::is_usable`.
+ * True when the account has usable quota numbers (fresh, cached stale, or idle with
+ * last-known primary windows). Expired/revoked credentials are never usable.
+ * Strictly mirrors Rust `ranking::is_usable`.
  */
 export function isUsableAccount(a) {
   if (!a) return false;
   return (
     a.status === "ok" ||
     a.status === "stale" ||
-    ((a.status === "expired" || a.status === "idle") && hasQuotaWindows(a))
+    (a.status === "idle" && hasQuotaWindows(a))
   );
 }
 
 /**
- * True when the account is genuinely broken (hard error, or expired with no last-known windows).
- * Idle accounts and expired accounts that still retain last-known numbers are NOT broken (DC-07).
+ * True when the account is genuinely broken (hard error or expired/revoked credential,
+ * even if stale primary windows are still attached). Strictly mirrors Rust `ranking::is_broken`.
  */
 export function isBrokenAccount(a) {
   if (!a) return true;
-  return a.status === "error" || (a.status === "expired" && !hasQuotaWindows(a));
+  return a.status === "error" || a.status === "expired";
 }
 
 /**

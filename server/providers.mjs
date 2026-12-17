@@ -132,7 +132,40 @@ function buildClaudeQuota(id, name, plan, body, updatedAt) {
   };
 }
 
+/**
+ * Non-secret structural liveness check for a Claude `.credentials.json` file.
+ * Returns `"missing" | "logged_out" | "expired" | "valid" | "corrupt"`.
+ * Never retains, logs, or returns any token or email value.
+ */
+export function inspectClaudeCredentials(credentialsPath, now = nowSec()) {
+  if (!credentialsPath) return "missing";
+  let raw;
+  try {
+    raw = readFileSync(credentialsPath, "utf8");
+  } catch (err) {
+    return err?.code === "ENOENT" ? "missing" : "corrupt";
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return "corrupt";
+  }
+  raw = "";
+  const oauth = parsed?.claudeAiOauth;
+  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) return "logged_out";
+  const accessToken = typeof oauth.accessToken === "string" ? oauth.accessToken.trim() : "";
+  if (!accessToken) return "logged_out";
+  const expiresAt = Number(oauth.expiresAt);
+  parsed = null;
+  if (Number.isFinite(expiresAt) && expiresAt > 0 && expiresAt <= now * 1000) {
+    return "expired";
+  }
+  return "valid";
+}
+
 export function readLocalClaudeQuota(id, name, credentialsPath, minTimestamp, now) {
+  if (inspectClaudeCredentials(credentialsPath, now) !== "valid") return null;
   const configDir = dirname(credentialsPath);
   const candidates = [join(configDir, ".claude.json")];
   if (basename(configDir) === ".claude") {
@@ -269,6 +302,78 @@ const AG_MIN_VALID_RESET_TS = 946_684_800; // 2000-01-01T00:00:00Z
 export const AG_NO_CACHE_MSG = "無官方額度（本機統計）";
 export const AG_MAX_CACHE_AGE_SECS = 24 * 3600;
 
+const T3_SIGNED_OUT_STATUSES = new Set([
+  "unauthenticated",
+  "not_authenticated",
+  "not-authenticated",
+  "signed_out",
+  "signed-out",
+  "logged_out",
+  "logged-out",
+  "disconnected",
+  "none",
+]);
+const T3_EXPIRED_STATUSES = new Set(["expired", "invalid", "invalid_grant", "token_expired", "revoked"]);
+const T3_SIGNED_OUT_MSG_RE =
+  /\b(?:sign in|log in|not logged in|not signed in|unauthenticated|authentication required)\b|未登入|請先登入/i;
+const T3_EXPIRED_MSG_RE = /\b(?:token expired|credential expired|invalid_grant)\b|授權過期|憑證過期/i;
+
+/**
+ * Classifies a parsed T3 Antigravity cache document's non-secret auth/availability status.
+ * Returns `"logged_out" | "expired" | "valid"`. Never reads or retains `auth.token` or `auth.email`.
+ */
+export function classifyT3CacheAuthState(doc) {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return "valid";
+  if (doc.auth === null) return "logged_out";
+  if (doc.auth && typeof doc.auth === "object" && !Array.isArray(doc.auth) && typeof doc.auth.status === "string") {
+    const st = doc.auth.status.trim().toLowerCase();
+    if (T3_SIGNED_OUT_STATUSES.has(st)) return "logged_out";
+    if (T3_EXPIRED_STATUSES.has(st)) return "expired";
+  }
+  const lim = doc.usageLimits;
+  const windows = Array.isArray(lim?.windows) ? lim.windows : [];
+  if (windows.length === 0 && lim?.unavailable && typeof lim.unavailable === "object") {
+    const reason = typeof lim.unavailable.reason === "string" ? lim.unavailable.reason.trim().toLowerCase() : "";
+    const msg = typeof lim.unavailable.message === "string" ? lim.unavailable.message.trim() : "";
+    if (T3_SIGNED_OUT_STATUSES.has(reason) || reason === "auth_required") {
+      return "logged_out";
+    }
+    if (T3_EXPIRED_STATUSES.has(reason)) {
+      return "expired";
+    }
+    // `unsupported` means T3 does not expose limits for this instance (not signed out).
+    if (!reason) {
+      if (T3_SIGNED_OUT_MSG_RE.test(msg)) return "logged_out";
+      if (T3_EXPIRED_MSG_RE.test(msg)) return "expired";
+    }
+  }
+  return "valid";
+}
+
+/**
+ * Non-secret file-level auth check for a T3 Antigravity cache file (`~/.t3/caches/<id>.json`).
+ * Returns `"missing" | "unknown" | "logged_out" | "expired" | "valid"`.
+ */
+export function inspectT3AntigravityCache(cachePath) {
+  if (!cachePath) return "missing";
+  let raw;
+  try {
+    raw = readFileSync(cachePath, "utf8");
+  } catch (err) {
+    return err?.code === "ENOENT" ? "missing" : "unknown";
+  }
+  let doc;
+  try {
+    doc = JSON.parse(raw);
+  } catch {
+    return "unknown";
+  }
+  raw = "";
+  const state = classifyT3CacheAuthState(doc);
+  doc = null;
+  return state;
+}
+
 /** Extracts only `usageLimits` from a parsed T3 cache document (everything else is dropped). */
 export function pickT3UsageLimits(doc) {
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null;
@@ -333,7 +438,12 @@ export function parseT3UsageWindows(windows, now = nowSec()) {
  * Windows past `resetsAt` roll over to 100%; caches older than a day become `stale` history.
  */
 export function buildT3CacheQuota(id, name, doc, now = nowSec()) {
+  const authState = classifyT3CacheAuthState(doc);
   const lim = pickT3UsageLimits(doc);
+  if (authState === "expired" || authState === "logged_out") {
+    const fallbackMsg = authState === "logged_out" ? "尚未登入 Antigravity" : "授權過期，請重登";
+    return errorAccount(id, "antigravity", name, now, "expired", lim?.unavailableMsg ?? fallbackMsg);
+  }
   const idle = (detail) =>
     errorAccount(id, "antigravity", name, now, "idle", detail ? `${AG_NO_CACHE_MSG}：${detail}` : AG_NO_CACHE_MSG);
   if (!lim) return idle(null);
@@ -390,6 +500,10 @@ export function readT3CacheUpdatedAt(cachePath, now = nowSec()) {
   try {
     doc = JSON.parse(readFileSync(cachePath, "utf8"));
   } catch {
+    return 0;
+  }
+  if (classifyT3CacheAuthState(doc) !== "valid") {
+    doc = null;
     return 0;
   }
   const lim = pickT3UsageLimits(doc);
@@ -500,7 +614,37 @@ function readTail(filePath, maxBytes) {
   }
 }
 
-export function readLocalCodexQuota(id, name, codexHome, minTimestamp, now) {
+/**
+ * Non-secret structural liveness check for a Codex `auth.json` file.
+ * Returns `"missing" | "logged_out" | "expired" | "valid" | "corrupt"`.
+ * Never retains, logs, or returns any token value.
+ */
+export function inspectCodexAuth(authPath, now = nowSec()) {
+  if (!authPath) return "missing";
+  let raw;
+  try {
+    raw = readFileSync(authPath, "utf8");
+  } catch (err) {
+    return err?.code === "ENOENT" ? "missing" : "corrupt";
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return "corrupt";
+  }
+  raw = "";
+  const tokens = parsed?.tokens;
+  if (!tokens || typeof tokens !== "object" || Array.isArray(tokens)) return "logged_out";
+  const accessToken = typeof tokens.access_token === "string" ? tokens.access_token.trim() : "";
+  if (!accessToken) return "logged_out";
+  const expired = jwtExpired(accessToken, now);
+  parsed = null;
+  return expired ? "expired" : "valid";
+}
+
+export function readLocalCodexQuota(id, name, codexHome, minTimestamp, now, authPath = join(codexHome, "auth.json")) {
+  if (inspectCodexAuth(authPath, now) !== "valid") return null;
   const today = new Date();
   const yesterday = new Date(today.getTime() - 86400 * 1000);
   const candidates = [];

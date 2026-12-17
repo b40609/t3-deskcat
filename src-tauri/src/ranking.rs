@@ -89,13 +89,13 @@ pub fn is_local_usage_only(a: &AccountQuota) -> bool {
 }
 
 pub fn is_broken(a: &AccountQuota) -> bool {
-    a.status == "error" || (a.status == "expired" && a.primary_windows.is_empty())
+    a.status == "error" || a.status == "expired"
 }
 
 pub fn is_usable(a: &AccountQuota) -> bool {
     a.status == "ok"
         || a.status == "stale"
-        || ((a.status == "expired" || a.status == "idle") && !a.primary_windows.is_empty())
+        || (a.status == "idle" && !a.primary_windows.is_empty())
 }
 
 pub fn classify_account_health(
@@ -857,9 +857,9 @@ mod tests {
             rate_per_hour: 40.0,
         };
 
-        assert!(is_usable(&expired_with_data));
-        assert!(!is_broken(&expired_with_data));
-        assert_eq!(classify_account_health(&expired_with_data, None, 20, now), AccountHealth::Usable);
+        assert!(!is_usable(&expired_with_data));
+        assert!(is_broken(&expired_with_data));
+        assert_eq!(classify_account_health(&expired_with_data, None, 20, now), AccountHealth::Error);
         assert_eq!(AccountHealth::Usable.tier(), 0);
         assert_eq!(AccountHealth::Low.tier(), 1);
         assert_eq!(AccountHealth::Local.tier(), 2);

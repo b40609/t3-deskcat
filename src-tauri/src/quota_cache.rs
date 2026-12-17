@@ -156,6 +156,39 @@ impl QuotaCache {
         }
     }
 
+    /// True when the account was recorded as expired/revoked (not merely idle).
+    pub fn is_known_revoked(&self, id: &str) -> bool {
+        self.last_expired.contains_key(id) && !self.last_idle.contains(id)
+    }
+
+    /// Drops all cached state for accounts absent from `keep_ids`.
+    pub fn prune(&mut self, keep_ids: &HashSet<String>) -> bool {
+        let before = self.last_good.len()
+            + self.backoff.len()
+            + self.last_attempt.len()
+            + self.last_error.len()
+            + self.last_expired.len()
+            + self.last_idle.len();
+        self.last_good.retain(|id, _| keep_ids.contains(id));
+        self.backoff.retain(|id, _| keep_ids.contains(id));
+        self.last_attempt.retain(|id, _| keep_ids.contains(id));
+        self.last_error.retain(|id, _| keep_ids.contains(id));
+        self.last_expired.retain(|id, _| keep_ids.contains(id));
+        self.last_idle.retain(|id| keep_ids.contains(id));
+        let after = self.last_good.len()
+            + self.backoff.len()
+            + self.last_attempt.len()
+            + self.last_error.len()
+            + self.last_expired.len()
+            + self.last_idle.len();
+        if after != before {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
     /// "expired" or "idle": the status to keep showing for a known-expired account.
     fn expired_status(&self, id: &str) -> &'static str {
         if self.last_idle.contains(id) { "idle" } else { "expired" }
@@ -229,10 +262,23 @@ impl QuotaCache {
                 self.last_good.insert(fresh.id.clone(), fresh.clone());
                 fresh
             }
-            // Auth problem or an idle (lapsed) token: keep showing the last-known
-            // numbers (marked as such) instead of an empty row; the status is kept.
-            "expired" | "idle" => {
-                let status = if fresh.status == "idle" { "idle" } else { "expired" };
+            // Expired / revoked credentials: drop `last_good` so stale quotas never resurface or roll over to 100%.
+            "expired" => {
+                self.backoff.remove(&fresh.id);
+                self.last_error.remove(&fresh.id);
+                self.last_good.remove(&fresh.id);
+                self.last_idle.remove(&fresh.id);
+                let note = fresh.error.clone().unwrap_or_else(|| crate::tr!("憑證已過期"));
+                self.last_expired.insert(fresh.id.clone(), note.clone());
+                let mut f = fresh;
+                f.primary_windows.clear();
+                f.extra_windows.clear();
+                f.effective_remaining = 0;
+                f.error = Some(note);
+                f
+            }
+            // Idle (lapsed) token: keep showing the last-known numbers marked idle.
+            "idle" => {
                 self.backoff.remove(&fresh.id);
                 self.last_error.remove(&fresh.id);
                 let note = fresh.error.clone();
@@ -241,19 +287,14 @@ impl QuotaCache {
                 } else {
                     self.last_expired.insert(fresh.id.clone(), crate::tr!("憑證已過期"));
                 }
-                if status == "idle" {
-                    self.last_idle.insert(fresh.id.clone());
-                } else {
-                    self.last_idle.remove(&fresh.id);
-                }
-                match self.cached_view_with_status(&fresh, now, status, note) {
+                self.last_idle.insert(fresh.id.clone());
+                match self.cached_view_with_status(&fresh, now, "idle", note) {
                     Some(last) => last,
                     None => fresh,
                 }
             }
             "cooldown" => {
-                self.last_expired.remove(&fresh.id);
-                self.last_idle.remove(&fresh.id);
+                let was_revoked = self.is_known_revoked(&fresh.id) && !self.last_good.contains_key(&fresh.id);
                 let b = self.backoff.entry(fresh.id.clone()).or_default();
                 if !b.is_rate_limit {
                     b.strikes = 0;
@@ -274,13 +315,23 @@ impl QuotaCache {
                 if let Some(ref msg) = note {
                     self.last_error.insert(fresh.id.clone(), msg.clone());
                 }
+                if was_revoked {
+                    let mut f = fresh;
+                    f.status = "expired".to_string();
+                    f.primary_windows.clear();
+                    f.extra_windows.clear();
+                    f.effective_remaining = 0;
+                    f.error = self.last_expired.get(&f.id).cloned();
+                    return f;
+                }
+                self.last_expired.remove(&fresh.id);
+                self.last_idle.remove(&fresh.id);
                 let mut f = fresh;
                 f.error = note.clone();
                 self.cached_view_with_status(&f, now, "stale", note).unwrap_or(f)
             }
             _ => {
-                self.last_expired.remove(&fresh.id);
-                self.last_idle.remove(&fresh.id);
+                let was_revoked = self.is_known_revoked(&fresh.id) && !self.last_good.contains_key(&fresh.id);
                 let b = self.backoff.entry(fresh.id.clone()).or_default();
                 if b.is_rate_limit && b.next_allowed_at <= now {
                     b.strikes = 0;
@@ -293,6 +344,17 @@ impl QuotaCache {
                 if let Some(ref msg) = note {
                     self.last_error.insert(fresh.id.clone(), msg.clone());
                 }
+                if was_revoked {
+                    let mut f = fresh;
+                    f.status = "expired".to_string();
+                    f.primary_windows.clear();
+                    f.extra_windows.clear();
+                    f.effective_remaining = 0;
+                    f.error = self.last_expired.get(&f.id).cloned();
+                    return f;
+                }
+                self.last_expired.remove(&fresh.id);
+                self.last_idle.remove(&fresh.id);
                 self.cached_view_with_status(&fresh, now, "stale", note)
                     .unwrap_or(fresh)
             }
@@ -316,6 +378,12 @@ impl QuotaCache {
             let status = self.expired_status(id);
             f.status = status.to_string();
             f.error = note.clone();
+            if status == "expired" {
+                f.primary_windows.clear();
+                f.extra_windows.clear();
+                f.effective_remaining = 0;
+                return f;
+            }
             return self
                 .cached_view_with_status(&f, now, status, note)
                 .unwrap_or(f);
@@ -576,11 +644,14 @@ mod tests {
         let later = c.skipped("claude:a", acc("ok", 0, None), 6000);
         assert_eq!(later.effective_remaining, 100);
 
-        // A real auth failure afterwards turns it into "expired".
+        // A real auth failure afterwards turns it into "expired" and drops last_good.
         let mut rejected = acc("expired", 0, None);
         rejected.primary_windows.clear();
-        assert_eq!(c.reconcile(rejected, 1300).status, "expired");
+        let exp = c.reconcile(rejected, 1300);
+        assert_eq!(exp.status, "expired");
+        assert!(exp.primary_windows.is_empty());
         assert_eq!(c.skipped("claude:a", acc("ok", 0, None), 1400).status, "expired");
+        assert!(c.skipped("claude:a", acc("ok", 0, None), 1400).primary_windows.is_empty());
 
         // A credential change clears both.
         c.clear_expired("claude:a");
@@ -589,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_keeps_last_known_numbers_and_persists_through_skip() {
+    fn expired_drops_last_good_and_never_rolls_over_to_full() {
         let mut c = QuotaCache::default();
         c.reconcile(acc("ok", 80, Some(5000)), 1000);
         let mut fresh = acc("expired", 0, None);
@@ -597,22 +668,35 @@ mod tests {
         fresh.error = Some("憑證已過期".into());
         let e = c.reconcile(fresh.clone(), 1100);
         assert_eq!(e.status, "expired");
-        assert_eq!(e.effective_remaining, 80);
-        assert_eq!(e.updated_at, 1000);
+        assert_eq!(e.effective_remaining, 0);
+        assert!(e.primary_windows.is_empty());
         assert_eq!(e.error.as_deref(), Some("憑證已過期"));
+        assert!(!c.last_good.contains_key("claude:a"));
 
-        // Skipping while still expired keeps status="expired", never downgrades to "ok"
+        // Skipping while still expired keeps status="expired" with empty windows.
         let sk = c.skipped("claude:a", acc("ok", 0, None), 1200);
         assert_eq!(sk.status, "expired");
-        assert_eq!(sk.effective_remaining, 80);
+        assert_eq!(sk.effective_remaining, 0);
+        assert!(sk.primary_windows.is_empty());
 
-        // Its window reset while the token was expired -> shown as full.
-        assert_eq!(c.reconcile(fresh.clone(), 6000).effective_remaining, 100);
+        // Even after the old reset passes, expired never fabricates 100%.
+        let later = c.reconcile(fresh.clone(), 6000);
+        assert_eq!(later.effective_remaining, 0);
+        assert!(later.primary_windows.is_empty());
 
-        // Never fetched successfully: nothing to fall back to.
-        let mut other = fresh;
-        other.id = "claude:b".into();
-        assert!(c.reconcile(other, 1100).primary_windows.is_empty());
+        // A transient offline error on a known-revoked account does not resurrect it as `error`.
+        let mut net_err = acc("error", 0, None);
+        net_err.primary_windows.clear();
+        net_err.error = Some("offline".into());
+        let still_exp = c.reconcile(net_err, 6100);
+        assert_eq!(still_exp.status, "expired");
+        assert!(still_exp.primary_windows.is_empty());
+
+        // Pruning drops entries not in keep_ids.
+        let keep: HashSet<String> = ["claude:other".to_string()].into_iter().collect();
+        assert!(c.prune(&keep));
+        assert!(!c.is_known_expired("claude:a"));
+        assert!(!c.prune(&keep));
     }
 
     #[test]

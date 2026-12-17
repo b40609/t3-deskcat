@@ -34,6 +34,128 @@ pub async fn fetch_antigravity_quota(id: String, name: String, cache_path: &Path
     FetchOutcome::local(quota_from_cache_text(id, name, raw.as_deref(), now))
 }
 
+/// Non-secret auth state extracted from a T3 Antigravity cache file (`~/.t3/caches/<id>.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum T3CacheAuthState {
+    Missing,
+    Unknown,
+    LoggedOut,
+    Expired,
+    Valid,
+}
+
+fn is_signed_out_status(s: &str) -> bool {
+    matches!(
+        s,
+        "unauthenticated"
+            | "not_authenticated"
+            | "not-authenticated"
+            | "signed_out"
+            | "signed-out"
+            | "logged_out"
+            | "logged-out"
+            | "disconnected"
+            | "none"
+    )
+}
+
+fn is_expired_status(s: &str) -> bool {
+    matches!(s, "expired" | "invalid" | "invalid_grant" | "token_expired" | "revoked")
+}
+
+fn classify_t3_cache_auth(doc: &Value) -> T3CacheAuthState {
+    let Some(obj) = doc.as_object() else {
+        return T3CacheAuthState::Valid;
+    };
+    if let Some(auth) = obj.get("auth") {
+        if auth.is_null() {
+            return T3CacheAuthState::LoggedOut;
+        }
+        if let Some(st) = auth.get("status").and_then(Value::as_str) {
+            let norm = st.trim().to_ascii_lowercase();
+            if is_signed_out_status(&norm) {
+                return T3CacheAuthState::LoggedOut;
+            }
+            if is_expired_status(&norm) {
+                return T3CacheAuthState::Expired;
+            }
+        }
+    }
+    if let Some(lim) = obj.get("usageLimits").and_then(Value::as_object) {
+        let has_windows = lim
+            .get("windows")
+            .and_then(Value::as_array)
+            .is_some_and(|w| !w.is_empty());
+        if !has_windows {
+            if let Some(unavail) = lim.get("unavailable").and_then(Value::as_object) {
+                let reason = unavail
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if is_signed_out_status(&reason) || reason == "auth_required" {
+                    return T3CacheAuthState::LoggedOut;
+                }
+                if is_expired_status(&reason) {
+                    return T3CacheAuthState::Expired;
+                }
+                // `unsupported` means T3 does not expose limits for this instance (not signed out).
+                if reason.is_empty() {
+                    let msg = unavail
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if msg.contains("sign in")
+                        || msg.contains("log in")
+                        || msg.contains("not logged in")
+                        || msg.contains("not signed in")
+                        || msg.contains("unauthenticated")
+                        || msg.contains("authentication required")
+                        || msg.contains("未登入")
+                        || msg.contains("請先登入")
+                    {
+                        return T3CacheAuthState::LoggedOut;
+                    }
+                    if msg.contains("token expired")
+                        || msg.contains("credential expired")
+                        || msg.contains("invalid_grant")
+                        || msg.contains("授權過期")
+                        || msg.contains("憑證過期")
+                    {
+                        return T3CacheAuthState::Expired;
+                    }
+                }
+            }
+        }
+    }
+    T3CacheAuthState::Valid
+}
+
+/// Non-secret file-level auth check for a T3 Antigravity cache file.
+pub(crate) fn inspect_t3_cache_auth(cache_path: &Path) -> T3CacheAuthState {
+    let raw = match std::fs::read_to_string(cache_path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return T3CacheAuthState::Missing,
+        Err(_) => return T3CacheAuthState::Unknown,
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return T3CacheAuthState::Unknown;
+    };
+    drop(raw);
+    let state = classify_t3_cache_auth(&doc);
+    drop(doc);
+    state
+}
+
+/// True when T3's cache explicitly marks this Antigravity instance as logged out or expired.
+pub(crate) fn is_t3_cache_auth_invalid(cache_path: &Path) -> bool {
+    matches!(
+        inspect_t3_cache_auth(cache_path),
+        T3CacheAuthState::LoggedOut | T3CacheAuthState::Expired
+    )
+}
+
 /// Keeps only the top-level `usageLimits` object of a T3 provider cache document.
 /// Everything else (`auth`, `models`, ...) is dropped before any further processing.
 pub(crate) fn extract_usage_limits(raw: &str) -> Option<Value> {
@@ -45,9 +167,14 @@ pub(crate) fn extract_usage_limits(raw: &str) -> Option<Value> {
 
 /// Returns the Unix-seconds `checkedAt` timestamp of a valid T3 Antigravity cache file
 /// containing at least one usable quota window, or `None` when missing, undated, future
-/// (`> now + 60`), or empty. Local file read only (strict parity with Node `readT3CacheUpdatedAt`).
+/// (`> now + 60`), empty, or signed out / expired. Local file read only (strict parity with Node `readT3CacheUpdatedAt`).
 pub(crate) fn read_t3_cache_updated_at(cache_path: &Path, now: i64) -> Option<i64> {
     let raw = std::fs::read_to_string(cache_path).ok()?;
+    if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+        if classify_t3_cache_auth(&doc) != T3CacheAuthState::Valid {
+            return None;
+        }
+    }
     let limits = extract_usage_limits(&raw)?;
     let checked_at = limits
         .get("checkedAt")
@@ -96,6 +223,11 @@ pub(crate) fn observation_path(config_dir: &Path, id: &str) -> Option<PathBuf> {
 
 pub(crate) fn read_t3_observation(path: &Path, id: &str, name: &str, now: i64) -> Option<AccountQuota> {
     let raw = std::fs::read_to_string(path).ok()?;
+    if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+        if classify_t3_cache_auth(&doc) != T3CacheAuthState::Valid {
+            return None;
+        }
+    }
     let limits = extract_usage_limits(&raw)?;
     let updated_at = limits.get("checkedAt")?.as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())?.timestamp();
@@ -122,6 +254,27 @@ pub(crate) fn quota_from_cache_text(
     raw: Option<&str>,
     now: i64,
 ) -> AccountQuota {
+    if let Some(text) = raw {
+        if let Ok(doc) = serde_json::from_str::<Value>(text) {
+            let auth_state = classify_t3_cache_auth(&doc);
+            if matches!(auth_state, T3CacheAuthState::LoggedOut | T3CacheAuthState::Expired) {
+                let msg = doc
+                    .pointer("/usageLimits/unavailable/message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(200).collect::<String>())
+                    .unwrap_or_else(|| {
+                        if auth_state == T3CacheAuthState::LoggedOut {
+                            crate::tr!("尚未登入 Antigravity")
+                        } else {
+                            crate::tr!("授權過期，請重登")
+                        }
+                    });
+                return error_account(id, name, now, "expired", msg);
+            }
+        }
+    }
     let limits = raw.and_then(extract_usage_limits);
     match limits {
         Some(limits) => quota_from_usage_limits(id, name, &limits, now),
