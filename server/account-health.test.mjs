@@ -200,28 +200,27 @@ test("8. model-scoped window at 0% does not push account into exhausted when eff
   assert.equal(soonestResetAt(scoped, NOW), NOW + 3600);
 });
 
-test("9. DC-07: expired with last-known windows stays usable/low (behind live in same 10% step), while empty expired and error sink to bottom", () => {
+test("9. expired accounts are never usable (even with stale windows attached) and sink to the bottom error tier", () => {
   const liveHigh = mkAcc({ id: "c:live95", status: "ok", effectiveRemaining: 95 });
   const expHigh = mkAcc({ id: "c:exp98", status: "expired", effectiveRemaining: 98 });
   const liveLow = mkAcc({ id: "c:live55", status: "ok", effectiveRemaining: 55 });
   const expEmpty = mkAcc({ id: "c:exp_empty", status: "expired", effectiveRemaining: 0, primaryWindows: [] });
   const hardErr = mkAcc({ id: "c:err", status: "error", effectiveRemaining: 0, primaryWindows: [] });
 
-  assert.equal(isUsableAccount(expHigh), true);
-  assert.equal(isExpiredWithLastKnown(expHigh), true);
-  assert.equal(isBrokenAccount(expHigh), false);
-  assert.equal(classifyAccountHealth(expHigh, { nowSec: NOW }), "usable");
+  assert.equal(isUsableAccount(expHigh), false);
+  assert.equal(isExpiredWithLastKnown(expHigh), false);
+  assert.equal(isBrokenAccount(expHigh), true);
+  assert.equal(classifyAccountHealth(expHigh, { nowSec: NOW }), "error");
 
   assert.equal(isUsableAccount(expEmpty), false);
   assert.equal(isBrokenAccount(expEmpty), true);
   assert.equal(classifyAccountHealth(expEmpty, { nowSec: NOW }), "error");
 
-  // exp98 (step 9) sits alongside live95 (step 9), after live95 within the same 10% step,
-  // and well ABOVE live55 (step 5), expEmpty, and hardErr.
+  // Both expired accounts (with or without stale windows) sink behind all live accounts in error tier.
   const ordered = orderAccounts([hardErr, expEmpty, liveLow, expHigh, liveHigh], { mode: "smart", nowSec: NOW });
   assert.deepEqual(
     ordered.map((a) => a.id),
-    ["c:live95", "c:exp98", "c:live55", "c:hardErr".replace("hardErr", "err"), "c:exp_empty"],
+    ["c:live95", "c:live55", "c:err", "c:exp_empty", "c:exp98"],
   );
 });
 

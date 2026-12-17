@@ -272,18 +272,20 @@ const eventArb = fc.record({
   windows: liveWindows,
 });
 
-test("屬性（59b8c45）：查過一次好資料之後，429、連線失敗、憑證過期都不會把畫面洗成 0% 或空白；退避有上限、成功就歸零", () => {
+test("屬性（59b8c45＋生命週期）：429、連線失敗、閒置保留上次額度；憑證過期會清除 last_good 不偽造舊數字，退避有上限、成功就歸零", () => {
   fc.assert(
     fc.property(liveWindows, fc.array(eventArb, { minLength: 1, maxLength: 14 }), fc.constantFrom("claude", "codex"), (first, events, provider) => {
       const { cache } = newCache();
       let now = NOW;
       let good = okQuota("a", provider, now, first);
+      let revoked = false;
       assert.deepEqual(cache.reconcile(good, null, now), good);
       let rateStrikes = 0;
       for (const ev of events) {
         now += ev.dt;
         if (ev.type === "ok") {
           good = okQuota("a", provider, now, ev.windows);
+          revoked = false;
           const view = cache.reconcile(good, null, now);
           assert.deepEqual(view, good);
           assert.equal(cache.backoffRemaining("a", now), null, "成功之後不該還在退避");
@@ -292,34 +294,55 @@ test("屬性（59b8c45）：查過一次好資料之後，429、連線失敗、�
           continue;
         }
         const view = cache.reconcile(badQuota("a", provider, now, ev.type), ev.retryAfter, now);
-        assert.deepEqual(view.primaryWindows, good.primaryWindows, "失敗時要繼續顯示上一次查到的額度");
-        assert.equal(view.effectiveRemaining, good.effectiveRemaining);
-        assert.ok(view.effectiveRemaining > 0);
-        assert.equal(view.status, ev.type === "expired" || ev.type === "idle" ? ev.type : "stale");
-        assert.ok(typeof view.error === "string" && view.error.length > 0, "要說明為什麼是舊資料");
+        assert.ok(typeof view.error === "string" && view.error.length > 0, "要說明失敗原因");
         const br = cache.backoffRemaining("a", now);
-        if (ev.type === "cooldown") {
+        if (ev.type === "expired") {
+          revoked = true;
+          good = null;
+          rateStrikes = 0;
+          assert.equal(view.status, "expired");
+          assert.deepEqual(view.primaryWindows, [], "憑證過期不可再沿用上次額度");
+          assert.equal(view.effectiveRemaining, 0);
+          assert.equal(cache.lastGoodUpdatedAt("a"), 0, "last_good 必須清除");
+          assert.equal(br, null, "憑證過期不是退避");
+          const skipped = cache.skipped("a", badQuota("a", provider, now, "error"), now);
+          assert.equal(skipped.status, "expired");
+          assert.deepEqual(skipped.primaryWindows, []);
+        } else if (ev.type === "idle") {
+          revoked = false;
+          rateStrikes = 0;
+          assert.equal(view.status, "idle");
+          assert.equal(br, null);
+          assert.deepEqual(view.primaryWindows, good ? good.primaryWindows : []);
+        } else if (ev.type === "cooldown") {
           rateStrikes += 1;
           const floor = Math.min(RATELIMIT_MAX_SECS, RATELIMIT_BASE_SECS * 2 ** Math.min(6, rateStrikes - 1));
           assert.ok(br.isRateLimit && br.rem <= RATELIMIT_MAX_SECS);
           assert.ok(br.rem >= floor, `連續第 ${rateStrikes} 次 429 至少要等 ${floor} 秒，卻只等 ${br.rem} 秒`);
           if (ev.retryAfter > 0) assert.ok(br.rem >= Math.min(RATELIMIT_MAX_SECS, ev.retryAfter), "不能比伺服器要求的 Retry-After 早");
-          // 429 退避中，連手動刷新（allowRetryErrors）也不放行。
           assert.equal(cache.mayFetch("a", now, 0, true), false);
           assert.equal(cache.mayFetch("a", now + br.rem - 1, 0, true), false);
           assert.equal(cache.mayFetch("a", now + br.rem, 0, true), true);
-        } else if (ev.type === "error") {
+          if (revoked) {
+            assert.equal(view.status, "expired", "已知撤銷的帳號遇 429 不復活");
+            assert.deepEqual(view.primaryWindows, []);
+          } else {
+            assert.equal(view.status, good ? "stale" : "cooldown");
+            assert.deepEqual(view.primaryWindows, good ? good.primaryWindows : []);
+          }
+        } else {
           rateStrikes = 0;
           assert.ok(!br.isRateLimit && br.rem > 0 && br.rem <= ERROR_MAX_SECS);
           assert.equal(cache.mayFetch("a", now, 0, false), false);
           assert.equal(cache.mayFetch("a", now, 0, true), true, "一般連線失敗可以手動重試");
-        } else {
-          rateStrikes = 0;
-          assert.equal(br, null, "憑證過期或閒置不是退避");
+          if (revoked) {
+            assert.equal(view.status, "expired", "已知撤銷的帳號遇暫時離線不復活");
+            assert.deepEqual(view.primaryWindows, []);
+          } else {
+            assert.equal(view.status, good ? "stale" : "error");
+            assert.deepEqual(view.primaryWindows, good ? good.primaryWindows : []);
+          }
         }
-        // 跳過這一輪（節流）時畫面也一樣：上次的額度還在。
-        const skipped = cache.skipped("a", badQuota("a", provider, now, "error"), now);
-        assert.deepEqual(skipped.primaryWindows, good.primaryWindows);
       }
     }),
     { numRuns: 300 },

@@ -229,6 +229,35 @@ pub fn read_patches_summary(root: Option<&Path>) -> Vec<Value> {
     items.into_iter().take(40).map(Value::Object).collect()
 }
 
+pub fn filter_cockpit_accounts_summary(view: &mut Value, disabled_instances: &std::collections::HashSet<String>) {
+    if disabled_instances.is_empty() {
+        return;
+    }
+    let Some(accounts) = view
+        .pointer_mut("/b2/accounts_summary/accounts")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    accounts.retain(|row| {
+        let prov = row
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(prov.as_str(), "claude" | "codex" | "agy" | "antigravity" | "ag") {
+            return true;
+        }
+        let inst = row
+            .get("instance")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        !disabled_instances.contains(inst)
+    });
+}
+
 pub fn load_cockpit_sync() -> Value {
     let mut base = match snapshot_path() {
         Some(path) => reader_state()
@@ -237,6 +266,7 @@ pub fn load_cockpit_sync() -> Value {
             .load(&path),
         None => build_cockpit_snapshot_view(None, false, false, false, None),
     };
+    filter_cockpit_accounts_summary(&mut base, &crate::discovery::t3_disabled_instance_ids());
     let root = find_omnikit_root();
     let patches = read_patches_summary(root.as_deref());
     let listening = probe_legacy_cockpit_port(3780);

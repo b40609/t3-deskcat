@@ -295,11 +295,10 @@ test("屬性：可用、壞掉、只有本機統計三種判斷互不矛盾，�
         assert.ok(Object.hasOwn(ACCOUNT_HEALTH_TIER, health));
         if (isBrokenAccount(acc)) assert.equal(health, "error");
         if (isLocalUsageOnly(acc)) assert.equal(health, "local");
-        // 查詢出錯的帳號一定算壞掉；憑證過期或閒置但還留著上次額度的不算（DC-07）。
-        if (acc.status === "error") assert.ok(isBrokenAccount(acc) && !isUsableAccount(acc));
+        // 查詢出錯或憑證過期一律算壞掉（即使還殘留舊視窗）；閒置且留著上次額度的才算可用。
+        if (acc.status === "error" || acc.status === "expired") assert.ok(isBrokenAccount(acc) && !isUsableAccount(acc));
         if (acc.status === "ok" || acc.status === "stale") assert.ok(isUsableAccount(acc) && !isBrokenAccount(acc));
-        if ((acc.status === "expired" || acc.status === "idle") && acc.primaryWindows.length) assert.ok(isUsableAccount(acc) && !isBrokenAccount(acc));
-        if (acc.status === "expired" && !acc.primaryWindows.length) assert.ok(isBrokenAccount(acc));
+        if (acc.status === "idle" && acc.primaryWindows.length) assert.ok(isUsableAccount(acc) && !isBrokenAccount(acc));
         if (acc.status === "cooldown") assert.ok(!isUsableAccount(acc) && health === "exhausted");
       }
     }),

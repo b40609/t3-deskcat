@@ -253,7 +253,7 @@ function orderedAccounts(accounts: AccountQuota[]): AccountQuota[] {
 }
 
 function visibleAccounts(accounts: AccountQuota[]): AccountQuota[] {
-  return orderedAccounts(accounts).filter((a) => !prefOf(a.id).hidden);
+  return orderedAccounts(accounts).filter((a) => !prefOf(a.id).hidden && !a.t3Disabled);
 }
 
 /**
@@ -842,8 +842,7 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?
   // so render cached numbers at full clarity without a stale/idle banner; sync time stays in tooltip.
   const isIdle = acc.status === "idle";
   const hasIdleData = isIdle && acc.primaryWindows.length > 0;
-  const isExpiredLastKnown = isExpired && acc.primaryWindows.length > 0;
-  const isErr = acc.status !== "ok" && !isStale && !isCooldown && !isExpiredLastKnown && !isIdle;
+  const isErr = acc.status !== "ok" && !isStale && !isCooldown && !isIdle;
   const provChip = `<span class="prov-chip ${acc.provider}">${providerBadgeLabel(acc.provider)}</span>`;
   const plan = acc.plan ? `<span class="plan">${escapeHtml(acc.plan)}</span>` : "";
   const extras = forecastHtml(snap.forecasts?.[acc.id], acc.provider) + usageHtml(snap.usageToday?.[acc.id]);
@@ -851,7 +850,7 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?
   let body: string;
   let note = "";
   let quotaChip = "";
-  if (isExpired && !isExpiredLastKnown) {
+  if (isExpired) {
     body = `<span class="status expired">${escapeHtml(acc.error ?? t("授權過期，請重登"))}</span>`;
   } else if (isIdle && !hasIdleData) {
     body = renderLocalUsageBody(acc, snap, "classic");
@@ -865,12 +864,10 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?
     body = wins.length
       ? wins.map((w) => renderWindow(w, acc.provider, acc.id, isLockedByLonger(w, longerDepleted))).join("")
       : `<span class="status stale">${t("沒有用量資料")}</span>`;
-    if (!isExpired && acc.effectiveRemaining <= 0 && acc.primaryWindows.length > 0 && depletionStillObserved(acc)) {
+    if (acc.effectiveRemaining <= 0 && acc.primaryWindows.length > 0 && depletionStillObserved(acc)) {
       quotaChip = exhaustedChip(acc, acc.primaryWindows);
     }
-    if (isExpiredLastKnown) {
-      note = `<span class="acc-note warn" title="${escapeHtml(acc.error ?? "")}">${t("憑證過期")} · ${ageLabel(acc.updatedAt)}</span>`;
-    } else if (isStale && acc.error) {
+    if (isStale && acc.error) {
       const { tag, tip } = staleTag(acc);
       note = `<span class="acc-note warn" title="${escapeHtml(tip)}">${tag} · ${ageLabel(acc.updatedAt)}</span>`;
     } else if (isStale && Date.now() / 1000 - acc.updatedAt >= 600) {
@@ -879,7 +876,7 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?
   }
 
   return `
-    <div class="row acc ${isErr ? "dim" : ""} ${isExpiredLastKnown ? "last-known" : ""}" data-acc-id="${escapeHtml(acc.id)}">
+    <div class="row acc ${isErr ? "dim" : ""}" data-acc-id="${escapeHtml(acc.id)}">
       ${avatarHtml(acc.id, acc.provider)}
       <div class="row-main">
         <div class="row-title">
@@ -1048,8 +1045,7 @@ function renderDenseAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupN
   const isExpired = acc.status === "expired";
   const isIdle = acc.status === "idle";
   const hasIdleData = isIdle && acc.primaryWindows.length > 0;
-  const isExpiredLastKnown = isExpired && acc.primaryWindows.length > 0;
-  const isErr = acc.status !== "ok" && !isStale && !isCooldown && !isExpiredLastKnown && !isIdle;
+  const isErr = acc.status !== "ok" && !isStale && !isCooldown && !isIdle;
   // Out of quota (same rule as the "out of quota" sort tier): keep full brightness and show an explicit pill.
   const isExhausted = !isErr && !isCooldown && acc.primaryWindows.length > 0 && acc.effectiveRemaining <= 0 && depletionStillObserved(acc);
   const provChip =
@@ -1058,9 +1054,7 @@ function renderDenseAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupN
       : "";
 
   let badge = "";
-  if (isExpiredLastKnown) {
-    badge = `<span class="d-badge warn urgent" title="${escapeHtml(acc.error ?? "")}"><i class="d-bdot"></i><span>${t("憑證過期")}</span></span>`;
-  } else if (isStale && acc.error) {
+  if (isStale && acc.error) {
     const { tag, tip } = staleTag(acc);
     badge = `<span class="d-badge warn urgent" title="${escapeHtml(tip)}"><i class="d-bdot"></i><span>${tag} · ${ageLabel(acc.updatedAt)}</span></span>`;
   } else if (isExhausted) {
@@ -1071,7 +1065,7 @@ function renderDenseAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupN
   const costChip = denseUsageChip(snap.usageToday?.[acc.id]);
 
   let body: string;
-  if (isExpired && !isExpiredLastKnown) {
+  if (isExpired) {
     body = `<span class="status expired">${escapeHtml(acc.error ?? t("授權過期，請重登"))}</span>`;
   } else if (isIdle && !hasIdleData) {
     body = renderLocalUsageBody(acc, snap, "dense");
@@ -1088,7 +1082,7 @@ function renderDenseAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupN
   }
 
   return `
-    <div class="dense-acc ${isErr ? "dim" : ""} ${isExpiredLastKnown ? "last-known" : ""} ${isExhausted ? "exhausted" : ""}" data-acc-id="${escapeHtml(acc.id)}">
+    <div class="dense-acc ${isErr ? "dim" : ""} ${isExhausted ? "exhausted" : ""}" data-acc-id="${escapeHtml(acc.id)}">
       <div class="d-head">
         ${avatarHtml(acc.id, acc.provider)}
         <span class="d-name" title="${escapeHtml(accountNameTitle(acc))}">${escapeHtml(displayName(acc))}</span>
@@ -1152,15 +1146,14 @@ function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNam
   const isExpired = acc.status === "expired";
   const isIdle = acc.status === "idle";
   const hasIdleData = isIdle && acc.primaryWindows.length > 0;
-  const isExpiredLastKnown = isExpired && acc.primaryWindows.length > 0;
-  const isErr = acc.status !== "ok" && !isStale && !isCooldown && !isExpiredLastKnown && !isIdle;
+  const isErr = acc.status !== "ok" && !isStale && !isCooldown && !isIdle;
   const provChip =
     providerFilter === "all"
       ? `<span class="prov-chip ${acc.provider}">${providerBadgeLabel(acc.provider)}</span>`
       : "";
   const costChip = denseUsageChip(snap.usageToday?.[acc.id]);
   const fc = !isErr && !isCooldown ? denseForecastParts(snap.forecasts?.[acc.id], acc.provider) : null;
-  const wins = isErr || isCooldown || (isExpired && !isExpiredLastKnown) || (isIdle && !hasIdleData) ? [] : pickWindows(acc, showExtra);
+  const wins = isErr || isCooldown || isExpired || (isIdle && !hasIdleData) ? [] : pickWindows(acc, showExtra);
   const primaryTone = getTone(acc.effectiveRemaining, acc.id);
   const isLocalOnly = isIdle && !hasIdleData;
   const iconTone = isLocalOnly
@@ -1172,7 +1165,7 @@ function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNam
         : "";
 
   let subHtml = "";
-  if (isExpired && !isExpiredLastKnown) {
+  if (isExpired) {
     subHtml = `<span class="ios-sub bad">${escapeHtml(acc.error ?? t("授權過期，請重登"))}</span>`;
   } else if (isIdle && !hasIdleData) {
     subHtml = renderLocalUsageBody(acc, snap, "ios");
@@ -1187,9 +1180,7 @@ function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNam
         ? `${windowName(wins[1].label, acc.provider, true)} · ${formatResetShort(wins[1].resetAt)}`
         : "";
     const statusParts: string[] = [];
-    if (isExpiredLastKnown) {
-      statusParts.push(`<span class="ios-fc warn urgent"><i class="d-bdot"></i><span>${t("憑證過期")}</span></span>`);
-    } else if (isStale && acc.error) {
+    if (isStale && acc.error) {
       const { tag, tip } = staleTag(acc);
       statusParts.push(`<span class="ios-fc warn urgent" title="${escapeHtml(tip)}"><i class="d-bdot"></i><span>${tag} · ${ageLabel(acc.updatedAt)}</span></span>`);
     }
@@ -1225,7 +1216,7 @@ function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNam
     : "";
 
   return `
-    <div class="ios-acc ${isErr ? "dim" : ""} ${isExpiredLastKnown ? "last-known" : ""} ${iconTone}" data-acc-id="${escapeHtml(acc.id)}">
+    <div class="ios-acc ${isErr ? "dim" : ""} ${iconTone}" data-acc-id="${escapeHtml(acc.id)}">
       <div class="ios-acc-main">
         ${avatarHtml(acc.id, acc.provider)}
         <div class="ios-info">
@@ -1256,15 +1247,14 @@ function renderGlassAccountCard(
   const isExpired = acc.status === "expired";
   const isIdle = acc.status === "idle";
   const hasIdleData = isIdle && acc.primaryWindows.length > 0;
-  const isExpiredLastKnown = isExpired && acc.primaryWindows.length > 0;
-  const isErr = acc.status !== "ok" && !isStale && !isCooldown && !isExpiredLastKnown && !isIdle;
+  const isErr = acc.status !== "ok" && !isStale && !isCooldown && !isIdle;
   const provChip =
     providerFilter === "all"
       ? `<span class="prov-chip ${acc.provider}">${providerBadgeLabel(acc.provider)}</span>`
       : "";
   const costChip = denseUsageChip(snap.usageToday?.[acc.id]);
   const fc = !isErr && !isCooldown ? denseForecastParts(snap.forecasts?.[acc.id], acc.provider) : null;
-  const wins = isErr || isCooldown || (isExpired && !isExpiredLastKnown) || (isIdle && !hasIdleData) ? [] : pickWindows(acc, showExtra);
+  const wins = isErr || isCooldown || isExpired || (isIdle && !hasIdleData) ? [] : pickWindows(acc, showExtra);
   const primaryTone = getTone(acc.effectiveRemaining, acc.id);
   const longerDepleted = depletedLongerWindow(acc, wins);
   const orderedWins: ShownWindow[] = longerDepleted
@@ -1280,9 +1270,7 @@ function renderGlassAccountCard(
   const iconTone = isLocalOnly ? "" : isAlert ? "tone-bad" : primaryTone === "warn" && !isExhausted ? "tone-warn" : "";
 
   let statusHtml = "";
-  if (isExpiredLastKnown) {
-    statusHtml = `<div class="g-fc warn urgent" title="${escapeHtml(acc.error ?? "")}"><i class="d-bdot"></i><span>${t("憑證過期")}</span></div>`;
-  } else if (isStale && acc.error) {
+  if (isStale && acc.error) {
     const { tag, tip } = staleTag(acc);
     statusHtml = `<div class="g-fc warn urgent" title="${escapeHtml(tip)}"><i class="d-bdot"></i><span>${tag} · ${ageLabel(acc.updatedAt)}</span></div>`;
   } else if (fc) {
@@ -1290,7 +1278,7 @@ function renderGlassAccountCard(
   }
 
   let bodyHtml = "";
-  if (isExpired && !isExpiredLastKnown) {
+  if (isExpired) {
     bodyHtml = `<div class="status expired g-status">${escapeHtml(acc.error ?? t("授權過期，請重登"))}</div>`;
   } else if (isIdle && !hasIdleData) {
     bodyHtml = renderLocalUsageBody(acc, snap, "glass");
@@ -1359,7 +1347,7 @@ function renderGlassAccountCard(
   }
 
   return `
-    <div class="glass-tile ${wide ? "wide" : ""} ${isAlert ? "is-alert" : ""} ${isExhausted ? "exhausted" : ""} ${isErr ? "dim" : ""} ${isExpiredLastKnown ? "last-known" : ""} ${iconTone}" data-acc-id="${escapeHtml(acc.id)}">
+    <div class="glass-tile ${wide ? "wide" : ""} ${isAlert ? "is-alert" : ""} ${isExhausted ? "exhausted" : ""} ${isErr ? "dim" : ""} ${iconTone}" data-acc-id="${escapeHtml(acc.id)}">
       <div class="g-head">
         ${avatarHtml(acc.id, acc.provider)}
         <span class="g-name" title="${escapeHtml(accountNameTitle(acc))}">${escapeHtml(displayName(acc))}</span>
@@ -1479,10 +1467,15 @@ function renderAccounts(snap: DashboardSnapshot) {
     expiredSection.className = "list";
     expiredSection.innerHTML = expired.map((acc) => renderDenseAccountRow(acc, snap, dupNames)).join("");
   } else {
-    secAccounts.classList.remove("hidden");
-    secExpired.classList.add("hidden");
+    const healthy = visible.filter((a) => !isUnusableExpired(a));
+    const expired = visible.filter(isUnusableExpired);
+    secAccounts.classList.toggle("hidden", healthy.length === 0 && expired.length > 0);
     accountsSection.className = "list";
-    accountsSection.innerHTML = visible.map((acc) => renderAccountRow(acc, snap, dupNames)).join("");
+    accountsSection.innerHTML = healthy.map((acc) => renderAccountRow(acc, snap, dupNames)).join("");
+    secExpired.classList.toggle("hidden", expired.length === 0);
+    expiredCount.textContent = String(expired.length);
+    expiredSection.className = "list";
+    expiredSection.innerHTML = expired.map((acc) => renderAccountRow(acc, snap, dupNames)).join("");
   }
 }
 

@@ -1556,16 +1556,40 @@ fn seed_initial_snapshot(state: &SharedState) {
     if discovered.is_empty() {
         return;
     }
+    let t3_disabled_ids = discovery::t3_disabled_instance_ids();
+    let ignored_ids: HashSet<String> = guard
+        .settings
+        .ignored_accounts
+        .iter()
+        .cloned()
+        .collect();
     let mut accounts = Vec::with_capacity(discovered.len());
     let mut has_any_cached = false;
     for acc in &discovered {
         let id = acc.id().to_string();
+        if ignored_ids.contains(id.as_str()) {
+            continue;
+        }
+        if acc
+            .origin()
+            .t3_instance_id
+            .as_deref()
+            .is_some_and(|iid| t3_disabled_ids.contains(iid))
+        {
+            continue;
+        }
         if let Some(st) = cred_stamp(acc) {
             guard.cred_stamps.insert(id.clone(), st);
         }
+        if guard.cache.is_known_revoked(&id) {
+            continue;
+        }
         if guard.cache.last_good.contains_key(&id) || guard.cache.is_known_expired(&id) {
-            has_any_cached = true;
-            accounts.push(guard.cache.skipped(&id, placeholder_account(acc, now), now));
+            let shown = guard.cache.skipped(&id, placeholder_account(acc, now), now);
+            if shown.status != "expired" {
+                has_any_cached = true;
+                accounts.push(shown);
+            }
         }
     }
     if !has_any_cached {
@@ -1650,7 +1674,20 @@ async fn run_refresh(
         })
         .unwrap_or_else(|_| (Vec::new(), AppSettings::default(), 0, HashMap::new(), HashMap::new()));
 
-    let discovered = discover_accounts(&extra_dirs);
+    let t3_disabled_ids = discovery::t3_disabled_instance_ids();
+    let ignored_ids: HashSet<String> = settings_copy.ignored_accounts.iter().cloned().collect();
+    let discovered: Vec<DiscoveredAccount> = discover_accounts(&extra_dirs)
+        .into_iter()
+        .filter(|acc| {
+            !ignored_ids.contains(acc.id())
+                && !acc
+                    .origin()
+                    .t3_instance_id
+                    .as_deref()
+                    .is_some_and(|iid| t3_disabled_ids.contains(iid))
+        })
+        .collect();
+    let keep_cache_ids: HashSet<String> = discovered.iter().map(|a| a.id().to_string()).collect();
     log_discovery_changes(&discovered);
 
     // Snapshot discovery metadata before `discovered` is partitioned/moved, for `quota_v1.json`.
@@ -1746,8 +1783,6 @@ async fn run_refresh(
     let mut local_fresh_results: Vec<AccountResult> = Vec::new();
     let mut claude_due: Vec<DiscoveredAccount> = Vec::new();
     let mut non_claude_due: Vec<DiscoveredAccount> = Vec::new();
-    // Read once per refresh; read/parse failure = nothing disabled (never blocks refreshing).
-    let t3_disabled_ids = discovery::t3_disabled_instance_ids();
     // Standalone `agy` CLI reflects whichever account is signed into `agy`, even when the
     // user works in T3 Code; treat any active Antigravity account as CLI activity so it polls
     // gently every 5 min while active and drops to 15 min when idle.
@@ -1833,14 +1868,20 @@ async fn run_refresh(
         }
 
         if provider == ProviderKind::Antigravity {
-            let disabled = acc.origin().t3_instance_id.as_ref()
-                .is_some_and(|iid| t3_disabled_ids.contains(iid));
-            if disabled {
-                let mut quota = placeholder;
-                quota.status = "idle".into();
-                quota.error = Some(tr!("T3 已停用這個實例，不查詢額度"));
-                skipped_results.push(AccountResult { outcome: FetchOutcome::local(quota), freshly_observed: false });
-                continue;
+            if let DiscoveredAccount::Antigravity { ref cache_path, .. } = acc {
+                if cache_path.is_file() && providers::antigravity::is_t3_cache_auth_invalid(cache_path) {
+                    if let Ok(mut g) = state.0.lock() {
+                        g.cache.clear_last_good(&id);
+                    }
+                    let mut quota = placeholder;
+                    quota.status = "expired".into();
+                    quota.error = Some(tr!("授權過期，請重登"));
+                    local_fresh_results.push(AccountResult {
+                        outcome: FetchOutcome::local(quota),
+                        freshly_observed: true,
+                    });
+                    continue;
+                }
             }
             let t3 = if let DiscoveredAccount::Antigravity { ref cache_path, .. } = acc {
                 providers::antigravity::read_t3_observation(cache_path, &id, &name, now_start)
@@ -2076,6 +2117,7 @@ async fn run_refresh(
     let mut log_events: Vec<String> = Vec::new();
     if let Ok(mut guard) = state.0.lock() {
         let now = Utc::now().timestamp();
+        let mut ok_ids: HashSet<String> = HashSet::new();
         for res in all_results {
             if !res.freshly_observed {
                 accounts.push(res.outcome.quota);
@@ -2107,27 +2149,36 @@ async fn run_refresh(
                 ));
             }
             if raw_status == "ok" && reconciled.status == "ok" {
-                guard.history.record(&reconciled.id, now, reconciled.effective_remaining);
-                for w in reconciled
-                    .primary_windows
-                    .iter()
-                    .filter(|w| !w.label.contains(' '))
-                {
-                    guard.history.record(
-                        &forecast::window_key(&reconciled.id, &w.label),
-                        now,
-                        w.remaining_percent,
-                    );
-                }
+                ok_ids.insert(reconciled.id.clone());
             }
             accounts.push(reconciled);
         }
+        accounts.retain(|a| a.status != "expired");
+        let live_identities: HashMap<String, Option<String>> = accounts
+            .iter()
+            .map(|a| (a.id.clone(), binding_meta.get(&a.id).map(|m| m.canonical_id.clone())))
+            .collect();
+        guard.cache.prune(&keep_cache_ids);
         guard.cache.save();
+        guard.cred_stamps.retain(|id, _| keep_cache_ids.contains(id));
         let mut contract = quota_contract::build_contract(&accounts, &binding_meta, &guard.cache, now);
         for account in &mut contract.accounts {
             account.agy_connected = agy_profile_signed_in.get(&account.account_id).copied();
         }
         quota_contract::write_contract(&contract);
+        guard.history.reconcile_accounts(&live_identities, now);
+        for acc in &accounts {
+            if ok_ids.contains(&acc.id) {
+                guard.history.record(&acc.id, now, acc.effective_remaining);
+                for w in acc.primary_windows.iter().filter(|w| !w.label.contains(' ')) {
+                    guard.history.record(
+                        &forecast::window_key(&acc.id, &w.label),
+                        now,
+                        w.remaining_percent,
+                    );
+                }
+            }
+        }
         guard.history.prune(now);
         guard.history.save();
 
@@ -2181,7 +2232,9 @@ async fn run_refresh(
         };
         recompute_snapshot_metrics(&mut snap, &cfg);
 
+        let live_ids: HashSet<String> = snap.accounts.iter().map(|a| a.id.clone()).collect();
         let mut n = std::mem::take(&mut guard.notify);
+        n.prune_accounts(&live_ids);
         if cfg.notify_enabled {
             for acc in snap.accounts.iter().filter(|a| !cfg.is_hidden(&a.id)) {
                 let name = cfg.display_name(acc);
@@ -3502,25 +3555,26 @@ mod tests {
     }
 
     #[test]
-    fn expired_account_keeps_last_known_numbers_for_picks() {
+    fn expired_account_is_excluded_from_positive_picks() {
         let mut idle = mock_acc("c1", ProviderKind::Claude, "Idle", 100);
         idle.status = "expired".into();
+        assert!(!ranking::is_usable(&idle));
+        assert!(ranking::is_broken(&idle));
+
         let busy = mock_acc("c2", ProviderKind::Claude, "Busy", 30);
-        // Active accounts always beat expired cached snapshots in SmartPick.
         let picks = compute_picks(&[idle.clone(), busy], 0);
+        assert_eq!(picks.len(), 1);
         assert_eq!(picks[0].account_name, "Busy");
         assert!(picks[0].note.is_none());
 
-        // When every usable account for a provider is expired, fall back to last-known with a note.
-        let fallback_picks = compute_picks(&[idle], 0);
-        assert_eq!(fallback_picks[0].account_name, "Idle");
-        assert!(fallback_picks[0].note.is_some());
+        // When every account for a provider is expired, positive picks stay empty.
+        assert!(compute_picks(&[idle], 0).is_empty());
 
-        // Without cached numbers an expired account is not usable.
         let mut empty = mock_acc("c3", ProviderKind::Claude, "Gone", 0);
         empty.status = "expired".into();
         empty.primary_windows.clear();
         assert!(!ranking::is_usable(&empty));
+        assert!(ranking::is_broken(&empty));
     }
 
     #[test]

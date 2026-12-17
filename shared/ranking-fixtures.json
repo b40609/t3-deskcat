@@ -79,7 +79,7 @@
       "hud": [["c:err", "使用中"], ["c:a", "充裕"]]
     },
     {
-      "name": "positive strategies prefer live accounts over expired-with-last-known ones",
+      "name": "positive strategies exclude expired accounts even if stale windows remain",
       "accounts": [
         { "id": "c:exp", "provider": "claude", "name": "Exp", "status": "expired", "eff": 95, "windows": [["5h", 95, 7200]] },
         { "id": "c:ok", "provider": "claude", "name": "Ok", "status": "ok", "eff": 40, "windows": [["5h", 40, 7200]] }
@@ -87,6 +87,15 @@
       "cfg": { "strategy": "most_left", "scope": "global", "count": 2 },
       "picks": [["c:ok", "充裕"]],
       "hud": [["c:ok", "充裕"]]
+    },
+    {
+      "name": "positive strategy returns empty picks when only expired accounts exist",
+      "accounts": [
+        { "id": "c:exp", "provider": "claude", "name": "Exp", "status": "expired", "eff": 100, "windows": [["5h", 100, null]] }
+      ],
+      "cfg": { "strategy": "most_left", "scope": "global", "count": 2 },
+      "picks": [],
+      "hud": [["c:exp", "過期"]]
     },
     {
       "name": "use_before_reset_weekly: imminent weekly pool first, then sooner-reset bucket, then spendable",

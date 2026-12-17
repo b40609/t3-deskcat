@@ -7,6 +7,16 @@ use crate::models::AccountQuota;
 use chrono::DateTime;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 
+/// Non-secret structural liveness check for local credential files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialState {
+    Missing,
+    LoggedOut,
+    Expired,
+    Valid,
+    Corrupt,
+}
+
 /// Result of a single provider fetch attempt, carrying metadata for cache & rate-limit control.
 #[derive(Debug, Clone)]
 pub struct FetchOutcome {

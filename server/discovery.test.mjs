@@ -4,13 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { fetchCodexQuota } from "./providers.mjs";
 import { discoverAccounts } from "./discovery.mjs";
 
-test("secondary T3 Codex instance with custom homePath but missing auth.json is still discovered as unauthenticated", async () => {
+test("secondary T3 Codex instance without auth.json is excluded without shadowing primary, and appears once signed in", () => {
   const dir = mkdtempSync(join(tmpdir(), "dc-codex-anne-"));
-  const prevT3 = process.env.T3CODE_HOME;
-  const prevCodex = process.env.CODEX_HOME;
   try {
     // Primary ~/.codex signed in + secondary ~/.codex-anne exists without auth.json
     const primaryCodex = join(dir, ".codex");
@@ -35,25 +32,23 @@ test("secondary T3 Codex instance with custom homePath but missing auth.json is 
       }),
     );
 
-    process.env.T3CODE_HOME = t3Home;
-    process.env.CODEX_HOME = primaryCodex;
-    const found = discoverAccounts([], { includeAgy: false });
-    const anne = found.find((a) => a.id === "codex:codex_anne");
-    const kai = found.find((a) => a.id === "codex:codex");
-    assert.ok(kai, "primary Codex account should be discovered");
-    assert.ok(anne, "secondary Codex account with existing homePath should not collide with primary");
+    const env = { T3CODE_HOME: t3Home, CODEX_HOME: primaryCodex };
+    const before = discoverAccounts([], { home: dir, env, includeAgy: false });
+    assert.deepEqual(
+      before.map((a) => [a.id, a.name]),
+      [["codex:codex", "Kai"]],
+    );
+
+    // Once Anne signs in with her own auth.json, she appears alongside Kai without colliding.
+    writeFileSync(join(anneCodex, "auth.json"), JSON.stringify({ tokens: { access_token: "tok-anne" } }));
+    const after = discoverAccounts([], { home: dir, env, includeAgy: false });
+    const anne = after.find((a) => a.id === "codex:codex_anne");
+    const kai = after.find((a) => a.id === "codex:codex");
+    assert.ok(kai, "primary Codex account should remain discovered");
+    assert.ok(anne, "secondary Codex account should appear once authenticated");
     assert.equal(anne.name, "Anne");
     assert.equal(anne.filePath, join(anneCodex, "auth.json"));
-
-    const res = await fetchCodexQuota(anne);
-    assert.equal(res.networkHit, false);
-    assert.equal(res.quota.status, "expired");
-    assert.equal(res.quota.error, "尚未登入 Codex / ChatGPT");
   } finally {
-    if (prevT3 === undefined) delete process.env.T3CODE_HOME;
-    else process.env.T3CODE_HOME = prevT3;
-    if (prevCodex === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = prevCodex;
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
   }
 });

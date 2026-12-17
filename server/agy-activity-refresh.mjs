@@ -154,6 +154,21 @@ export class AgyActivityRefresher {
     this._saveState();
   }
 
+  pruneAccounts(keepIds) {
+    const keep = keepIds instanceof Set ? keepIds : new Set(keepIds ?? []);
+    let changed = false;
+    for (const map of [this.lastAttemptAt, this.backoffUntil, this.backoffStatus, this.failStreak, this.failedActivity]) {
+      for (const id of Array.from(map.keys())) {
+        if (!keep.has(id)) {
+          map.delete(id);
+          changed = true;
+        }
+      }
+    }
+    if (changed) this._saveState();
+    return changed;
+  }
+
   _jitterMs() {
     const [minMs, maxMs] = this.jitterRangeMs;
     if (!(maxMs > 0)) return 0;

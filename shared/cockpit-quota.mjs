@@ -25,7 +25,13 @@ export function quotaRowView(summary, deskAccounts, nowSec) {
   const desk =
     provider === "claude" || provider === "codex"
       ? (Array.isArray(deskAccounts) ? deskAccounts : []).find(
-          (a) => a && a.id === `${provider}:${instance}` && Array.isArray(a.primaryWindows) && a.primaryWindows.length > 0,
+          (a) =>
+            a &&
+            a.id === `${provider}:${instance}` &&
+            a.status !== "expired" &&
+            !a.t3Disabled &&
+            Array.isArray(a.primaryWindows) &&
+            a.primaryWindows.length > 0,
         )
       : null;
 
