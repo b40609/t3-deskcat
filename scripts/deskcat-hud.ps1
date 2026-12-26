@@ -172,7 +172,7 @@ function Test-PortOpen {
 }
 
 $script:detachedHelperLoaded = $false
-$detachedHelperPath = Join-Path $PSScriptRoot "launch-hud-detached.ps1"
+$detachedHelperPath = Join-Path $PSScriptRoot "lib\detached-launch.ps1"
 if (Test-Path -LiteralPath $detachedHelperPath) {
     try {
         . $detachedHelperPath

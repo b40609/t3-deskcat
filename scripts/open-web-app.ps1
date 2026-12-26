@@ -32,22 +32,41 @@ function Test-PortOpen {
 
 if (-not (Test-PortOpen)) {
     $launchScript = Join-Path $PSScriptRoot "launch-hud-detached.ps1"
+    $detachedHelper = Join-Path $PSScriptRoot "lib\detached-launch.ps1"
     $startupShortcut = Join-Path ([Environment]::GetFolderPath("Startup")) "T3 DeskCat.lnk"
     if ((Test-Path -LiteralPath $launchScript) -and (Test-Path -LiteralPath $startupShortcut -PathType Leaf)) {
         & $launchScript -Port $port
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to launch detached T3 DeskCat via $launchScript (exit $LASTEXITCODE)"
         }
-    } elseif (Test-Path -LiteralPath $launchScript) {
-        . $launchScript
+    } elseif (Test-Path -LiteralPath $detachedHelper) {
+        . $detachedHelper
         $conhost = Join-Path $env:SystemRoot "System32\conhost.exe"
         Invoke-ExplorerDesktopShellExecute -FilePath $conhost -Arguments "--headless node server/index.mjs" -WorkingDirectory $repoRoot -Verb "open" -ShowCmd 0
         for ($i = 0; $i -lt 25; $i++) {
             if (Test-PortOpen) { break }
             Start-Sleep -Milliseconds 200
         }
+        if (-not (Test-PortOpen)) {
+            throw "Failed to start detached T3 DeskCat server on port $port within 5s"
+        }
+        $afterMap = Get-DeskCatProcessMap
+        $after = Get-DeskCatRunningTargets -Port $port -ProcessMap $afterMap
+        if (@($after.serverPids | Where-Object { -not $afterMap.ContainsKey([int]$_) }).Count -gt 0) {
+            $afterMap = Get-DeskCatProcessMap
+        }
+        if ($after.serverPids.Count -eq 0) {
+            throw "Started T3 DeskCat server on port $port but could not locate listening PID for Job verification"
+        }
+        $callerInfo = Get-DeskCatCallerJobAncestors -CallerPid $PID -ProcessMap $afterMap
+        foreach ($spid in $after.serverPids) {
+            $chk = Test-DeskCatProcessOutsideCallerJob -TargetPid $spid -ProcessMap $afterMap -CallerJobAncestorPids $callerInfo.jobAncestorPids
+            if (-not $chk.ok) {
+                throw "Detached server Job verification failed on port ${port}: $($chk.reason)"
+            }
+        }
     } else {
-        throw "Missing detached launcher script: $launchScript"
+        throw "Missing detached launcher helper: $detachedHelper"
     }
 }
 
