@@ -1241,10 +1241,14 @@ async function _doRefresh(reason) {
         continue;
       }
     } else if (acc.provider === "codex") {
-      const localQ = readLocalCodexQuota(acc.id, acc.name, acc.configDir, state.cache.lastGoodUpdatedAt(acc.id), now);
+      const localQ = !state.cache.codexHeld(acc.id) &&
+        readLocalCodexQuota(acc.id, acc.name, acc.configDir, state.cache.lastGoodUpdatedAt(acc.id), now);
       if (localQ) {
-        results.set(acc.id, state.cache.reconcile(localQ, null, now));
-        continue;
+        const view = state.cache.reconcile(localQ, null, now);
+        if (!view.awaitingConfirmation) {
+          results.set(acc.id, view);
+          continue;
+        }
       }
     } else if (acc.provider === "antigravity") {
       const t3 = acc.kind === "antigravity" ? (await fetchAntigravityQuota(acc)).quota : null;
@@ -1328,7 +1332,7 @@ async function _doRefresh(reason) {
           const ts = nowSec();
           const out = await fetchCodexQuota(acc);
           if (out.networkHit) state.cache.noteAttempt(acc.id, ts);
-          results.set(acc.id, state.cache.reconcile(out.quota, out.retryAfterSecs, ts));
+          results.set(acc.id, state.cache.reconcile(out.quota, out.retryAfterSecs, nowSec(), out.apiAllowed));
         }
       }),
     );

@@ -76,8 +76,12 @@ function observe(a, previous, now) {
   }
   if (provider === "codex") {
     const empty = row.windows.filter(w => ["5h","Wk"].includes(w.label) && w.remainingPercent === 0);
-    if (a.dispatchBlock || empty.length || row.activeGpt >= P.gptAccountLimit) {
-      row.blockReason = a.dispatchBlock || (empty.length ? empty.map(w=>w.label).join("/") + " 額度用完"
+    const retain = ["error","stale","cooldown"].includes(a.status) &&
+      ["工作區點數用完","支出已達上限","用量已達上限"].includes(old?.blockReason);
+    const denied = a.dispatchBlock || (retain && old.blockReason);
+    if (denied || empty.length || row.activeGpt >= P.gptAccountLimit) {
+      row.awaitingConfirmation = a.awaitingConfirmation === true || (retain && old.awaitingConfirmation === true);
+      row.blockReason = denied || (empty.length ? empty.map(w=>w.label).join("/") + " 額度用完"
         : "執行中 " + row.activeGpt + " 件，上限 " + P.gptAccountLimit + " 件");
       row.resumeAt = null;
     }
@@ -141,7 +145,7 @@ export function buildQuota(input, previous, now, runningGpt, sources, allowAlert
     weeklyReserve:a.provider === "claude" && now < P.claudeUntil ? P.claudeReserve : P.reserve }));
   const plan = resetPlan(accounts, knownNextReset, sources, now, previous, P);
   for (const a of accounts) {
-    if (a.blockReason) { a.status = "目前不能派"; continue; }
+    if (a.blockReason) { a.status = a.awaitingConfirmation ? "等確認" : "目前不能派"; continue; }
     const pair = ["5h", "Wk"].map(label => a.windows.find(w => w.label === label));
     a.status = a.stale || pair.some(w => !w || (w.resetAt && w.resetAt <= now)) ? "不明" : "可用";
     if (a.status === "可用" && (pair[0].remainingPercent < P.estimates.heavy[0] + P.reserve ||

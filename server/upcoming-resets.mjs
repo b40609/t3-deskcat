@@ -117,7 +117,7 @@ export function describePlan(doc, previous, name, now, allowAlerts) {
   const blocked = doc.accounts.filter(a=>a.blockReason).map(a=>{
     const resets = a.windows.filter(w=>w.remainingPercent===0 && w.resetAt>now && ["5h","Wk"].includes(w.label))
       .map(w=>w.label+" "+when(w.resetAt)+" 重置");
-    return [name(a.accountId)+" 目前不能派",a.blockReason,...resets,"恢復時間不知道"].join(" · ");
+    return [name(a.accountId)+" "+a.status,a.blockReason,...resets,"恢復時間不知道"].join(" · ");
   });
   return { alerts, reminded:sent, view:{summary,notices:noticesView,errors,fixed,blocked} };
 }

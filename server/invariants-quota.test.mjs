@@ -367,7 +367,7 @@ test("屬性（e15919b）：只是因為節流跳過這一輪時，上次是正�
   );
 });
 
-test("屬性（e15919b、34429d5）：快取裡過了重設時間的視窗顯示 100%；有這種視窗時下一次探測可以提早", () => {
+test("屬性：過期快取可提早探測；Codex 任一窗耗盡就保留原值等待 API，其餘照常滾動", () => {
   const win = fc.record({ label: fc.constantFrom("5h", "Wk"), remainingPercent: fc.integer({ min: 0, max: 100 }), resetAt: fc.oneof(fc.constant(null), fc.integer({ min: NOW + 1, max: NOW + 2 * DAY })) });
   fc.assert(
     fc.property(fc.uniqueArray(win, { selector: (w) => w.label, minLength: 1, maxLength: 2 }), fc.integer({ min: 0, max: 3 * DAY }), fc.constantFrom("claude", "codex"), (windows, later, provider) => {
@@ -377,7 +377,8 @@ test("屬性（e15919b、34429d5）：快取裡過了重設時間的視窗顯示
       const now = NOW + later;
       const view = cache.skipped("a", good, now);
       good.primaryWindows.forEach((w, i) => {
-        const passed = w.resetAt != null && w.resetAt <= now;
+        const held = provider === "codex" && windows.some(x => x.remainingPercent === 0);
+        const passed = !held && w.resetAt != null && w.resetAt <= now;
         assert.deepEqual(view.primaryWindows[i], passed ? { ...w, remainingPercent: 100, resetAt: null } : w);
       });
       const expectPassed = good.primaryWindows.some((w) => w.remainingPercent < 100 && w.resetAt != null && w.resetAt <= now);
