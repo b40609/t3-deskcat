@@ -35,6 +35,7 @@ import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
 import { computeBurnRate, computeForecast } from "./forecast.mjs";
 import { HistoryStore } from "./history-store.mjs";
 import { publishQuota, POLICY, gptCount } from "./quota-smart.mjs";
+import { ResetSources } from "./reset-sources.mjs";
 import { QuotaCache } from "./quota-cache.mjs";
 import { applySettingsPatch, DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
 import { DEFAULT_RETRY_DELAYS_MS, isTransientFsError, withFileLock, writeFileAtomic, writeFileAtomicSync } from "./atomic-write.mjs";
@@ -791,8 +792,11 @@ function sendDesktopNotification(title, body) {
   }
 }
 
-async function updateSmartQuota(accounts, byId, now) {
+const resetSources = new ResetSources(join(CONFIG_DIR, "reset-sources.json"));
+
+async function updateSmartQuota(accounts, byId, now, notify = false) {
   state.quotaHint = "";
+  state.upcoming = null;
   try {
     const running = gptCount(await getWarRoom(), now);
     const input = accounts.filter(a => !isHidden(state.settings, a.id)).map(a => ({
@@ -801,19 +805,22 @@ async function updateSmartQuota(accounts, byId, now) {
       status: (agyRefresher.lastAttemptAt.get(a.id) > a.updatedAt && agyRefresher.backoffStatus.has(a.id))
         ? "error" : a.status,
     }));
-    const { hint, events } = publishQuota(join(CONFIG_DIR, "quota.json"), input, now, running);
+    const allow = notify && state.settings.notifyOnReset !== false && !inQuietHours(state.settings);
+    const { hint, events, alerts, view } = publishQuota(join(CONFIG_DIR, "quota.json"), input, now, running,
+      resetSources.view(now), allow);
     state.quotaHint = hint;
-    return events;
+    state.upcoming = view;
+    return { events, alerts };
   } catch (e) {
     logLine("quota.json update skipped: " + (e.code || e.name));
-    return [];
+    return {};
   }
 }
 
-function evaluateNotifications(accounts, now = nowSec(), events = []) {
+function evaluateNotifications(accounts, now = nowSec(), { events = [], alerts = [] } = {}) {
   const s = state.settings;
   const ns = state.notifyState;
-  const pendingAlerts = [];
+  const pendingAlerts = [...alerts];
   const nameById = new Map(accounts.map((a) => [a.id, displayName(s, a)]));
   if (s.notifyOnReset !== false) {
     for (const e of events) {
@@ -864,7 +871,7 @@ function evaluateNotifications(accounts, now = nowSec(), events = []) {
 
     if (s.notifyOnReset !== false) {
       for (const w of acc.primaryWindows ?? []) {
-        if (w.label.includes(" ")) continue;
+        if (w.label.includes(" ") || w.label === "5h") continue;
         const key = `${acc.id}|${w.label}`;
         if (w.remainingPercent < 50 && w.resetAt != null && w.resetAt > now) {
           const cur = ns.pending_resets[key];
@@ -885,6 +892,11 @@ function evaluateNotifications(accounts, now = nowSec(), events = []) {
     for (const [key, entry] of Object.entries(ns.pending_resets)) {
       if (!Array.isArray(entry) || entry.length < 3) continue;
       const [resetAt, accId, label] = entry;
+      if (label === "5h") {
+        delete ns.pending_resets[key];
+        ns.dirty = true;
+        continue;
+      }
       if (Number(resetAt) <= now) {
         delete ns.pending_resets[key];
         ns.dirty = true;
@@ -1092,6 +1104,7 @@ function buildSnapshot(accounts, now) {
     mood,
     tooltipText: `T3 DeskCat Web · ${overallScore}%`,
     quotaHint: state.quotaHint,
+    upcoming: state.upcoming,
     lastRefreshedAt: now,
     settings: s,
     offline,
@@ -1365,7 +1378,11 @@ async function _doRefresh(reason) {
   state.history.save();
   writeQuotaContract(accounts, discoveredById, state.cache, doneTs);
   state.activeAccountId = detectActiveAccountId(liveDiscovered, doneTs);
-  evaluateNotifications(accounts, doneTs, await updateSmartQuota(accounts, discoveredById, doneTs));
+  if (reason === "scheduled" || reason === "startup") {
+    const providers = new Set(accounts.filter(a=>!isHidden(state.settings,a.id)).map(a=>a.provider));
+    void resetSources.refresh(providers, doneTs).catch(()=>logLine("reset source cache unavailable"));
+  }
+  evaluateNotifications(accounts, doneTs, await updateSmartQuota(accounts, discoveredById, doneTs, true));
 
   state.snapshot = buildSnapshot(accounts, doneTs);
   if (reason === "scheduled" || reason === "startup") {
@@ -1854,7 +1871,8 @@ async function handleInvoke(cmd, args, ctx = {}) {
       mood: snap.mood,
       activeAccountId: state.activeAccountId,
       items,
-      quotaHint: snap.quotaHint,
+      quotaHint: [snap.upcoming?.summary, ...((snap.upcoming?.notices ?? []).map(n=>n.text)),
+        snap.upcoming?.errors, snap.quotaHint].filter(Boolean).join("\n"),
     };
   }
   if (cmd === "update_settings") {

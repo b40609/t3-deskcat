@@ -1398,8 +1398,42 @@ function renderDenseToolbar(visible: AccountQuota[]) {
 
 function renderAccounts(snap: DashboardSnapshot) {
   const hint = $("quota-hint");
-  hint.textContent = snap.quotaHint ?? "";
-  hint.classList.toggle("hidden", !snap.quotaHint);
+  const expanded = hint.querySelector("details")?.open ?? false;
+  hint.replaceChildren();
+  const line = (text: string) => {
+    const el = document.createElement("div");
+    el.textContent = text;
+    if (text) hint.append(el);
+    return el;
+  };
+  const plan = snap.upcoming;
+  if (plan) {
+    line(plan.summary).style.fontWeight = "600";
+    for (const notice of plan.notices) {
+      const el = line(notice.text);
+      if (notice.url && /^https:\/\/x\.com\/(thsottiaux|_mohansolo)\/status\/\d+$/.test(notice.url)) {
+        const link = document.createElement("a");
+        link.href = notice.url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.style.color = "inherit";
+        link.textContent = " 原始貼文";
+        el.append(link);
+      }
+    }
+    line(plan.errors);
+    if (plan.fixed.length) {
+      const details = document.createElement("details");
+      details.open = expanded;
+      const summary = document.createElement("summary");
+      summary.textContent = "各帳號重置時間（台北）";
+      details.append(summary, document.createTextNode(plan.fixed.join("\n")));
+      details.style.whiteSpace = "pre-line";
+      hint.append(details);
+    }
+  }
+  line(snap.quotaHint ?? "");
+  hint.classList.toggle("hidden", !hint.childElementCount);
   const visible = displayOrder(visibleAccounts(snap.accounts), snap);
   // Idle expired tokens already show per-row badges and the bottom expired group;
   // reserve the top red alert banner for real fetch / connection failures and name them.

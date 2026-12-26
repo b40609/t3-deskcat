@@ -120,6 +120,7 @@ const forecasts = {
   "c-low": { label: "5h", exhaustAt: now + 40 * 60, resetAt: now + 2 * h, ratePerHour: 18.0 },
 };
 const snapshot = {
+  upcoming: { summary:"固定重置倒數 1h 0m · claude-out 5h 剩 0% 未用將作廢", fixed:[], errors:"Gemini 預告讀不到", notices:[] },
   quotaHint: "剛重置 ag-usable · 重活先給 ag-usable，平均分配",
   accounts, picks: [], overallScore: 64, mood: "working", tooltipText: "fixture",
   lastRefreshedAt: now, settings, offline: false, forecasts, usageToday: {}, usageSummary,
@@ -169,7 +170,8 @@ const RELAY_FIXTURE = {
 };
 let relayEnabled = true;
 let relayRev = 1;
-const relayBody = () => ({ ...RELAY_FIXTURE, enabled: relayEnabled, rev: relayRev });
+const relayBody = () => snapshot.accounts !== accounts ? {configured:false,enabled:false} :
+  ({ ...RELAY_FIXTURE, enabled: relayEnabled, rev: relayRev });
 // Stale-poll check: the next status poll is held, answered with what it would have said when it left.
 let relayHoldArmed = false;
 let relayHeld = null;
@@ -322,6 +324,29 @@ const report = { warroomMode, settingsSource: existsSync(settingsPath) ? setting
   panelTheme: settings.panelTheme, panelLayout: settings.panelLayout, appearance: settings.appearance,
   usageDisplay: settings.usageDisplay, panelOpacity: settings.panelOpacity }, overrides, shots: [], checks: {} };
 let failed = false;
+
+// Optional isolated, anonymized quota replay. Restore the standard fixture before layout checks.
+if (args.includes("--reset-fixture")) {
+  const replay = JSON.parse(readFileSync(args[args.indexOf("--reset-fixture")+1],"utf8"));
+  const before = { ...snapshot };
+  Object.assign(snapshot, { accounts:replay.accounts, upcoming:replay.view, quotaHint:replay.hint });
+  for (const [engine,options,path,file] of [
+    [chromium,{viewport:{width:400,height:760},deviceScaleFactor:2},"/panel.html?host=desktop","reset-desktop.png"],
+    [webkit,devices["iPhone 15"],"/panel.html","reset-phone.png"],
+  ]) {
+    const {browser,page,errors} = await open(engine,options,path);
+    const card = page.locator("#quota-hint");
+    await card.locator("a").first().waitFor({timeout:5000});
+    if (!((await card.innerText()).includes(replay.view.notices[0].text)) || errors.length ||
+        await page.evaluate(()=>document.documentElement.scrollWidth > document.documentElement.clientWidth))
+      throw Error("reset announcement missing or overflowed");
+    const shot = join(outDir,file);
+    await page.screenshot({path:shot});
+    report.shots.push(shot);
+    await browser.close();
+  }
+  Object.assign(snapshot,before);
+}
 
 // ---- desktop panel (Chromium ~ WebView2)
 {

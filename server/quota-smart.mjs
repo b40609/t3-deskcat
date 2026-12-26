@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { writeFileAtomicSync } from "./atomic-write.mjs";
 
+import { resetPlan, describePlan } from "./upcoming-resets.mjs";
+
 export const POLICY = {
   poll: 900, maxAge: 1200, recent: 3600, day: 86400, clockTolerance: 300,
-  jump: 15, nearFull: 99, smallJump: 5, reserve: 5, claudeReserve: 10,
+  jump: 15, nearFull: 99, smallJump: 5, reserve: 5, claudeReserve: 10, announcedReserve: 2,
   claudeUntil: Date.parse("2026-12-30T00:00:00+08:00") / 1000,
   known: { codex: "2026-12-27T08:00:00+08:00" }, gptLimit: 2,
   // Initial estimates in percentage points, independent 5h / weekly budgets.
@@ -63,7 +65,7 @@ function observe(a, previous, now) {
         .map(k => [k, Number.isFinite(e[k]) ? e[k] : null])),
     }));
   // Never replace a newer baseline with a delayed response.
-  const row = { accountId, identity, provider, readAt: Number.isFinite(readAt) ? readAt : null,
+  const row = { accountId, identity, reminderId:digest([provider,a.id,a.name]), provider, readAt: Number.isFinite(readAt) ? readAt : null,
     stale, windows, recentResets: [...events, ...recent] };
   if (!stale && old && !old.stale && readAt <= old.readAt) {
     row.readAt = old.readAt;
@@ -74,7 +76,7 @@ function observe(a, previous, now) {
   return { row, events };
 }
 
-export function recommend(accounts, { now, knownNextReset = {}, runningGpt = null, task = "heavy", author } = {}) {
+export function recommend(accounts, { now, runningGpt = null, task = "heavy", author } = {}) {
   const [five, week] = P.estimates[task];
   const choices = [];
   for (const a of accounts) {
@@ -83,7 +85,7 @@ export function recommend(accounts, { now, knownNextReset = {}, runningGpt = nul
     if (a.provider === "codex" && (!Number.isInteger(runningGpt) || runningGpt < 0 || runningGpt >= P.gptLimit)) continue;
     const h = a.windows.find(w => w.label === "5h"), w = a.windows.find(w => w.label === "Wk");
     if (!h || !w || h.remainingPercent < five + P.reserve || w.remainingPercent < week + a.weeklyReserve) continue;
-    const known = Date.parse(knownNextReset[a.provider]) / 1000;
+    const known = a.announcedBy;
     const recent = a.recentResets.some(e => ["5h","Wk"].includes(e.label) && now - e.detectedAt < P.recent);
     const deadline = Math.min(...[w.resetAt, known].filter(t => t > now && t <= now + P.day));
     const urgent = task === "heavy" && !recent && Number.isFinite(deadline);
@@ -91,9 +93,10 @@ export function recommend(accounts, { now, knownNextReset = {}, runningGpt = nul
     const headroom = Math.min(h.remainingPercent - five - P.reserve, w.remainingPercent - week - a.weeklyReserve);
     const reason = urgent ? (deadline === known ? "24 小時內預告重置" : "週額度 24 小時內到期")
       : recent ? "平均分配" : shortDue ? "5h 將重置，估算後仍有餘裕" : "雙窗扣除估算後仍有餘裕";
-    choices.push({ accountId: a.accountId, model, reason, urgent, shortDue, headroom, recent });
+    choices.push({ accountId: a.accountId, model, reason, urgent, shortDue, headroom, recent,
+      expiring: urgent ? w.remainingPercent : shortDue ? h.remainingPercent : 0 });
   }
-  choices.sort((a,b) => b.urgent - a.urgent || b.shortDue - a.shortDue ||
+  choices.sort((a,b) => b.urgent - a.urgent || b.expiring - a.expiring || b.shortDue - a.shortDue ||
     b.headroom - a.headroom || a.accountId.localeCompare(b.accountId));
   // Rotate equally funded accounts each poll, without keeping a dispatch ledger.
   const peers = choices.filter(c => c.recent && c.headroom === choices[0].headroom);
@@ -111,42 +114,49 @@ export function gptCount(room, now) {
   return room.running.filter(r => /gpt|codex/i.test(r.model + " " + r.provider_instance_id)).length;
 }
 
-export function buildQuota(input, previous, now, runningGpt) {
+export function buildQuota(input, previous, now, runningGpt, sources, allowAlerts = true) {
   const knownNextReset = {};
   for (const p of providers) {
     const t = (previous?.knownNextReset ?? P.known)[p];
-    if (typeof t === "string" && Number.isFinite(Date.parse(t))) knownNextReset[p] = new Date(t).toISOString();
+    if (typeof t === "string" && Date.parse(t)/1000 > now &&
+        !(sources?.[p]?.status === "ok" && Date.parse(t) === Date.parse(P.known[p]) &&
+          sources[p].item?.latest_by !== Date.parse(t)/1000)) knownNextReset[p] = new Date(t).toISOString();
   }
   const observed = input.map(a => observe(a, previous?.accounts ?? [], now));
-  const accounts = observed.map(({row: a}) => {
-    a.weeklyReserve = a.provider === "claude" && now < P.claudeUntil ? P.claudeReserve : P.reserve;
+  const accounts = observed.map(({row:a}) => ({ ...a,
+    weeklyReserve:a.provider === "claude" && now < P.claudeUntil ? P.claudeReserve : P.reserve }));
+  const plan = resetPlan(accounts, knownNextReset, sources, now, previous, P);
+  for (const a of accounts) {
     const pair = ["5h", "Wk"].map(label => a.windows.find(w => w.label === label));
     a.status = a.stale || pair.some(w => !w || (w.resetAt && w.resetAt <= now)) ? "不明" : "可用";
     if (a.status === "可用" && (pair[0].remainingPercent < P.estimates.heavy[0] + P.reserve ||
       pair[1].remainingPercent < P.estimates.heavy[1] + a.weeklyReserve)) a.status = "重活請換帳號";
-    return a;
-  });
-  const rank = (task, author) => recommend(accounts.filter(a => a.status !== "不明"), { now, knownNextReset, runningGpt, task, author });
+  }
+  const rank = (task, author) => recommend(accounts.filter(a => a.status !== "不明"), { now, runningGpt, task, author });
   const recommendations = { small: rank("small"), normal: rank("normal"), heavy: rank("heavy"),
     reviewByAuthor: Object.fromEntries(providers.map(p => [p, rank("review", p)])) };
   const doc = { generatedAt: now, maxAgeSeconds: P.maxAge, knownNextReset, runningGpt, gptLimit: P.gptLimit, reserve5h: P.reserve,
-    estimatedCost5hWeekly: P.estimates, accounts, recommendations };
+    estimatedCost5hWeekly: P.estimates, accounts, recommendations, upcoming_resets:plan.upcoming_resets,
+    reminders:plan.reminders, sourceStatus:plan.sourceStatus };
   const pick = recommendations.heavy[0];
-  const name = id => input[accounts.findIndex(a => a.accountId === id)].displayName;
+  const name = id => input[accounts.findIndex(a => a.accountId === id)]?.displayName || id;
+  const { alerts, view, reminded } = describePlan({ ...doc, notices:plan.notices }, previous, name, now, allowAlerts);
+  doc.reminded = reminded;
   const reset = accounts.filter(a => !a.stale).flatMap(a => {
     const labels = a.recentResets.filter(e => now - e.detectedAt < P.recent).map(e => e.label);
     return labels.length ? [name(a.accountId) + " " + [...new Set(labels)].join("/")] : [];
   });
+  const hold = runningGpt >= P.gptLimit ? "重活暫緩，GPT 已達並行上限" : "重活暫緩，請確認雙窗餘額與 GPT 件數";
   const hint = (reset.length ? "剛重置 " + reset.join("、") + " · " : "") +
-    (pick ? "重活先給 " + name(pick.accountId) + "，" + pick.reason : "重活暫緩，請確認雙窗餘額與 GPT 件數");
-  return { doc, hint, events: observed.flatMap(({events}, i) => events.map(e => ({ ...e, id: input[i].id }))) };
+    (pick ? "重活先給 " + name(pick.accountId) + "，" + pick.reason : hold);
+  return { doc, hint, alerts, view, events: observed.flatMap(({events}, i) => events.map(e => ({ ...e, id: input[i].id }))) };
 }
 
-export function publishQuota(path, input, now, runningGpt) {
+export function publishQuota(path, input, now, runningGpt, sources, allowAlerts) {
   let previous;
   try { previous = JSON.parse(readFileSync(path, "utf8")); }
   catch (e) { if (e.code !== "ENOENT") throw e; }
-  const result = buildQuota(input, previous, now, runningGpt);
+  const result = buildQuota(input, previous, now, runningGpt, sources, allowAlerts);
   writeFileAtomicSync(path, JSON.stringify(result.doc, null, 2));
   return result;
 }

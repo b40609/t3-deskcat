@@ -198,6 +198,7 @@ export interface AppSettings {
 
 export interface DashboardSnapshot {
   quotaHint?: string;
+  upcoming?: { summary: string; notices: {text:string;url:string|null}[]; errors:string; fixed:string[] };
   accounts: AccountQuota[];
   picks: SmartPick[];
   overallScore: number;
