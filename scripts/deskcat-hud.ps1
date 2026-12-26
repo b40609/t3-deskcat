@@ -171,13 +171,41 @@ function Test-PortOpen {
     }
 }
 
+$script:detachedHelperLoaded = $false
+$detachedHelperPath = Join-Path $PSScriptRoot "launch-hud-detached.ps1"
+if (Test-Path -LiteralPath $detachedHelperPath) {
+    try {
+        . $detachedHelperPath
+        $script:detachedHelperLoaded = $true
+    } catch {
+        $script:detachedHelperLoaded = $false
+    }
+}
+
 function Ensure-WebServer {
     if (Test-PortOpen) { return $true }
     $conhost = Join-Path $env:SystemRoot "System32\conhost.exe"
-    Start-Process -FilePath $conhost `
-        -ArgumentList "--headless node server/index.mjs" `
-        -WorkingDirectory $repoRoot `
-        -WindowStyle Hidden
+    $started = $false
+    if ($script:detachedHelperLoaded -and (Get-Command Invoke-ExplorerDesktopShellExecute -ErrorAction SilentlyContinue)) {
+        try {
+            Invoke-ExplorerDesktopShellExecute -FilePath $conhost -Arguments "--headless node server/index.mjs" -WorkingDirectory $repoRoot -Verb "open" -ShowCmd 0
+            $started = $true
+        } catch {
+            $started = $false
+        }
+    }
+    if (-not $started) {
+        # 僅在 HUD 自身已確認不在任何 Windows Job Object 內時才退回 Start-Process，
+        # 避免誤從終端／T3 Code Job 直接啟動 HUD 時把 :8765 一併拉進呼叫者 Job。
+        $selfJob = if ("DeskCatJobProbe" -as [type]) { [DeskCatJobProbe]::Check($PID) } else { "unknown" }
+        if ($selfJob -ne "no_job") {
+            return $false
+        }
+        Start-Process -FilePath $conhost `
+            -ArgumentList "--headless node server/index.mjs" `
+            -WorkingDirectory $repoRoot `
+            -WindowStyle Hidden
+    }
     for ($i = 0; $i -lt 30; $i++) {
         if (Test-PortOpen) { return $true }
         Start-Sleep -Milliseconds 200

@@ -31,15 +31,23 @@ function Test-PortOpen {
 }
 
 if (-not (Test-PortOpen)) {
-    $conhost = Join-Path $env:SystemRoot "System32\conhost.exe"
-    Start-Process -FilePath $conhost `
-        -ArgumentList "--headless node server/index.mjs" `
-        -WorkingDirectory $repoRoot `
-        -WindowStyle Hidden
-
-    for ($i = 0; $i -lt 25; $i++) {
-        if (Test-PortOpen) { break }
-        Start-Sleep -Milliseconds 200
+    $launchScript = Join-Path $PSScriptRoot "launch-hud-detached.ps1"
+    $startupShortcut = Join-Path ([Environment]::GetFolderPath("Startup")) "T3 DeskCat.lnk"
+    if ((Test-Path -LiteralPath $launchScript) -and (Test-Path -LiteralPath $startupShortcut -PathType Leaf)) {
+        & $launchScript -Port $port
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to launch detached T3 DeskCat via $launchScript (exit $LASTEXITCODE)"
+        }
+    } elseif (Test-Path -LiteralPath $launchScript) {
+        . $launchScript
+        $conhost = Join-Path $env:SystemRoot "System32\conhost.exe"
+        Invoke-ExplorerDesktopShellExecute -FilePath $conhost -Arguments "--headless node server/index.mjs" -WorkingDirectory $repoRoot -Verb "open" -ShowCmd 0
+        for ($i = 0; $i -lt 25; $i++) {
+            if (Test-PortOpen) { break }
+            Start-Sleep -Milliseconds 200
+        }
+    } else {
+        throw "Missing detached launcher script: $launchScript"
     }
 }
 
