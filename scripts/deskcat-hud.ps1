@@ -3,6 +3,7 @@
 # Zero unsigned binaries, zero Task Scheduler.
 param(
     [string]$RenderPreviewPng = "",
+    [string]$PreviewFixture = "",
     [switch]$SelfTestPanel,
     [switch]$SelfTestMultiMonitor
 )
@@ -681,7 +682,7 @@ function Save-PanelGeom([double]$X, [double]$Y, [double]$W, [double]$H) {
     } catch {}
 }
 
-[void](Ensure-WebServer)
+if (-not ($RenderPreviewPng -and $PreviewFixture)) { [void](Ensure-WebServer) }
 
 # ---- Build Floating HUD Window (SizeToContent = WidthAndHeight so vertical/horizontal & petSize scale seamlessly)
 [xml]$xaml = @"
@@ -1723,6 +1724,7 @@ function Update-HudView($data) {
     $petSize = if ($s.petSize -ge 48 -and $s.petSize -le 128) { [double]$s.petSize } else { 64.0 }
     $petTheme = if ($s.petTheme) { [string]$s.petTheme } else { "hud_gauge" }
 
+    $card.ToolTip = [string]$data.quotaHint
     # Custom image theme
     if ($petTheme -eq "custom") {
         $mood = [string]$data.mood
@@ -1757,6 +1759,16 @@ function Update-HudView($data) {
     $sleepTh = if ($s.sleepingThreshold) { [int]$s.sleepingThreshold } else { 20 }
     $showUsed = ($s.usageDisplay -eq "used")
 
+    if ($data.quotaHint) {
+        $hint = New-Object System.Windows.Controls.TextBlock
+        $hint.Text = [string]$data.quotaHint
+        $hint.FontSize = 11 * $scale
+        $hint.Foreground = $pal.Muted
+        $hint.TextWrapping = "Wrap"
+        $hint.MaxWidth = 190 * $scale
+        $hint.Margin = New-Object System.Windows.Thickness(0, 0, 5, 4)
+        [void]$rowsPanel.Children.Add($hint)
+    }
     $items = @($data.items)
     if ($items.Count -eq 0) {
         $msg = New-Object System.Windows.Controls.TextBlock
@@ -1855,7 +1867,9 @@ $window.Add_SourceInitialized({
 
 # Initial paint
 try {
-    $initData = Invoke-DeskCatApi "get_hud_data"
+    $initData = if ($RenderPreviewPng -and $PreviewFixture) {
+        Get-Content -LiteralPath $PreviewFixture -Raw -Encoding UTF8 | ConvertFrom-Json
+    } else { Invoke-DeskCatApi "get_hud_data" }
     if ($initData -and $initData.settings) { $script:pendingHotkey = [string]$initData.settings.hotkey }
     Update-HudView $initData
 } catch {

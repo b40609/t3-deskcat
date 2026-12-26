@@ -1397,6 +1397,9 @@ function renderDenseToolbar(visible: AccountQuota[]) {
 }
 
 function renderAccounts(snap: DashboardSnapshot) {
+  const hint = $("quota-hint");
+  hint.textContent = snap.quotaHint ?? "";
+  hint.classList.toggle("hidden", !snap.quotaHint);
   const visible = displayOrder(visibleAccounts(snap.accounts), snap);
   // Idle expired tokens already show per-row badges and the bottom expired group;
   // reserve the top red alert banner for real fetch / connection failures and name them.

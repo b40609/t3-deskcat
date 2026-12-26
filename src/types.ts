@@ -197,6 +197,7 @@ export interface AppSettings {
 }
 
 export interface DashboardSnapshot {
+  quotaHint?: string;
   accounts: AccountQuota[];
   picks: SmartPick[];
   overallScore: number;

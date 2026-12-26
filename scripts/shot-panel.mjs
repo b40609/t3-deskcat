@@ -120,6 +120,7 @@ const forecasts = {
   "c-low": { label: "5h", exhaustAt: now + 40 * 60, resetAt: now + 2 * h, ratePerHour: 18.0 },
 };
 const snapshot = {
+  quotaHint: "剛重置 ag-usable · 重活先給 ag-usable，平均分配",
   accounts, picks: [], overallScore: 64, mood: "working", tooltipText: "fixture",
   lastRefreshedAt: now, settings, offline: false, forecasts, usageToday: {}, usageSummary,
   agyProfileSignedIn: { "ag:local-heavy": false, "ag:local-light": false, "ag:local-empty": false },
@@ -329,6 +330,7 @@ let failed = false;
   await page.screenshot({ path: shot, fullPage: true });
   report.shots.push(shot);
   const rows = await rowChecks(page);
+  await page.locator("#quota-hint").filter({ hasText: snapshot.quotaHint }).waitFor({ timeout: 3000 });
   report.checks.desktopRows = rows;
   report.checks.desktopOrder = rows.map((r) => r.id);
   report.checks.desktopPageErrors = errors;

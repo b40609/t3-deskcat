@@ -63,6 +63,14 @@
 - **Windows 原生推播通知**：當帳號低於警戒值、額度歸零見底、或是倒數結束重置恢復時，發送原生桌面通知。
 - **開機自動啟動**：支援一鍵開啟 Windows 登入自動開機啟動。
 
+### Node 版派工前讀取額度
+
+Node 刷新後會原子更新 %APPDATA%\t3-deskcat\quota.json，原有 quota_v1.json 保留。只列未隱藏的有效帳號，依 accountId 對照。時間戳為 Unix 秒。派工前先檢查 generatedAt 和各帳號 readAt，超過 maxAgeSeconds（20 分鐘）就視為不明。已連結 agy 的閒置帳號每 15 分鐘補查，仍受停用、較長間隔、退避和連續失敗上限保護。未連結時依賴 T3 快取或本機觀測。
+
+讀 recommendations 的 small、normal、heavy 或 reviewByAuthor（以作者的 antigravity、codex、claude 為鍵）。清單已排序，空清單代表暫緩。estimatedCost5hWeekly 依序是 5 小時與每週消耗的初估百分點。重活優先用 24 小時內到期的週額度或人工預告，其次看短窗與餘裕。剛重置且餘裕相同者每 15 分鐘輪替。指揮台執行清單不完整、超過 15 分鐘或已有 2 件 GPT 時，排除 GPT。建議不會鎖定名額、派工或切換帳號。
+
+可手動編輯 knownNextReset，依廠商填含時區的 ISO 8601 時間，例如 `{"codex":"2026-12-27T08:00:00+08:00"}`。之後會保留並轉成 UTC，過期自動忽略，填 `{}` 清空。預告只影響排序。recentResets 保留 24 小時，from 到 to 是兩次觀測間的可能區間，detectedAt 是發現時間。原期限前剩餘增加至少 15 點，或增加至少 5 點且回到 99% 以上，會觸發提示。另辨識超過 5 分鐘的期限變化，排除短窗自然滾動及 Codex 單純延後。面板與 HUD 顯示一小時。
+
 ---
 
 ## ❓ 常見問題
