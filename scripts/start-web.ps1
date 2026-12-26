@@ -1,3 +1,6 @@
+# Foreground dev/debug entrypoint only.
+# To start or restart the resident DeskCat HUD + :8765 detached from terminal/T3 Code Job Objects,
+# always run scripts/launch-hud-detached.ps1 (or `npm run hud`) instead.
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot

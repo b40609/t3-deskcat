@@ -1,5 +1,15 @@
 # AGENTS.md — t3-deskcat
 
+## 重開桌寵（鐵律：只用固定腳本）
+
+- **啟動或重開桌寵（HUD 與 `:8765`）一律只用 `scripts/launch-hud-detached.ps1`**（或等效的 `npm run hud`）：
+  ```powershell
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/launch-hud-detached.ps1
+  ```
+- **原因**：在 T3 Code 終端或任何受 Windows Job Object 控管的終端內直接執行 `Start-Process`、`conhost.exe --headless ...` 或 `powershell.exe -File scripts/deskcat-hud.ps1`，會讓 HUD 與 `:8765` 繼承呼叫者的 Job Object，導致 T3 Code 更新或關閉時桌寵一起被終止。
+- **行為**：`scripts/launch-hud-detached.ps1` 一律經由現有桌面 `explorer.exe`（`SWC_DESKTOP` `ShellExecute`）開啟 `Startup\T3 DeskCat.lnk`；桌寵已經在跑時不會重複啟動；開完後會自動驗證 HUD 與 `:8765` 不在呼叫者的 Job 裡，若驗證失敗會明確說明原因並回傳非 0。
+- **禁止**：不要直接跑 `Start-Process` 啟動 `deskcat-hud.ps1` 或 `node server/index.mjs` 來當常駐桌寵；也不要靠修改開機捷徑或建立 Windows 排程工作繞過。
+
 ## 本機建置與更新安裝檔（鐵律）
 
 1. **禁止直接用 `cargo build --release` 編譯並複製執行檔**
@@ -26,6 +36,6 @@
    - 凡改動前端（`src/`、`*.html`）或 Web 版服務（`server/`），宣布完成前一律主動完成以下全套收尾：
      1. 執行 `npm run build` 更新 `dist/`，跑完 `npm test`（若有改 `src-tauri/` 同步跑 `cargo test --manifest-path src-tauri/Cargo.toml --lib`）與第 3 條實際設定截圖檢查（`npm run shot`）。
         指揮台額度或待決處置有變更時，接著跑 `npm run shot:cockpit` 核對拒絕紀錄與慢載入互動，再在有 Tailscale 的發版機跑 `npm run journey:disposition`，用獨立資料驗證手機配對、寫入、回執與桌機同步。
-     2. 立即讓**電腦端與手機端**生效：若本機正在執行 `node server/index.mjs` 且 `scripts/deskcat-hud.ps1` 保活中，停止舊 `node` 進程讓 HUD 的 `Ensure-WebServer` 自動拉起獨立新進程（維持不中斷 HUD、不啟動無簽章 exe）。
+     2. 立即讓**電腦端與手機端**生效：若本機正在執行 `node server/index.mjs` 且 `scripts/deskcat-hud.ps1` 保活中（且 HUD 不在呼叫者 Job 內），停止舊 `node` 進程讓 HUD 的 `Ensure-WebServer` 自動拉起獨立新進程（維持不中斷 HUD、不啟動無簽章 exe）；若 HUD 未在跑或需要重開 HUD，一律改用 `scripts/launch-hud-detached.ps1`（`npm run hud`），嚴禁在終端直接 `Start-Process`。
      3. 實測電腦端（`http://127.0.0.1:8765/panel.html`）與手機端（Tailscale `http://<tailscale-ip>:8765/panel.html`）實際伺服的 `panel-*.js` 與最新 `dist/panel.html` 一致，且 `POST /api/invoke/get_snapshot` 已有新 `buildId`（讓開著的電腦／手機頁自動熱重載）。
      4. 確認 repo git 身分後直接 `git commit` 並 `git push` 至 GitHub，完工回報附上 commit SHA、測試輸出、截圖路徑與電腦／手機雙端實測結果。

@@ -287,6 +287,17 @@ test("啟動：沒有任何一行會啟動 t3-deskcat.exe，部署腳本不啟�
   }
 });
 
+test("啟動：固定獨立啟動腳本接線完整，npm run hud 與 open-web-app 不直接 Start-Process 啟動常駐桌寵", () => {
+  assert.match(pkg.scripts.hud, /scripts\/launch-hud-detached\.ps1/, "package.json 的 hud 必須指向 scripts/launch-hud-detached.ps1");
+  assert.doesNotMatch(pkg.scripts.hud, /deskcat-hud\.ps1/, "package.json 的 hud 不可以直接啟動 deskcat-hud.ps1");
+  assert.ok(agents.includes("scripts/launch-hud-detached.ps1"), "AGENTS.md 必須明寫固定啟動腳本 scripts/launch-hud-detached.ps1");
+  assert.ok(existsSync(join(ROOT, "scripts/lib/detached-launch.ps1")), "必須存在無頂層 param() 的共用 helper scripts/lib/detached-launch.ps1");
+  const openWebApp = codeLines(read("scripts/open-web-app.ps1")).join("\n");
+  assert.match(openWebApp, /launch-hud-detached\.ps1/, "open-web-app.ps1 應改由 launch-hud-detached.ps1 獨立啟動");
+  assert.match(openWebApp, /lib\\detached-launch\.ps1/, "open-web-app.ps1 無開機捷徑分支應 dot-source lib\\detached-launch.ps1");
+  assert.doesNotMatch(openWebApp, /Start-Process[^\r\n]*conhost/i, "open-web-app.ps1 不應直接 Start-Process conhost 啟動 server");
+});
+
 // ---------------------------------------------------------------- 文件與腳本對得上（AGENTS.md 第 3、4 條）
 
 const agents = read("AGENTS.md");

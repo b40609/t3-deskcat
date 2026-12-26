@@ -17,7 +17,7 @@
     "test": "node --test \"server/**/*.test.mjs\"",
     "web": "node server/index.mjs",
     "web:build": "npm run build && node server/index.mjs",
-    "hud": "conhost.exe --headless powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File scripts/deskcat-hud.ps1",
+    "hud": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/launch-hud-detached.ps1",
     "perf:gate": "node scripts/perf-gate.mjs"
   },
   "dependencies": {
