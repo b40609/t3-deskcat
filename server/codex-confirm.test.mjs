@@ -48,7 +48,8 @@ test("newer local record, network failure and incomplete API cannot clear credit
   assert.equal(failed.dispatchBlock,reason);
   waiting(failed);
   waiting(c.reconcile(sample(now+3,100),null,now+3,false));
-  waiting(c.reconcile(sample(now-1,100),null,now+4,true));
+  waiting(c.reconcile(sample(now-300,100),null,now+4,true));
+  waiting(c.reconcile(sample(now+60,100),null,now+4,true));
   const ready=c.reconcile(sample(now+5,100),null,now+5,true);
   assert.equal(view(ready).doc.recommendations.heavy.length,1);
 });
@@ -69,20 +70,19 @@ test("API must explicitly allow both windows and not report another blocker",()=
   assert.equal(providers.codexApiAllowed({rate_limit,rateLimitReachedType:"workspace_owner_credits_depleted"}),false);
 });
 
-test("restart preserves hold and pre-reset success cannot release it",()=>{
+test("restart keeps a denial pending until a newer official decision",()=>{
   const first=cache();
-  first.reconcile(sample(now-90,0,reason),null,now-90);
-  assert.equal(first.reconcile(sample(now-20,99),null,now-20,true).dispatchBlock,reason);
+  first.reconcile(sample(now-90,0,reason),null,now-90,false);
   const c=cache();
   c.last_good=JSON.parse(JSON.stringify(first.last_good));
-  assert(c.codexHeld(id));
+  waiting(c.skipped(id,sample(now),now-30));
   waiting(c.skipped(id,sample(now),now+1));
-  waiting(c.reconcile(sample(now+2,0),null,now+2,true));
+  assert.equal(view(c.reconcile(sample(now+2,0),null,now+2,false)).doc.accounts[0].status,"目前不能派");
   const partial=sample(now+3,80);
   partial.primaryWindows.pop();
   waiting(c.reconcile(partial,null,now+3,true));
   assert.equal(c.reconcile(sample(now+4,80),null,now+4,true).dispatchBlock,null);
-  assert(!c.codexHeld(id));
+  assert.equal(view(c.skipped(id,sample(now),now+5)).doc.accounts[0].status,"可用");
 });
 
 test("offline contract preserves credit reason even with no cached windows returned",()=>{
@@ -91,6 +91,67 @@ test("offline contract preserves credit reason even with no cached windows retur
   const offline={...denied,status:"error",dispatchBlock:null,primaryWindows:[],updatedAt:now};
   const q=buildQuota([offline],prev,now,0);
   assert.equal(q.doc.accounts[0].blockReason,reason);
+  assert.equal(q.doc.accounts[0].status,"等確認");
   assert.match(q.view.blocked[0],/工作區點數用完/);
   assert.equal(q.doc.recommendations.heavy.length,0);
+});
+
+test("early weekly refill restores dispatch and emits exactly one #29 event",()=>{
+  const c=cache();
+  const before=sample(now-600,100);
+  before.primaryWindows[1]={label:"Wk",remainingPercent:0,resetAt:now+5*86400};
+  const prev=buildQuota([c.reconcile(before,null,now-600,false)],null,now-600,0);
+  const after=sample(now,100);
+  after.primaryWindows[1]={...before.primaryWindows[1],remainingPercent:100};
+  const restored=c.reconcile(after,null,now,true);
+  const q=buildQuota([restored],prev.doc,now,0);
+  assert.equal(q.doc.accounts[0].status,"可用");
+  assert.equal(q.doc.recommendations.heavy[0].accountId,id);
+  assert.deepEqual(q.events.map(e=>e.label),["Wk"]);
+  assert.equal(buildQuota([restored],q.doc,now+1,0).events.length,0);
+});
+
+test("credit top-up before 5h deadline unlocks immediately, newer denial wins",()=>{
+  const c=cache();
+  c.reconcile(sample(now-1800,25,reason),null,now-1800,false);
+  assert.equal(view(c.reconcile(sample(now,25),null,now,true)).doc.recommendations.heavy.length,1);
+  const denied=c.reconcile(sample(now+1,25,reason),null,now+1,false);
+  assert.equal(view(denied).doc.accounts[0].status,"目前不能派");
+  assert.equal(c.reconcile(sample(now+2,25,"支出已達上限"),null,now+2,false).dispatchBlock,"支出已達上限");
+});
+
+test("offline across reset: no automatic refill, same status on headline, alert and contract",()=>{
+  const c=cache();
+  c.reconcile(sample(now-90,0,reason),null,now-90,false);
+  const offline=c.reconcile({...sample(now+1),status:"error",primaryWindows:[]},null,now+1);
+  waiting(offline);
+  const q=buildQuota([offline],{knownNextReset:{codex:new Date((now+3600)*1000).toISOString()}},now+1,0);
+  assert.match(q.view.summary,/等確認/);
+  assert.match(q.alerts[0][1],/等確認/);
+  assert.equal(q.doc.upcoming_resets[0].action,"等確認");
+});
+
+test("positive local readings and restored cache never authorize work",()=>{
+  const c=cache();
+  const local=c.reconcile(sample(now-30,85),null,now-30);
+  assert.equal(view(local).doc.accounts[0].status,"等確認");
+  assert.equal(view(local).doc.recommendations.heavy.length,0);
+  const ok=c.reconcile(sample(now,85),null,now,true);
+  assert.equal(view(ok).doc.accounts[0].status,"可用");
+  const restarted=cache();
+  restarted.last_good=structuredClone(c.last_good);
+  assert.equal(view(restarted.skipped(id,ok,now+1)).doc.accounts[0].status,"等確認");
+  const offline=c.reconcile({...ok,status:"error",primaryWindows:[]},null,now+2);
+  assert.equal(view(offline).doc.accounts[0].status,"等確認");
+  assert.equal(view(offline).doc.recommendations.heavy.length,0);
+});
+
+test("without any future window the fallback headline still reports the official status",()=>{
+  const c=cache(), a=sample(now-60,0,reason);
+  a.primaryWindows[1].remainingPercent=0;
+  const denied=c.reconcile(a,null,now-60,false);
+  const q=buildQuota([denied],null,now-60,0);
+  assert.match(q.view.summary || q.hint,/目前不能派/);
+  const pending=view(c.skipped(id,a,now+1));
+  assert.match(pending.view.summary || pending.hint,/等確認/);
 });

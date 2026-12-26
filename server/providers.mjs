@@ -566,7 +566,7 @@ export function parseCodexWindow(block, fallbackLabel, now, isLocal = false) {
   if (!block || typeof block !== "object") return null;
   const used = Number(block.used_percent);
   if (!Number.isFinite(used)) return null;
-  let remaining = Math.max(0, Math.min(100, Math.round(100 - used)));
+  const remaining = Math.max(0, Math.min(100, Math.round(100 - used)));
 
   let label = fallbackLabel;
   if (isLocal) {
@@ -599,10 +599,6 @@ export function parseCodexWindow(block, fallbackLabel, now, isLocal = false) {
     resetAt = now + Math.floor(block.reset_after_seconds);
   }
 
-  if (isLocal && remaining > 0 && resetAt != null && resetAt <= now) {
-    remaining = 100;
-    resetAt = null;
-  }
   return { id: codexWindowId(label), label, remainingPercent: remaining, resetAt };
 }
 

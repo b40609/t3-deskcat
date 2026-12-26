@@ -279,7 +279,7 @@ test("屬性（59b8c45＋生命週期）：429、連線失敗、閒置保留上�
       let now = NOW;
       let good = okQuota("a", provider, now, first);
       let revoked = false;
-      assert.deepEqual(cache.reconcile(good, null, now), good);
+      assert.deepEqual(cache.reconcile(good, null, now), provider === "codex" ? {...good,awaitingConfirmation:true} : good);
       let rateStrikes = 0;
       for (const ev of events) {
         now += ev.dt;
@@ -287,7 +287,7 @@ test("屬性（59b8c45＋生命週期）：429、連線失敗、閒置保留上�
           good = okQuota("a", provider, now, ev.windows);
           revoked = false;
           const view = cache.reconcile(good, null, now);
-          assert.deepEqual(view, good);
+          assert.deepEqual(view, provider === "codex" ? {...good,awaitingConfirmation:true} : good);
           assert.equal(cache.backoffRemaining("a", now), null, "成功之後不該還在退避");
           assert.equal(cache.mayFetch("a", now + 1, 1, false), true);
           rateStrikes = 0;
@@ -367,7 +367,7 @@ test("屬性（e15919b）：只是因為節流跳過這一輪時，上次是正�
   );
 });
 
-test("屬性：過期快取可提早探測；Codex 任一窗耗盡就保留原值等待 API，其餘照常滾動", () => {
+test("屬性：過期快取可提早探測；Codex 保留原值等待 API，其餘照常滾動", () => {
   const win = fc.record({ label: fc.constantFrom("5h", "Wk"), remainingPercent: fc.integer({ min: 0, max: 100 }), resetAt: fc.oneof(fc.constant(null), fc.integer({ min: NOW + 1, max: NOW + 2 * DAY })) });
   fc.assert(
     fc.property(fc.uniqueArray(win, { selector: (w) => w.label, minLength: 1, maxLength: 2 }), fc.integer({ min: 0, max: 3 * DAY }), fc.constantFrom("claude", "codex"), (windows, later, provider) => {
@@ -377,8 +377,7 @@ test("屬性：過期快取可提早探測；Codex 任一窗耗盡就保留原�
       const now = NOW + later;
       const view = cache.skipped("a", good, now);
       good.primaryWindows.forEach((w, i) => {
-        const held = provider === "codex" && windows.some(x => x.remainingPercent === 0);
-        const passed = !held && w.resetAt != null && w.resetAt <= now;
+        const passed = provider !== "codex" && w.resetAt != null && w.resetAt <= now;
         assert.deepEqual(view.primaryWindows[i], passed ? { ...w, remainingPercent: 100, resetAt: null } : w);
       });
       const expectPassed = good.primaryWindows.some((w) => w.remainingPercent < 100 && w.resetAt != null && w.resetAt <= now);

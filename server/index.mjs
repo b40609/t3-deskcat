@@ -815,7 +815,11 @@ async function updateSmartQuota(accounts, byId, now, notify = false) {
     const allow = notify && state.settings.notifyOnReset !== false && !inQuietHours(state.settings);
     const { doc, hint, events, alerts, view } = publishQuota(join(CONFIG_DIR, "quota.json"), input, now, running,
       resetSources.view(now), allow);
-    state.dispatchBlocked = new Set(input.filter((_,i) => doc.accounts[i].blockReason).map(a => a.id));
+    state.dispatchBlocked = new Map();
+    input.forEach((a,i) => {
+      const row = doc.accounts[i];
+      if (row.blockReason) state.dispatchBlocked.set(a.id, row.status);
+    });
     state.quotaHint = hint;
     state.upcoming = view;
     return { events, alerts };
@@ -911,7 +915,10 @@ function evaluateNotifications(accounts, now = nowSec(), { events = [], alerts =
         if (nameById.has(accId) && !isHidden(s, accId)) {
           const name = nameById.get(accId);
           const lbl = label === "Wk" ? "每週" : label === "5h" ? "5 小時" : label;
-          pendingAlerts.push([`✨ ${name} 的 ${lbl} 額度已重設`, `${name} 的 ${lbl} 限制已重設，可以繼續使用`]);
+          const blocked = state.dispatchBlocked?.get(accId);
+          pendingAlerts.push(blocked
+            ? [`${name} 的 ${lbl} 額度到期`, `${name} · ${blocked}`]
+            : [`✨ ${name} 的 ${lbl} 額度已重設`, `${name} 的 ${lbl} 限制已重設，可以繼續使用`]);
         }
       }
     }
@@ -1106,7 +1113,7 @@ function buildSnapshot(accounts, now) {
   const offline = visible.length > 0 && visible.every((a) => a.status !== "ok" && a.status !== "idle");
 
   return {
-    accounts,
+    accounts: accounts.map(a => ({ ...a, dispatchStatus: state.dispatchBlocked?.get(a.id) })),
     picks,
     overallScore,
     mood,
@@ -1241,14 +1248,10 @@ async function _doRefresh(reason) {
         continue;
       }
     } else if (acc.provider === "codex") {
-      const localQ = !state.cache.codexHeld(acc.id) &&
-        readLocalCodexQuota(acc.id, acc.name, acc.configDir, state.cache.lastGoodUpdatedAt(acc.id), now);
-      if (localQ) {
-        const view = state.cache.reconcile(localQ, null, now);
-        if (!view.awaitingConfirmation) {
-          results.set(acc.id, view);
-          continue;
-        }
+      // Local logs are display-only on cold start. They never skip an official probe.
+      if (!state.cache.last_good[acc.id] && !state.cache.isKnownExpired(acc.id)) {
+        const localQ = readLocalCodexQuota(acc.id, acc.name, acc.configDir, 0, now);
+        if (localQ) state.cache.reconcile(localQ, null, now);
       }
     } else if (acc.provider === "antigravity") {
       const t3 = acc.kind === "antigravity" ? (await fetchAntigravityQuota(acc)).quota : null;

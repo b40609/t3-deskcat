@@ -325,6 +325,44 @@ const report = { warroomMode, settingsSource: existsSync(settingsPath) ? setting
   usageDisplay: settings.usageDisplay, panelOpacity: settings.panelOpacity }, overrides, shots: [], checks: {} };
 let failed = false;
 
+if (args.includes("--codex-confirm")) {
+  const { QuotaCache } = await import("../server/quota-cache.mjs");
+  const { buildQuota } = await import("../server/quota-smart.mjs");
+  const cache = new QuotaCache({path:"",write(){}});
+  const before = {...snapshot};
+  const denied = acc("codex:a","codex","Codex A","ok",[win("5h",0,-10),win("Wk",84,6*h)],
+    { displayName:"Codex A",dispatchBlock:"工作區點數用完", updatedAt:now-300 });
+  cache.reconcile(denied,null,now-300,false);
+  const pending = cache.reconcile({...denied,status:"error",error:"HTTP 502",primaryWindows:[]},null,now-5);
+  const ready = cache.reconcile(acc("codex:a","codex","Codex A","ok",[win("5h",96,5*h),win("Wk",84,6*h)],
+    { displayName:"Codex A",updatedAt:now }),null,now,true);
+  for (const [stage,row] of [["waiting",pending],["ready",ready]]) {
+    const {doc,view,hint} = buildQuota([row],null,now,0);
+    const dispatchStatus=doc.accounts[0].blockReason ? doc.accounts[0].status : undefined;
+    Object.assign(snapshot,{accounts:[{...row,dispatchStatus}],upcoming:view,quotaHint:hint});
+    for (const [engine,options,device] of [[chromium,{viewport:{width:400,height:760},deviceScaleFactor:2},"desktop"],
+      [webkit,devices["iPhone 15"],"phone"]]) {
+      const {browser,page,errors}=await open(engine,options,device==="desktop"?"/panel.html?host=desktop":"/panel.html");
+      const card=page.locator('[data-acc-id="codex:a"]').first();
+      const text=await card.innerText();
+      const headline=await page.locator("#quota-hint").innerText();
+      const expected=stage==="waiting"?0:96;
+      const percent=settings.usageDisplay==="used"?100-expected:expected;
+      const ok=!text.includes("即將重設") && text.replace(/\s/g,"").match(/\d+%/g)?.includes(percent+"%") &&
+        text.includes("等確認")===(stage==="waiting") && headline.includes("等確認")===(stage==="waiting") &&
+        doc.recommendations.heavy.length===(stage==="waiting"?0:1) && !errors.length;
+      const key="codex-"+stage+"-"+device;
+      report.checks[key]={text,headline,ok};
+      if (!ok) { failed=true; console.error(key,report.checks[key]); }
+      const path=join(outDir,key+".png");
+      await page.screenshot({path});
+      report.shots.push(path);
+      await browser.close();
+    }
+  }
+  Object.assign(snapshot,before);
+}
+
 // Optional isolated, anonymized quota replay. Restore the standard fixture before layout checks.
 if (args.includes("--reset-fixture")) {
   const replay = JSON.parse(readFileSync(args[args.indexOf("--reset-fixture")+1],"utf8"));

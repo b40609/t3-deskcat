@@ -78,7 +78,7 @@ export function describePlan(doc, previous, name, now, allowAlerts) {
     if (Number.isFinite(last)) sent[key] = last;
     const eligible = task => doc.recommendations[task].find(c=>c.accountId===r.accountId);
     const heavy=eligible("heavy");
-    const advice = a.blockReason ? "目前不能派" : a.stale ? "先更新額度再派工" : r.window.startsWith("3P") || r.window.startsWith("Argon") ?
+    const advice = a.blockReason ? a.status : a.stale ? "先更新額度再派工" : r.window.startsWith("3P") || r.window.startsWith("Argon") ?
       "先確認該模型雙窗" : heavy?.extra ? "這個帳號可以加派 1 件" :
       heavy && (!r.window.startsWith("Wk ") || r.remainingPercent>=a.weeklyReserve+doc.estimatedCost5hWeekly.heavy[1]) ?
       "現在可派重活"+(a.provider==="claude"?" "+(r.window.startsWith("Wk ")?r.window.slice(3):heavy.model):"") :

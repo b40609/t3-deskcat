@@ -11,6 +11,7 @@ export interface QuotaWindow {
 }
 
 export interface AccountQuota {
+  dispatchStatus?: string;
   id: string;
   provider: ProviderKind;
   name: string;

@@ -79,9 +79,11 @@ function observe(a, previous, now) {
     const retain = ["error","stale","cooldown"].includes(a.status) &&
       ["工作區點數用完","支出已達上限","用量已達上限"].includes(old?.blockReason);
     const denied = a.dispatchBlock || (retain && old.blockReason);
-    if (denied || empty.length || row.activeGpt >= P.gptAccountLimit) {
-      row.awaitingConfirmation = a.awaitingConfirmation === true || (retain && old.awaitingConfirmation === true);
+    const pending = a.awaitingConfirmation === true || stale;
+    if (pending || denied || empty.length || row.activeGpt >= P.gptAccountLimit) {
+      row.awaitingConfirmation = pending;
       row.blockReason = denied || (empty.length ? empty.map(w=>w.label).join("/") + " 額度用完"
+        : pending ? "尚無有效的官方回應"
         : "執行中 " + row.activeGpt + " 件，上限 " + P.gptAccountLimit + " 件");
       row.resumeAt = null;
     }
@@ -165,7 +167,9 @@ export function buildQuota(input, previous, now, runningGpt, sources, allowAlert
     const labels = a.recentResets.filter(e => now - e.detectedAt < P.recent).map(e => e.label);
     return labels.length ? [name(a.accountId) + " " + [...new Set(labels)].join("/")] : [];
   });
-  const hold = runningGpt >= P.gptLimit ? "重活暫緩，GPT 已達並行上限" : "重活暫緩，請確認雙窗餘額與 GPT 件數";
+  const blocked = accounts.find(a => a.blockReason);
+  const hold = blocked ? name(blocked.accountId) + " " + blocked.status
+    : runningGpt >= P.gptLimit ? "重活暫緩，GPT 已達並行上限" : "重活暫緩，請確認雙窗餘額與 GPT 件數";
   const hint = (reset.length ? "剛重置 " + reset.join("、") + " · " : "") +
     (pick ? "重活先給 " + name(pick.accountId) + "，" + pick.reason : hold);
   return { doc, hint, alerts, view, events: observed.flatMap(({events}, i) => events.map(e => ({ ...e, id: input[i].id }))) };
