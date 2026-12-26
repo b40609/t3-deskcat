@@ -367,7 +367,7 @@ function toSmartPick(settings, entry, forecasts, now) {
 }
 
 function rankableAccounts(accounts, settings) {
-  return prepareRankableAccounts(accounts, settings);
+  return prepareRankableAccounts(accounts.filter(a => !state.dispatchBlocked?.has(a.id)), settings);
 }
 
 function detectActiveAccountId(discovered, now) {
@@ -776,16 +776,21 @@ function sendDesktopNotification(title, body) {
     "if (Test-Path $ico) { $ni.Icon = New-Object System.Drawing.Icon($ico) } else { $ni.Icon = [System.Drawing.SystemIcons]::Information }",
     "$ni.Visible = $true",
     `$ni.ShowBalloonTip(5000, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(title).toString("base64")}')), [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(body).toString("base64")}')), [System.Windows.Forms.ToolTipIcon]::Info)`,
-    "Start-Sleep -Seconds 6",
-    "$ni.Visible = $false; $ni.Dispose()",
+    "$timer = New-Object System.Windows.Forms.Timer",
+    "$timer.Interval = 30000",
+    "$timer.add_Tick({ [System.Windows.Forms.Application]::ExitThread() })",
+    "$ni.add_BalloonTipClosed({ [System.Windows.Forms.Application]::ExitThread() })",
+    "$timer.Start()",
+    "try { [System.Windows.Forms.Application]::Run() } finally { $timer.Dispose(); $ni.Dispose() }",
   ].join("; ");
   try {
-    const conhost = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "conhost.exe");
-    const child = spawn(conhost, ["--headless", "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], {
-      detached: true,
+    const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const child = spawn(powershell, ["-NoProfile", "-NonInteractive", "-STA", "-Command", ps], {
       stdio: "ignore",
       windowsHide: true,
     });
+    child.once("error", err => logLine("notification launch error: " + err.code));
+    child.once("exit", code => { if (code !== 0) logLine("notification exit: " + code); });
     child.unref();
   } catch (err) {
     logLine(`notification error: ${err.message}`);
@@ -798,16 +803,19 @@ async function updateSmartQuota(accounts, byId, now, notify = false) {
   state.quotaHint = "";
   state.upcoming = null;
   try {
-    const running = gptCount(await getWarRoom(), now);
+    const room = await getWarRoom();
+    const running = gptCount(room, now);
     const input = accounts.filter(a => !isHidden(state.settings, a.id)).map(a => ({
       ...a, displayName: displayName(state.settings, a),
+      activeGpt: a.provider === "codex" ? gptCount(room, now, byId.get(a.id)?.t3InstanceId) : null,
       identity: [byId.get(a.id)?.canonicalId, state.credStamps.get(a.id), state.agyProfileSignedIn[a.id]],
       status: (agyRefresher.lastAttemptAt.get(a.id) > a.updatedAt && agyRefresher.backoffStatus.has(a.id))
         ? "error" : a.status,
     }));
     const allow = notify && state.settings.notifyOnReset !== false && !inQuietHours(state.settings);
-    const { hint, events, alerts, view } = publishQuota(join(CONFIG_DIR, "quota.json"), input, now, running,
+    const { doc, hint, events, alerts, view } = publishQuota(join(CONFIG_DIR, "quota.json"), input, now, running,
       resetSources.view(now), allow);
+    state.dispatchBlocked = new Set(input.filter((_,i) => doc.accounts[i].blockReason).map(a => a.id));
     state.quotaHint = hint;
     state.upcoming = view;
     return { events, alerts };

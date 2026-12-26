@@ -519,6 +519,15 @@ export function readT3CacheUpdatedAt(cachePath, now = nowSec()) {
 // Codex / ChatGPT
 // ============================================================================
 
+// A zero credit balance alone also occurs on usable subscription accounts.
+export function codexBlock(limits) {
+  const reason = limits?.rateLimitReachedType ?? limits?.rate_limit_reached_type;
+  if (reason === "workspace_owner_credits_depleted") return "工作區點數用完";
+  if (limits?.spendControlReached || limits?.spend_control_reached) return "支出已達上限";
+  if (reason || limits?.limit_reached || limits?.limitReached || limits?.allowed === false) return "用量已達上限";
+  return null;
+}
+
 function formatCodexPlan(raw) {
   switch (String(raw ?? "").trim().toLowerCase()) {
     case "free": return "Free";
@@ -693,6 +702,7 @@ export function readLocalCodexQuota(id, name, codexHome, minTimestamp, now, auth
       const q = {
         id,
         provider: "codex",
+        dispatchBlock: codexBlock(rl),
         name,
         plan,
         effectiveRemaining: Math.min(...windows.map((w) => w.remainingPercent)),
@@ -777,6 +787,7 @@ export async function fetchCodexQuota(acc) {
     quota: {
       id: acc.id,
       provider: "codex",
+      dispatchBlock: codexBlock(body) ?? codexBlock(rl),
       name: acc.name,
       plan,
       effectiveRemaining: effective,

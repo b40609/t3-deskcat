@@ -78,7 +78,7 @@ export function describePlan(doc, previous, name, now, allowAlerts) {
     if (Number.isFinite(last)) sent[key] = last;
     const eligible = task => doc.recommendations[task].find(c=>c.accountId===r.accountId);
     const heavy=eligible("heavy");
-    const advice = a.stale ? "先更新額度再派工" : r.window.startsWith("3P") || r.window.startsWith("Argon") ?
+    const advice = a.blockReason ? "目前不能派" : a.stale ? "先更新額度再派工" : r.window.startsWith("3P") || r.window.startsWith("Argon") ?
       "先確認該模型雙窗" : heavy?.extra ? "這個帳號可以加派 1 件" :
       heavy && (!r.window.startsWith("Wk ") || r.remainingPercent>=a.weeklyReserve+doc.estimatedCost5hWeekly.heavy[1]) ?
       "現在可派重活"+(a.provider==="claude"?" "+(r.window.startsWith("Wk ")?r.window.slice(3):heavy.model):"") :
@@ -114,5 +114,10 @@ export function describePlan(doc, previous, name, now, allowAlerts) {
   });
   const errors = Object.entries(sourceStatus).filter(([,s])=>s!=="ok").map(([p,s])=>labels[p]+" 預告"+s).join(" · ");
   const fixed = rows.filter(r=>r.kind==="scheduled").map(r=>when(r.at)+" · "+describe(r)+" · 倒數 "+left(Math.ceil((r.at-now)/60)));
-  return { alerts, reminded:sent, view:{summary,notices:noticesView,errors,fixed} };
+  const blocked = doc.accounts.filter(a=>a.blockReason).map(a=>{
+    const resets = a.windows.filter(w=>w.remainingPercent===0 && w.resetAt>now && ["5h","Wk"].includes(w.label))
+      .map(w=>w.label+" "+when(w.resetAt)+" 重置");
+    return [name(a.accountId)+" 目前不能派",a.blockReason,...resets,"恢復時間不知道"].join(" · ");
+  });
+  return { alerts, reminded:sent, view:{summary,notices:noticesView,errors,fixed,blocked} };
 }

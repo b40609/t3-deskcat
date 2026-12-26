@@ -1409,6 +1409,12 @@ function renderAccounts(snap: DashboardSnapshot) {
     if (text) hint.append(row);
   }
   if (plan) {
+    for (const message of plan.blocked ?? []) {
+      const warning = document.createElement("p");
+      warning.style.margin = "4px 0";
+      warning.textContent = message;
+      hint.append(warning);
+    }
     const details = document.createElement("details");
     details.open = expanded;
     const summary = document.createElement("summary");
