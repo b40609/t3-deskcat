@@ -336,10 +336,13 @@ if (args.includes("--reset-fixture")) {
   ]) {
     const {browser,page,errors} = await open(engine,options,path);
     const card = page.locator("#quota-hint");
+    await card.locator("summary").click();
     await card.locator("a").first().waitFor({timeout:5000});
     if (!((await card.innerText()).includes(replay.view.notices[0].text)) || errors.length ||
         await page.evaluate(()=>document.documentElement.scrollWidth > document.documentElement.clientWidth))
       throw Error("reset announcement missing or overflowed");
+    await card.locator("summary").click();
+    if (await card.locator(":scope > div").count() > 2) throw Error("headline overflow");
     const shot = join(outDir,file);
     await page.screenshot({path:shot});
     report.shots.push(shot);

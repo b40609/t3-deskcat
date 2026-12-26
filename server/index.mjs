@@ -775,7 +775,7 @@ function sendDesktopNotification(title, body) {
     `$ico = '${esc(join(REPO_ROOT, "src-tauri", "icons", "icon.ico"))}'`,
     "if (Test-Path $ico) { $ni.Icon = New-Object System.Drawing.Icon($ico) } else { $ni.Icon = [System.Drawing.SystemIcons]::Information }",
     "$ni.Visible = $true",
-    `$ni.ShowBalloonTip(5000, '${esc(title)}', '${esc(body)}', [System.Windows.Forms.ToolTipIcon]::Info)`,
+    `$ni.ShowBalloonTip(5000, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(title).toString("base64")}')), [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(body).toString("base64")}')), [System.Windows.Forms.ToolTipIcon]::Info)`,
     "Start-Sleep -Seconds 6",
     "$ni.Visible = $false; $ni.Dispose()",
   ].join("; ");
@@ -1380,9 +1380,10 @@ async function _doRefresh(reason) {
   state.activeAccountId = detectActiveAccountId(liveDiscovered, doneTs);
   if (reason === "scheduled" || reason === "startup") {
     const providers = new Set(accounts.filter(a=>!isHidden(state.settings,a.id)).map(a=>a.provider));
-    void resetSources.refresh(providers, doneTs).catch(()=>logLine("reset source cache unavailable"));
+    await resetSources.refresh(providers, doneTs).catch(()=>logLine("reset source cache unavailable"));
   }
-  evaluateNotifications(accounts, doneTs, await updateSmartQuota(accounts, discoveredById, doneTs, true));
+  const checkedAt = nowSec();
+  evaluateNotifications(accounts, checkedAt, await updateSmartQuota(accounts, discoveredById, checkedAt, true));
 
   state.snapshot = buildSnapshot(accounts, doneTs);
   if (reason === "scheduled" || reason === "startup") {
@@ -1871,7 +1872,8 @@ async function handleInvoke(cmd, args, ctx = {}) {
       mood: snap.mood,
       activeAccountId: state.activeAccountId,
       items,
-      quotaHint: [snap.upcoming?.summary, ...((snap.upcoming?.notices ?? []).map(n=>n.text)),
+      quotaHint: snap.upcoming?.summary || snap.quotaHint,
+      quotaDetails: [snap.upcoming?.summary, ...((snap.upcoming?.notices ?? []).map(n=>n.text)),
         snap.upcoming?.errors, snap.quotaHint].filter(Boolean).join("\n"),
     };
   }
@@ -1937,12 +1939,13 @@ async function handleInvoke(cmd, args, ctx = {}) {
       }
       const byId = new Map(state.discovered.map((a) => [a.id, a]));
       writeQuotaContract(kept, byId, state.cache, now);
-      await updateSmartQuota(kept, byId, now);
+      evaluateNotifications(kept, now, await updateSmartQuota(kept, byId, now, true));
       state.snapshot = buildSnapshot(kept, now);
       return decorateSnapshot(state.snapshot);
     }
     if (state.snapshot) {
-      await updateSmartQuota(state.snapshot.accounts, new Map(state.discovered.map(a => [a.id, a])), nowSec());
+      const rows=state.snapshot.accounts;
+      evaluateNotifications(rows, nowSec(), await updateSmartQuota(rows, new Map(state.discovered.map(a => [a.id, a])), nowSec(), true));
       state.snapshot = buildSnapshot(state.snapshot.accounts, nowSec());
     }
     return decorateSnapshot(state.snapshot ?? (await runRefresh("startup")));

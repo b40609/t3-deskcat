@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { deadline, fromPosts, fromBackup, ResetSources } from "./reset-sources.mjs";
+import { deadline, fromBackup, ResetSources } from "./reset-sources.mjs";
 import { buildQuota } from "./quota-smart.mjs";
 
 const sec = s => Date.parse(s)/1000;
@@ -27,7 +27,7 @@ test("PST/PDT, tomorrow uses posting day, 12am/pm, fall-through to uncertain",()
   }
 });
 
-test("backup link allowlist, no forecast/banked, unknown time retains original and does not alert",()=>{
+test("backup link allowlist, no forecast/banked, unknown time retains original and alerts once",()=>{
   assert.throws(()=>fromBackup({scheduled_reset:{...raw,tweet_url:"https://x.com/evil/status/2136595292728484104"}}));
   assert.throws(()=>fromBackup({forecast:{}}));
   for(const s of [null,{status:"cancelled"},{status:"expired"},{reset_type:"banked"}])
@@ -35,7 +35,7 @@ test("backup link allowlist, no forecast/banked, unknown time retains original a
   const ambiguous=fromBackup({scheduled_reset:{...raw,scheduled_for:"2026-12-28T12:00:00Z"}});
   const q=run(now,null,81,source(ambiguous));
   assert.match(q.view.notices[0].text,/待確認.*Second reset/);
-  assert.equal(q.alerts.length,0);
+  assert.equal(q.alerts.length,1);
   assert.equal(q.doc.accounts[0].weeklyReserve,5);
   assert.equal(q.view.notices[0].url,url);
   assert.equal(JSON.stringify(q.doc).includes("secret"),false);
@@ -48,7 +48,7 @@ test("announced discovery and 12/3/1 hours once after restart, skipped stages co
     const q=run(t,prev);
     assert.equal(q.alerts.length,1);
     assert.match(q.alerts[0].join(" "),/Codex A 週額度.*最晚 12\/27 08:00，可能更早.*備援來源.*90%.*重活.*未確認/);
-    assert.equal(q.doc.accounts[0].weeklyReserve,2);
+    assert.equal(q.doc.accounts[0].weeklyReserve,5);
     prev=JSON.parse(JSON.stringify(q.doc));
     assert.equal(run(t+30,prev).alerts.length,0);
   }
@@ -68,7 +68,7 @@ test("cancel, reschedule, failed read, and account-only confirmation",()=>{
   assert.equal(run(now+60,moved.doc,90,source(null)).view.notices.length,0);
   const failed=run(now,null,90,source(parsed,"讀不到"));
   assert.match(failed.view.errors,/讀不到/);
-  assert.equal(failed.alerts.length,0);
+  assert.equal(failed.alerts.length,1);
   assert.equal(failed.doc.accounts[0].weeklyReserve,5);
   const landed=run(now+600,first.doc,100);
   assert.equal(landed.events.length,1);
@@ -85,12 +85,12 @@ test("scheduled Gemini and 3P separate, week 24h/6h, short countdown opt-in, sta
   const a=go(by-24*hour);
   assert.equal(a.alerts.length,2);
   assert.equal(a.doc.upcoming_resets.length,4);
-  assert.match(a.view.summary,/5 小時 0 分.*72%/);
+  assert.match(a.view.summary,/80%/);
   assert.equal(go(by-23*hour,a.doc).alerts.length,0);
   assert.equal(go(by-6*hour,a.doc).alerts.length,2);
   assert.equal(go(now,{reminders:{shortHours:[1],weeklyHours:[]}}).alerts.length,2);
-  assert.equal(go(now,null,{status:"stale"}).doc.upcoming_resets.length,0);
-  assert.equal(go(now,null,{status:"error"}).alerts.length,0);
+  assert.equal(go(now,null,{status:"stale"}).doc.upcoming_resets.length,4);
+  assert.equal(go(now,null,{status:"error"}).alerts.length,2);
 });
 
 test("unannounced distant window and Claude reserve stay intact, high unused weekly wins",()=>{
@@ -105,21 +105,18 @@ test("unannounced distant window and Claude reserve stay intact, high unused wee
 });
 
 test("public post source, independent backoff, cancelled or expired backup disappears",async()=>{
-  const posts=[{url,posted:"2026-12-25T22:49:48Z",text:raw.text}];
-  assert.equal(fromPosts("codex",posts,now).latest_by,by);
-  assert.equal(fromPosts("codex",[{...posts[0],text:"reset cancelled"}],now),null);
   let tries=0, backups=0;
-  const reader=new ResetSources(null,async()=>{tries++;throw Error("HTTP 403")},async()=>{backups++;return parsed});
+  const reader=new ResetSources(null,{antigravity:async()=>{tries++;throw Error("HTTP 502")},codex:async()=>{backups++;return parsed}});
   const providers=new Set(["codex","antigravity"]);
   await reader.refresh(providers,now);
   await reader.refresh(providers,now+30);
-  assert.deepEqual([tries,backups],[2,1]);
+  assert.deepEqual([tries,backups],[1,1]);
   assert.equal(reader.view(now).codex.item.latest_by,by);
   assert.equal(reader.view(now).antigravity.status,"讀不到");
   await reader.refresh(providers,now+1200);
-  assert.deepEqual([tries,backups],[2,2]);
+  assert.deepEqual([tries,backups],[1,2]);
   assert.equal(reader.view(by).codex.item,null);
-  reader.fallback=async()=>null;
+  reader.read.codex=async()=>null;
   await reader.refresh(providers,now+2400);
   assert.equal(reader.view(now+2400).codex.item,null);
 });

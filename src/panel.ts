@@ -1400,18 +1400,26 @@ function renderAccounts(snap: DashboardSnapshot) {
   const hint = $("quota-hint");
   const expanded = hint.querySelector("details")?.open ?? false;
   hint.replaceChildren();
-  const line = (text: string) => {
-    const el = document.createElement("div");
-    el.textContent = text;
-    if (text) hint.append(el);
-    return el;
-  };
   const plan = snap.upcoming;
+  const headline = plan?.summary || snap.quotaHint || "";
+  for (const text of headline.split("\n").slice(0,2)) {
+    const row = document.createElement("div");
+    row.style.cssText = "font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis";
+    row.textContent = text;
+    if (text) hint.append(row);
+  }
   if (plan) {
-    line(plan.summary).style.fontWeight = "600";
+    const details = document.createElement("details");
+    details.open = expanded;
+    const summary = document.createElement("summary");
+    summary.textContent = [plan.errors,plan.notices.some(n=>n.text.includes("待確認"))?"時間待確認":"",plan.notices.length?"預告來源與額度詳情":"額度詳情"].filter(Boolean).join(" · ");
+    details.append(summary);
+    details.style.whiteSpace = "pre-line";
     for (const notice of plan.notices) {
-      const el = line(notice.text);
-      if (notice.url && /^https:\/\/x\.com\/(thsottiaux|_mohansolo)\/status\/\d+$/.test(notice.url)) {
+      const el = document.createElement("div");
+      el.textContent = notice.text;
+      details.append(el);
+      if (notice.url && /^https:\/\/x\.com\/(thsottiaux|_mohansolo|antigravity)\/status\/\d+$/.test(notice.url)) {
         const link = document.createElement("a");
         link.href = notice.url;
         link.target = "_blank";
@@ -1421,18 +1429,9 @@ function renderAccounts(snap: DashboardSnapshot) {
         el.append(link);
       }
     }
-    line(plan.errors);
-    if (plan.fixed.length) {
-      const details = document.createElement("details");
-      details.open = expanded;
-      const summary = document.createElement("summary");
-      summary.textContent = "各帳號重置時間（台北）";
-      details.append(summary, document.createTextNode(plan.fixed.join("\n")));
-      details.style.whiteSpace = "pre-line";
-      hint.append(details);
-    }
+    details.append([snap.quotaHint,...plan.fixed].filter(Boolean).join("\n"));
+    hint.append(details);
   }
-  line(snap.quotaHint ?? "");
   hint.classList.toggle("hidden", !hint.childElementCount);
   const visible = displayOrder(visibleAccounts(snap.accounts), snap);
   // Idle expired tokens already show per-row badges and the bottom expired group;

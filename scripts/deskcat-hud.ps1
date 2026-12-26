@@ -1724,7 +1724,7 @@ function Update-HudView($data) {
     $petSize = if ($s.petSize -ge 48 -and $s.petSize -le 128) { [double]$s.petSize } else { 64.0 }
     $petTheme = if ($s.petTheme) { [string]$s.petTheme } else { "hud_gauge" }
 
-    $card.ToolTip = [string]$data.quotaHint
+    $card.ToolTip = if ($data.quotaDetails) { [string]$data.quotaDetails } else { [string]$data.quotaHint }
     # Custom image theme
     if ($petTheme -eq "custom") {
         $mood = [string]$data.mood
@@ -1749,7 +1749,9 @@ function Update-HudView($data) {
     # Standard HUD gauge card
     $scale = [math]::Max(0.88, [math]::Min(1.22, 0.85 + ($petSize - 48.0) / 80.0 * 0.35))
     $horizontal = ($s.hudLayout -eq "horizontal") -and ($data.items.Count -ge 2)
-    $rowsPanel.Orientation = if ($horizontal) { "Horizontal" } else { "Vertical" }
+    $rowsPanel.Orientation = "Vertical"
+    $gauges = New-Object System.Windows.Controls.StackPanel
+    $gauges.Orientation = if ($horizontal) { "Horizontal" } else { "Vertical" }
     $card.Background = $pal.Bg
     $card.BorderBrush = $pal.Border
     $card.BorderThickness = New-Object System.Windows.Thickness(1)
@@ -1764,8 +1766,10 @@ function Update-HudView($data) {
         $hint.Text = [string]$data.quotaHint
         $hint.FontSize = 11 * $scale
         $hint.Foreground = $pal.Muted
-        $hint.TextWrapping = "Wrap"
-        $hint.MaxWidth = 190 * $scale
+        $hint.TextWrapping = "NoWrap"
+        $hint.TextTrimming = "CharacterEllipsis"
+        $hint.MaxHeight = 32 * $scale
+        $hint.MaxWidth = 250 * $scale
         $hint.Margin = New-Object System.Windows.Thickness(0, 0, 5, 4)
         [void]$rowsPanel.Children.Add($hint)
     }
@@ -1792,13 +1796,13 @@ function Update-HudView($data) {
         $sub = $parts -join " · "
         $cell = New-HudCell $it.provider $it.name $dispPct $rem $sub $workTh $sleepTh $scale $horizontal ($i -eq 0) $isDark
         # Color reflects remaining health even when showing used %
-        [void]$rowsPanel.Children.Add($cell)
+        [void]$gauges.Children.Add($cell)
     }
 
     if ($script:trayIcon) {
         $script:trayIcon.Text = "T3 DeskCat · 剩餘 $($data.overallScore)%"
     }
-    $card.ToolTip = "T3 DeskCat（左鍵面板 · 拖曳 · 右鍵選單）"
+    [void]$rowsPanel.Children.Add($gauges)
     if (-not $isTestMode -and $script:hudStarted) {
         $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Loaded, [System.Action]{
             Ensure-HudOnScreen

@@ -67,17 +67,17 @@
 
 Node 刷新後會原子更新 %APPDATA%\t3-deskcat\quota.json，原有 quota_v1.json 保留。只列未隱藏的有效帳號，依 accountId 對照。時間戳為 Unix 秒。派工前先檢查 generatedAt 和各帳號 readAt，超過 maxAgeSeconds（20 分鐘）就視為不明。已連結 agy 的閒置帳號每 15 分鐘補查，仍受停用、較長間隔、退避和連續失敗上限保護。未連結時依賴 T3 快取或本機觀測。
 
-讀 recommendations 的 small、normal、heavy 或 reviewByAuthor（以作者的 antigravity、codex、claude 為鍵）。清單已排序，空清單代表暫緩。estimatedCost5hWeekly 依序是 5 小時與每週消耗的初估百分點。重活優先用 24 小時內到期的週額度或人工預告，其次看短窗與餘裕。剛重置且餘裕相同者每 15 分鐘輪替。指揮台執行清單不完整、超過 15 分鐘或已有 2 件 GPT 時，排除 GPT。建議不會鎖定名額、派工或切換帳號。
+讀 recommendations 的 small、normal、heavy 或 reviewByAuthor（以作者的 antigravity、codex、claude 為鍵）。清單已排序，空清單代表暫緩。estimatedCost5hWeekly 依序是 5 小時與每週消耗的初估百分點。重活優先用 24 小時內到期的週額度或人工預告，其次看扣除保留後的週餘裕，5h 只判斷能否開工。剛重置且餘裕相同者每 15 分鐘輪替。指揮台執行清單不完整或超過 15 分鐘時排除 GPT。已有 2 件以上時，若 24 小時內週重置或有預告且週剩至少 50%，可建議加派 1 件重活。建議不會鎖定名額、派工或切換帳號。
 
 ### 未來重置通知
 
-upcoming_resets 按期限排序。scheduled 的 at 來自帳號快照，沒有外部網址。announced 的 latest_by 是台北畫面顯示的最晚期限，可能更早。remainingPercent 是各視窗目前可能作廢的百分比，不能跨視窗相加。未確認適用範圍時請先核對帳號。24 小時內有可解析的額外預告時，該帳號週安全量從 5 點降到 2 點，Claude 維持原保留量。
+upcoming_resets 按期限排序。scheduled 的 at 來自帳號快照，沒有外部網址。announced 的 latest_by 是台北畫面顯示的最晚期限，可能更早。remainingPercent 是各視窗目前可能作廢的百分比，不能跨視窗相加。未確認適用範圍時請先核對帳號。預告範圍未確認不降低週保留量。Claude 於台北 12/29 結束前保留 10 點，其他帳號保留 5 點。
 
 沿用重置通知開關與勿擾時間。可在 quota.json 的 reminders 調整 minRemaining（預設 15%）、announcedHours（預設 [1,3,12]）、weeklyHours（預設 [6,24]）和 shortHours（預設 []，5 小時只顯示倒數）。額外預告首次發現且有剩餘即提醒，後續按門檻提醒。各階段只發一次，錯過多階段只補最近一則。勿擾結束再判斷，免得送出已取消的預告。
 
-Node 以全新的無頭 Playwright Chromium 查詢 X 公開頁 @thsottiaux 和 @_mohansolo，不使用現有瀏覽器設定檔。每 20 分鐘檢查，失敗退避到最多 6 小時。Codex 備援只採用 [gpt-resets 狀態](https://gpt-resets.com/api/v1/status) 的 scheduled_reset，排除預測和 banked reset。只對有明確日期、時間與 PST/PDT 的支援格式自動換算。時間不明或與備援不符時顯示待確認和原文。沒有 Chromium 或無法讀取來源時會顯示來源狀態，固定倒數仍可運作。
+Node 每 20 分鐘讀 [Codex 備援](https://gpt-resets.com/api/v1/status) 的 scheduled_reset 與 [Gemini 備援](https://antigravity-resets.com/api/v1/status) 的 upcomingReset。僅接受指定官方作者的原貼網址，不連 X。失敗退避至最多 6 小時，已知未過期項目照常提醒並標記上次讀取時間。時間按發文地太平洋日期換算，含 PT 夏令時間。無法確認時首次通知附原文和原貼。Gemini 非空欄位格式目前只以假資料驗證。
 
-可手動編輯 knownNextReset，依廠商填含時區的 ISO 8601 時間，填 `{}` 清空。來源預告優先，原始 Codex 預填值不覆蓋取消或改期。recentResets 保留 24 小時，from 到 to 是兩次觀測間的可能區間，detectedAt 是發現時間。原期限前剩餘增加至少 15 點，或增加至少 5 點且回到 99% 以上，會觸發提示。另辨識超過 5 分鐘的期限變化，排除短窗自然滾動及 Codex 單純延後。面板與 HUD 顯示一小時。
+可手動編輯 knownNextReset，依廠商填含時區的 ISO 8601 時間，手動優先，填 `{}` 清空。recentResets 保留 24 小時，from 到 to 是兩次觀測間的可能區間，detectedAt 是發現時間。原期限前剩餘增加至少 15 點，或增加至少 5 點且回到 99% 以上，會觸發提示。另辨識超過 5 分鐘的期限變化，排除短窗自然滾動及 Codex 單純延後。面板與 HUD 顯示一小時。
 
 ---
 

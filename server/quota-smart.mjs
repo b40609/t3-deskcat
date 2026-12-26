@@ -6,16 +6,16 @@ import { resetPlan, describePlan } from "./upcoming-resets.mjs";
 
 export const POLICY = {
   poll: 900, maxAge: 1200, recent: 3600, day: 86400, clockTolerance: 300,
-  jump: 15, nearFull: 99, smallJump: 5, reserve: 5, claudeReserve: 10, announcedReserve: 2,
+  jump: 15, nearFull: 99, smallJump: 5, reserve: 5, claudeReserve: 10, extraThreshold: 50,
   claudeUntil: Date.parse("2026-12-30T00:00:00+08:00") / 1000,
-  known: { codex: "2026-12-27T08:00:00+08:00" }, gptLimit: 2,
+  gptLimit: 2,
   // Initial estimates in percentage points, independent 5h / weekly budgets.
   estimates: { small: [2, 1], normal: [6, 2], heavy: [15, 5], review: [6, 2] },
   models: {
     small: { antigravity: "gemini-helium low" },
     normal: { antigravity: "gemini-4-neon high" },
-    heavy: { antigravity: "gemini-4-neon xhigh", codex: "gpt-6.3-astra high" },
-    review: { antigravity: "gemini-4-neon high", codex: "gpt-6.3-astra high" },
+    heavy: { claude:"Claude", antigravity: "gemini-4-neon xhigh", codex: "gpt-6.3-astra high" },
+    review: { claude:"Claude", antigravity: "gemini-4-neon high", codex: "gpt-6.3-astra high" },
   },
 };
 const P = POLICY;
@@ -67,7 +67,7 @@ function observe(a, previous, now) {
   // Never replace a newer baseline with a delayed response.
   const row = { accountId, identity, reminderId:digest([provider,a.id,a.name]), provider, readAt: Number.isFinite(readAt) ? readAt : null,
     stale, windows, recentResets: [...events, ...recent] };
-  if (!stale && old && !old.stale && readAt <= old.readAt) {
+  if (old && ((!stale && !old.stale && readAt <= old.readAt) || (stale && !windows.length && ["error","stale","cooldown"].includes(a.status)))) {
     row.readAt = old.readAt;
     row.windows = old.windows.filter(w => labels.includes(w.label) && valid(w.remainingPercent))
       .map(w => ({ label: w.label, remainingPercent: w.remainingPercent, readAt: old.readAt,
@@ -80,24 +80,29 @@ export function recommend(accounts, { now, runningGpt = null, task = "heavy", au
   const [five, week] = P.estimates[task];
   const choices = [];
   for (const a of accounts) {
-    const model = P.models[task][a.provider];
+    let model = P.models[task][a.provider];
     if (!model || a.stale || (task === "review" && (!providers.includes(author) || author === a.provider))) continue;
-    if (a.provider === "codex" && (!Number.isInteger(runningGpt) || runningGpt < 0 || runningGpt >= P.gptLimit)) continue;
+    if (a.provider === "codex" && (!Number.isInteger(runningGpt) || runningGpt < 0)) continue;
     const h = a.windows.find(w => w.label === "5h"), w = a.windows.find(w => w.label === "Wk");
     if (!h || !w || h.remainingPercent < five + P.reserve || w.remainingPercent < week + a.weeklyReserve) continue;
     const known = a.announcedBy;
     const recent = a.recentResets.some(e => ["5h","Wk"].includes(e.label) && now - e.detectedAt < P.recent);
     const deadline = Math.min(...[w.resetAt, known].filter(t => t > now && t <= now + P.day));
     const urgent = task === "heavy" && !recent && Number.isFinite(deadline);
-    const shortDue = task === "heavy" && !recent && h.resetAt > now && h.resetAt <= now + P.day;
-    const headroom = Math.min(h.remainingPercent - five - P.reserve, w.remainingPercent - week - a.weeklyReserve);
-    const reason = urgent ? (deadline === known ? "24 小時內預告重置" : "週額度 24 小時內到期")
-      : recent ? "平均分配" : shortDue ? "5h 將重置，估算後仍有餘裕" : "雙窗扣除估算後仍有餘裕";
-    choices.push({ accountId: a.accountId, model, reason, urgent, shortDue, headroom, recent,
-      expiring: urgent ? w.remainingPercent : shortDue ? h.remainingPercent : 0 });
+    const headroom = w.remainingPercent - week - a.weeklyReserve;
+    if (a.provider==="claude") {
+      const models=a.windows.filter(x=>x.label.startsWith("Wk "));
+      const available=models.find(x=>x.remainingPercent>=week+a.weeklyReserve && (!x.resetAt || x.resetAt>now));
+      if (models.length && !available) continue;
+      if (available) model+=" "+available.label.slice(3);
+    }
+    const extra = a.provider==="codex" && runningGpt>=P.gptLimit;
+    if (extra && (!urgent || w.remainingPercent<P.extraThreshold)) continue;
+    const reason = extra ? "這個帳號可以加派 1 件" : urgent ? (deadline===known?"24 小時內預告重置":"週額度 24 小時內到期")
+      : recent ? "平均分配" : "扣除估算與保留後週額度較多";
+    choices.push({accountId:a.accountId,model,reason,urgent,headroom,recent,extra});
   }
-  choices.sort((a,b) => b.urgent - a.urgent || b.expiring - a.expiring || b.shortDue - a.shortDue ||
-    b.headroom - a.headroom || a.accountId.localeCompare(b.accountId));
+  choices.sort((a,b)=>b.urgent-a.urgent || b.headroom-a.headroom || a.accountId.localeCompare(b.accountId));
   // Rotate equally funded accounts each poll, without keeping a dispatch ledger.
   const peers = choices.filter(c => c.recent && c.headroom === choices[0].headroom);
   if (choices[0]?.recent && peers.length > 1) {
@@ -111,16 +116,14 @@ export function gptCount(room, now) {
   const age = now - Date.parse(room?.generated_at) / 1000;
   if (!room?.present || room.stale || room.unsupported_schema || !room.running_complete ||
       room.schema_version !== 2 || !(age >= 0 && age <= P.poll)) return null;
-  return room.running.filter(r => /gpt|codex/i.test(r.model + " " + r.provider_instance_id)).length;
+  return room.running.filter(r => /gpt|codex|\bo[34]\b/i.test(r.model + " " + r.provider_instance_id)).length;
 }
 
 export function buildQuota(input, previous, now, runningGpt, sources, allowAlerts = true) {
   const knownNextReset = {};
   for (const p of providers) {
-    const t = (previous?.knownNextReset ?? P.known)[p];
-    if (typeof t === "string" && Date.parse(t)/1000 > now &&
-        !(sources?.[p]?.status === "ok" && Date.parse(t) === Date.parse(P.known[p]) &&
-          sources[p].item?.latest_by !== Date.parse(t)/1000)) knownNextReset[p] = new Date(t).toISOString();
+    const t=previous?.knownNextReset?.[p];
+    if(typeof t==="string" && Date.parse(t)/1000>now) knownNextReset[p]=new Date(t).toISOString();
   }
   const observed = input.map(a => observe(a, previous?.accounts ?? [], now));
   const accounts = observed.map(({row:a}) => ({ ...a,

@@ -85,7 +85,7 @@ test("sliding windows and delayed Codex start are not resets", () => {
 test("manual known deadline survives round trip, reservations, model limits and cross-vendor review", () => {
   const t = at("26T11:00:00");
   const rows = [acc(t,90), acc(t,40,{provider:"codex",id:"codex:b"}), acc(t,34,{provider:"claude",id:"claude:c"})];
-  const doc = snapshot(rows,null,t).doc;
+  const doc = snapshot(rows,{knownNextReset:{codex:"2026-12-27T08:00:00+08:00"}},t).doc;
   const r = doc.recommendations;
   assert.equal(r.heavy[0].model,"gpt-6.3-astra high");
   assert.equal(r.heavy[1].model,"gemini-4-neon xhigh");
@@ -95,7 +95,7 @@ test("manual known deadline survives round trip, reservations, model limits and 
   assert.equal(r.reviewByAuthor.codex[0].accountId,"ag:a");
   assert.equal(doc.accounts[2].weeklyReserve,10);
   assert.equal(snapshot([acc(at("30T00:00:00"),35,{provider:"claude"})],null,at("30T00:00:00")).doc.accounts[0].weeklyReserve,5);
-  for (const count of [2,3,null]) assert.deepEqual(snapshot(rows,doc,t,count).doc.recommendations.heavy.map(x=>x.accountId),["ag:a"]);
+  for (const count of [2,3,null]) assert.deepEqual(snapshot(rows,doc,t,count).doc.recommendations.heavy.map(x=>x.accountId),["ag:a","claude:c"]);
   doc.knownNextReset = {antigravity:"2026-12-27T06:00:00+08:00"};
   const edited = snapshot(rows,restart(doc),t).doc;
   assert.equal(edited.recommendations.heavy[0].accountId,"ag:a");
