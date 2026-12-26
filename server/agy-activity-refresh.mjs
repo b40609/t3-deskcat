@@ -1,9 +1,9 @@
 // Activity-driven, throttled official Antigravity (`agy -p /usage`) refresher.
 //
 // Core invariants:
-// - Never probes idle accounts: an account is only eligible when local transcript activity
+// - Unless an idle poll interval is explicitly supplied, an account is only eligible when local transcript activity
 //   (`activityTs`) is strictly newer than its latest quota observation (`lastObservedAt`).
-// - Never runs when T3's own local cache already covers the latest activity (`t3CacheUpdatedAt >= activityTs`).
+// - Activity probes skip work covered by T3's cache. Optional idle checks wait a full interval.
 // - Never retries a failing idle account indefinitely: per-activity failure cap (2 attempts for transient
 //   errors, 1 attempt for expired auth) persisted across restarts so idle failures settle quietly.
 // - Strictly serialized globally (at most 1 `agy` subprocess at a time), with 2–3s jitter between accounts.
@@ -39,6 +39,7 @@ export function normalizeAgyActiveRefreshSecs(val) {
 
 export class AgyActivityRefresher {
   constructor({
+    idlePollSecs = 0,
     now = () => Math.floor(Date.now() / 1000),
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
     random = Math.random,
@@ -49,6 +50,7 @@ export class AgyActivityRefresher {
     manualCooldownSecs = AGY_MANUAL_COOLDOWN_SECS,
     maxFailRetriesPerActivity = AGY_MAX_FAIL_RETRIES_PER_ACTIVITY,
   } = {}) {
+    this.idlePollSecs = idlePollSecs;
     this.now = now;
     this.sleep = sleep;
     this.random = random;
@@ -242,6 +244,20 @@ export class AgyActivityRefresher {
     const obs = Number(lastObservedAt) || 0;
     const t3 = Number(t3CacheUpdatedAt) || 0;
 
+    const idle = this.idlePollSecs > 0 && reason === "scheduled" && act <= Math.max(obs, t3);
+    if (idle) {
+      const interval = normalizeAgyActiveRefreshSecs(intervalSecs);
+      if (!interval) return { due: false, why: "disabled" };
+      const latest = Math.max(obs, t3, this.lastAttemptAt.get(accountId) ?? 0);
+      if (now - latest < Math.max(interval, this.idlePollSecs)) return { due: false, why: "idle_wait" };
+      if (now < (this.backoffUntil.get(accountId) ?? 0)) return { due: false, why: "backoff" };
+      if (this.backoffStatus.get(accountId) === "expired") return { due: false, why: "expired" };
+      if ((this.failStreak.get(accountId) ?? 0) >= this.maxFailRetriesPerActivity &&
+          (this.lastAttemptAt.get(accountId) ?? 0) >= Math.max(obs, t3)) {
+        return { due: false, why: "failed_settled" };
+      }
+      return { due: true, why: "idle_poll" };
+    }
     if (act <= 0) return { due: false, why: "no_activity" };
     if (t3 >= act) return { due: false, why: "t3_cache_fresh" };
     if (act <= obs) return { due: false, why: "no_new_activity" };

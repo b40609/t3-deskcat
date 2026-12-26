@@ -63,6 +63,22 @@
 - **Windows 原生推播通知**：當帳號低於警戒值、額度歸零見底、或是倒數結束重置恢復時，發送原生桌面通知。
 - **開機自動啟動**：支援一鍵開啟 Windows 登入自動開機啟動。
 
+### Node 版派工前讀取額度
+
+Node 刷新後會原子更新 %APPDATA%\t3-deskcat\quota.json，原有 quota_v1.json 保留。只列未隱藏的有效帳號，依 accountId 對照。時間戳為 Unix 秒。派工前先檢查 generatedAt 和各帳號 readAt，超過 maxAgeSeconds（20 分鐘）就視為不明。已連結 agy 的閒置帳號每 15 分鐘補查，仍受停用、較長間隔、退避和連續失敗上限保護。未連結時依賴 T3 快取或本機觀測。
+
+讀 recommendations 的 small、normal、heavy 或 reviewByAuthor（以作者的 antigravity、codex、claude 為鍵）。清單已排序，空清單代表暫緩。estimatedCost5hWeekly 依序是 5 小時與每週消耗的初估百分點。重活優先用 24 小時內到期的週額度或人工預告，其次看扣除保留後的週餘裕，5h 只判斷能否開工。剛重置且餘裕相同者每 15 分鐘輪替。指揮台執行清單不完整或超過 15 分鐘時排除 GPT。已有 2 件以上時，若 24 小時內週重置或有預告且週剩至少 50%，可建議加派 1 件重活。建議不會鎖定名額、派工或切換帳號。
+
+### 未來重置通知
+
+upcoming_resets 按期限排序。scheduled 的 at 來自帳號快照，沒有外部網址。announced 的 latest_by 是台北畫面顯示的最晚期限，可能更早。remainingPercent 是各視窗目前可能作廢的百分比，不能跨視窗相加。未確認適用範圍時請先核對帳號。預告範圍未確認不降低週保留量。Claude 於台北 12/29 結束前保留 10 點，其他帳號保留 5 點。
+
+沿用重置通知開關與勿擾時間。可在 quota.json 的 reminders 調整 minRemaining（預設 15%）、announcedHours（預設 [1,3,12]）、weeklyHours（預設 [6,24]）和 shortHours（預設 []，5 小時只顯示倒數）。額外預告首次發現且有剩餘即提醒，後續按門檻提醒。各階段只發一次，錯過多階段只補最近一則。勿擾結束再判斷，免得送出已取消的預告。
+
+Node 每 20 分鐘讀 [Codex 備援](https://gpt-resets.com/api/v1/status) 的 scheduled_reset 與 [Gemini 備援](https://antigravity-resets.com/api/v1/status) 的 upcomingReset。僅接受指定官方作者的原貼網址，不連 X。失敗退避至最多 6 小時，已知未過期項目照常提醒並標記上次讀取時間。時間按發文地太平洋日期換算，含 PT 夏令時間。無法確認時首次通知附原文和原貼。Gemini 非空欄位格式目前只以假資料驗證。
+
+可手動編輯 knownNextReset，依廠商填含時區的 ISO 8601 時間，手動優先，填 `{}` 清空。recentResets 保留 24 小時，from 到 to 是兩次觀測間的可能區間，detectedAt 是發現時間。原期限前剩餘增加至少 15 點，或增加至少 5 點且回到 99% 以上，會觸發提示。另辨識超過 5 分鐘的期限變化，排除短窗自然滾動及 Codex 單純延後。面板與 HUD 顯示一小時。
+
 ---
 
 ## ❓ 常見問題

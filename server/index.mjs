@@ -34,6 +34,8 @@ import { createStaticCache, IMMUTABLE_CACHE, sendBody } from "./http-send.mjs";
 import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
 import { computeBurnRate, computeForecast } from "./forecast.mjs";
 import { HistoryStore } from "./history-store.mjs";
+import { publishQuota, POLICY, gptCount } from "./quota-smart.mjs";
+import { ResetSources } from "./reset-sources.mjs";
 import { QuotaCache } from "./quota-cache.mjs";
 import { applySettingsPatch, DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
 import { DEFAULT_RETRY_DELAYS_MS, isTransientFsError, withFileLock, writeFileAtomic, writeFileAtomicSync } from "./atomic-write.mjs";
@@ -669,6 +671,7 @@ const state = {
 };
 
 const agyRefresher = new AgyActivityRefresher({
+  idlePollSecs: POLICY.poll,
   now: nowSec,
   log: logLine,
   statePath: join(CONFIG_DIR, "agy-activity-state.json"),
@@ -772,7 +775,7 @@ function sendDesktopNotification(title, body) {
     `$ico = '${esc(join(REPO_ROOT, "src-tauri", "icons", "icon.ico"))}'`,
     "if (Test-Path $ico) { $ni.Icon = New-Object System.Drawing.Icon($ico) } else { $ni.Icon = [System.Drawing.SystemIcons]::Information }",
     "$ni.Visible = $true",
-    `$ni.ShowBalloonTip(5000, '${esc(title)}', '${esc(body)}', [System.Windows.Forms.ToolTipIcon]::Info)`,
+    `$ni.ShowBalloonTip(5000, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(title).toString("base64")}')), [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(body).toString("base64")}')), [System.Windows.Forms.ToolTipIcon]::Info)`,
     "Start-Sleep -Seconds 6",
     "$ni.Visible = $false; $ni.Dispose()",
   ].join("; ");
@@ -789,11 +792,45 @@ function sendDesktopNotification(title, body) {
   }
 }
 
-function evaluateNotifications(accounts, now = nowSec()) {
+const resetSources = new ResetSources(join(CONFIG_DIR, "reset-sources.json"));
+
+async function updateSmartQuota(accounts, byId, now, notify = false) {
+  state.quotaHint = "";
+  state.upcoming = null;
+  try {
+    const running = gptCount(await getWarRoom(), now);
+    const input = accounts.filter(a => !isHidden(state.settings, a.id)).map(a => ({
+      ...a, displayName: displayName(state.settings, a),
+      identity: [byId.get(a.id)?.canonicalId, state.credStamps.get(a.id), state.agyProfileSignedIn[a.id]],
+      status: (agyRefresher.lastAttemptAt.get(a.id) > a.updatedAt && agyRefresher.backoffStatus.has(a.id))
+        ? "error" : a.status,
+    }));
+    const allow = notify && state.settings.notifyOnReset !== false && !inQuietHours(state.settings);
+    const { hint, events, alerts, view } = publishQuota(join(CONFIG_DIR, "quota.json"), input, now, running,
+      resetSources.view(now), allow);
+    state.quotaHint = hint;
+    state.upcoming = view;
+    return { events, alerts };
+  } catch (e) {
+    logLine("quota.json update skipped: " + (e.code || e.name));
+    return {};
+  }
+}
+
+function evaluateNotifications(accounts, now = nowSec(), { events = [], alerts = [] } = {}) {
   const s = state.settings;
   const ns = state.notifyState;
-  const pendingAlerts = [];
+  const pendingAlerts = [...alerts];
   const nameById = new Map(accounts.map((a) => [a.id, displayName(s, a)]));
+  if (s.notifyOnReset !== false) {
+    for (const e of events) {
+      delete ns.pending_resets[e.id + "|" + e.label];
+      ns.dirty = true;
+      const time = t => new Date(t * 1000).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
+      pendingAlerts.push([nameById.get(e.id) + " " + e.label + " 剛重置",
+        "剩餘 " + e.before + "% → " + e.after + "%（" + time(e.from) + " 至 " + time(e.to) + " 之間）"]);
+    }
+  }
 
   for (const acc of accounts) {
     if (isHidden(s, acc.id) || acc.status !== "ok") continue;
@@ -834,7 +871,7 @@ function evaluateNotifications(accounts, now = nowSec()) {
 
     if (s.notifyOnReset !== false) {
       for (const w of acc.primaryWindows ?? []) {
-        if (w.label.includes(" ")) continue;
+        if (w.label.includes(" ") || w.label === "5h") continue;
         const key = `${acc.id}|${w.label}`;
         if (w.remainingPercent < 50 && w.resetAt != null && w.resetAt > now) {
           const cur = ns.pending_resets[key];
@@ -842,11 +879,9 @@ function evaluateNotifications(accounts, now = nowSec()) {
             ns.pending_resets[key] = [w.resetAt, acc.id, w.label];
             ns.dirty = true;
           }
-        } else if (w.remainingPercent >= 95 && Object.prototype.hasOwnProperty.call(ns.pending_resets, key)) {
+        } else if (w.remainingPercent >= 95 && ns.pending_resets[key]?.[0] > now) {
           delete ns.pending_resets[key];
           ns.dirty = true;
-          const lbl = w.label === "Wk" ? "每週" : w.label === "5h" ? "5 小時" : w.label;
-          pendingAlerts.push([`✨ ${name} 的 ${lbl} 額度已重設`, `${name} 的 ${lbl} 限制已恢復至 ${w.remainingPercent}%`]);
         }
       }
     }
@@ -857,6 +892,11 @@ function evaluateNotifications(accounts, now = nowSec()) {
     for (const [key, entry] of Object.entries(ns.pending_resets)) {
       if (!Array.isArray(entry) || entry.length < 3) continue;
       const [resetAt, accId, label] = entry;
+      if (label === "5h") {
+        delete ns.pending_resets[key];
+        ns.dirty = true;
+        continue;
+      }
       if (Number(resetAt) <= now) {
         delete ns.pending_resets[key];
         ns.dirty = true;
@@ -1063,6 +1103,8 @@ function buildSnapshot(accounts, now) {
     overallScore,
     mood,
     tooltipText: `T3 DeskCat Web · ${overallScore}%`,
+    quotaHint: state.quotaHint,
+    upcoming: state.upcoming,
     lastRefreshedAt: now,
     settings: s,
     offline,
@@ -1336,7 +1378,12 @@ async function _doRefresh(reason) {
   state.history.save();
   writeQuotaContract(accounts, discoveredById, state.cache, doneTs);
   state.activeAccountId = detectActiveAccountId(liveDiscovered, doneTs);
-  evaluateNotifications(accounts, doneTs);
+  if (reason === "scheduled" || reason === "startup") {
+    const providers = new Set(accounts.filter(a=>!isHidden(state.settings,a.id)).map(a=>a.provider));
+    await resetSources.refresh(providers, doneTs).catch(()=>logLine("reset source cache unavailable"));
+  }
+  const checkedAt = nowSec();
+  evaluateNotifications(accounts, checkedAt, await updateSmartQuota(accounts, discoveredById, checkedAt, true));
 
   state.snapshot = buildSnapshot(accounts, doneTs);
   if (reason === "scheduled" || reason === "startup") {
@@ -1825,6 +1872,9 @@ async function handleInvoke(cmd, args, ctx = {}) {
       mood: snap.mood,
       activeAccountId: state.activeAccountId,
       items,
+      quotaHint: snap.upcoming?.summary || snap.quotaHint,
+      quotaDetails: [snap.upcoming?.summary, ...((snap.upcoming?.notices ?? []).map(n=>n.text)),
+        snap.upcoming?.errors, snap.quotaHint].filter(Boolean).join("\n"),
     };
   }
   if (cmd === "update_settings") {
@@ -1889,10 +1939,13 @@ async function handleInvoke(cmd, args, ctx = {}) {
       }
       const byId = new Map(state.discovered.map((a) => [a.id, a]));
       writeQuotaContract(kept, byId, state.cache, now);
+      evaluateNotifications(kept, now, await updateSmartQuota(kept, byId, now, true));
       state.snapshot = buildSnapshot(kept, now);
       return decorateSnapshot(state.snapshot);
     }
     if (state.snapshot) {
+      const rows=state.snapshot.accounts;
+      evaluateNotifications(rows, nowSec(), await updateSmartQuota(rows, new Map(state.discovered.map(a => [a.id, a])), nowSec(), true));
       state.snapshot = buildSnapshot(state.snapshot.accounts, nowSec());
     }
     return decorateSnapshot(state.snapshot ?? (await runRefresh("startup")));

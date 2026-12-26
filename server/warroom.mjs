@@ -166,6 +166,8 @@ export function buildView(doc) {
     generated_at: typeof doc?.generated_at === "string" ? doc.generated_at : null,
     attention: [],
     running: [],
+    running_complete: Array.isArray(doc.attention_queue) && Array.isArray(doc.running_threads) &&
+      doc.running_threads.length <= MAX_ITEMS,
     pending_specs: extractPendingSpecs(doc),
     sick_count: 0,
     error: null,
