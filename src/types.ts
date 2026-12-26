@@ -11,6 +11,7 @@ export interface QuotaWindow {
 }
 
 export interface AccountQuota {
+  dispatchStatus?: string;
   id: string;
   provider: ProviderKind;
   name: string;
@@ -198,7 +199,7 @@ export interface AppSettings {
 
 export interface DashboardSnapshot {
   quotaHint?: string;
-  upcoming?: { summary: string; notices: {text:string;url:string|null}[]; errors:string; fixed:string[] };
+  upcoming?: { summary: string; notices: {text:string;url:string|null}[]; errors:string; fixed:string[]; blocked?:string[] };
   accounts: AccountQuota[];
   picks: SmartPick[];
   overallScore: number;

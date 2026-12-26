@@ -10,11 +10,18 @@ export const RATELIMIT_MAX_SECS = 1800;
 export const ERROR_BASE_SECS = 60;
 export const ERROR_MAX_SECS = 300;
 
+function codexDenied(q) {
+  return !!q?.dispatchBlock || q?.primaryWindows?.some(w =>
+    (w.label === "5h" || w.label === "Wk") && w.remainingPercent === 0);
+}
+
 export class QuotaCache {
   constructor({ path, write }) {
     this.path = path;
     this.write = write;
     this.last_good = {};
+    // A disk snapshot can supply numbers, never proof that this session may dispatch.
+    this.confirmed = new WeakSet();
     this.backoff = {};
     this.last_attempt = {};
     this.last_error = {};
@@ -112,6 +119,10 @@ export class QuotaCache {
       if (b.is_rate_limit || !allowRetryErrors) return false;
     }
     const last = this.last_attempt[id];
+    // Deadlines affect probe cadence only. One attempt per crossed boundary.
+    const cached = this.last_good[id];
+    if (cached?.provider === "codex" && !this.backoffRemaining(id, now) &&
+        cached.primaryWindows?.some(w => w.resetAt > last && w.resetAt <= now)) return true;
     return last == null ? true : now - last >= minInterval;
   }
 
@@ -136,6 +147,11 @@ export class QuotaCache {
 
     // Antigravity windows past reset roll over to 100%; observations older than a day become stale history.
     if (acc.provider === "antigravity") return antigravityCachedView(acc, now);
+    if (acc.provider === "codex") {
+      acc.awaitingConfirmation = !this.confirmed.has(cached) ||
+        acc.primaryWindows?.some(w => w.resetAt != null && w.resetAt <= now);
+      return acc;
+    }
 
     let changed = false;
     for (const w of [...(acc.primaryWindows ?? []), ...(acc.extraWindows ?? [])]) {
@@ -153,17 +169,35 @@ export class QuotaCache {
     return acc;
   }
 
-  reconcile(fresh, retryAfterSecs, now) {
+  reconcile(fresh, retryAfterSecs, now, apiAllowed) {
     this.dirty = true;
+    const old = this.last_good[fresh.id];
+    const codex = fresh.provider === "codex";
+    if (codex && old) this.confirmed.delete(old);
     if (fresh.status === "ok") {
+      const official = codex && typeof apiAllowed === "boolean";
+      if (official) {
+        const newer = fresh.updatedAt > (old?.updatedAt ?? 0) && fresh.updatedAt <= now;
+        const usable = apiAllowed && !fresh.dispatchBlock && ["5h","Wk"].every(label =>
+          fresh.primaryWindows?.some(w => w.label === label && w.remainingPercent > 0 &&
+            (w.resetAt == null || w.resetAt > now)));
+        if (!newer || (!usable && !codexDenied(fresh))) {
+          return this._cachedView(fresh, now, "ok", null) ?? { ...fresh, awaitingConfirmation:true };
+        }
+      } else if (codex && old && codexDenied(old)) {
+        return this.skipped(fresh.id, fresh, now);
+      }
       delete this.backoff[fresh.id];
       delete this.last_error[fresh.id];
       delete this.last_expired[fresh.id];
       this.last_idle.delete(fresh.id);
-      if (fresh.updatedAt > 0) {
+      // A local exhausted sample can arrive after its deadline. It is not a verification attempt.
+      if (fresh.updatedAt > 0 && (!codex || official)) {
         this.last_attempt[fresh.id] = Math.max(this.last_attempt[fresh.id] ?? 0, fresh.updatedAt);
       }
       this.last_good[fresh.id] = structuredClone(fresh);
+      if (official) this.confirmed.add(this.last_good[fresh.id]);
+      if (codex && !official) return { ...fresh, awaitingConfirmation:true };
       return fresh;
     }
     if (fresh.status === "expired") {

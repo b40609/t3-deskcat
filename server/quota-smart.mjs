@@ -8,7 +8,7 @@ export const POLICY = {
   poll: 900, maxAge: 1200, recent: 3600, day: 86400, clockTolerance: 300,
   jump: 15, nearFull: 99, smallJump: 5, reserve: 5, claudeReserve: 10, extraThreshold: 50,
   claudeUntil: Date.parse("2026-12-30T00:00:00+08:00") / 1000,
-  gptLimit: 2,
+  gptLimit: 2, gptAccountLimit: 3,
   // Initial estimates in percentage points, independent 5h / weekly budgets.
   estimates: { small: [2, 1], normal: [6, 2], heavy: [15, 5], review: [6, 2] },
   models: {
@@ -67,11 +67,26 @@ function observe(a, previous, now) {
   // Never replace a newer baseline with a delayed response.
   const row = { accountId, identity, reminderId:digest([provider,a.id,a.name]), provider, readAt: Number.isFinite(readAt) ? readAt : null,
     stale, windows, recentResets: [...events, ...recent] };
+  if (provider === "codex") row.activeGpt = Number.isInteger(a.activeGpt) ? a.activeGpt : null;
   if (old && ((!stale && !old.stale && readAt <= old.readAt) || (stale && !windows.length && ["error","stale","cooldown"].includes(a.status)))) {
     row.readAt = old.readAt;
     row.windows = old.windows.filter(w => labels.includes(w.label) && valid(w.remainingPercent))
       .map(w => ({ label: w.label, remainingPercent: w.remainingPercent, readAt: old.readAt,
         resetAt: Number.isFinite(w.resetAt) ? w.resetAt : null }));
+  }
+  if (provider === "codex") {
+    const empty = row.windows.filter(w => ["5h","Wk"].includes(w.label) && w.remainingPercent === 0);
+    const retain = ["error","stale","cooldown"].includes(a.status) &&
+      ["工作區點數用完","支出已達上限","用量已達上限"].includes(old?.blockReason);
+    const denied = a.dispatchBlock || (retain && old.blockReason);
+    const pending = a.awaitingConfirmation === true || stale;
+    if (pending || denied || empty.length || row.activeGpt >= P.gptAccountLimit) {
+      row.awaitingConfirmation = pending;
+      row.blockReason = denied || (empty.length ? empty.map(w=>w.label).join("/") + " 額度用完"
+        : pending ? "尚無有效的官方回應"
+        : "執行中 " + row.activeGpt + " 件，上限 " + P.gptAccountLimit + " 件");
+      row.resumeAt = null;
+    }
   }
   return { row, events };
 }
@@ -82,7 +97,8 @@ export function recommend(accounts, { now, runningGpt = null, task = "heavy", au
   for (const a of accounts) {
     let model = P.models[task][a.provider];
     if (!model || a.stale || (task === "review" && (!providers.includes(author) || author === a.provider))) continue;
-    if (a.provider === "codex" && (!Number.isInteger(runningGpt) || runningGpt < 0)) continue;
+    if (a.provider === "codex" && (a.blockReason || !Number.isInteger(runningGpt) || runningGpt < 0 ||
+        (a.activeGpt ?? runningGpt) >= P.gptAccountLimit)) continue;
     const h = a.windows.find(w => w.label === "5h"), w = a.windows.find(w => w.label === "Wk");
     if (!h || !w || h.remainingPercent < five + P.reserve || w.remainingPercent < week + a.weeklyReserve) continue;
     const known = a.announcedBy;
@@ -112,11 +128,12 @@ export function recommend(accounts, { now, runningGpt = null, task = "heavy", au
   return choices;
 }
 
-export function gptCount(room, now) {
+export function gptCount(room, now, instance) {
   const age = now - Date.parse(room?.generated_at) / 1000;
   if (!room?.present || room.stale || room.unsupported_schema || !room.running_complete ||
       room.schema_version !== 2 || !(age >= 0 && age <= P.poll)) return null;
-  return room.running.filter(r => /gpt|codex|\bo[34]\b/i.test(r.model + " " + r.provider_instance_id)).length;
+  return room.running.filter(r => /gpt|codex|\bo[34]\b/i.test(r.model + " " + r.provider_instance_id) &&
+    (!instance || !r.provider_instance_id || r.provider_instance_id === instance)).length;
 }
 
 export function buildQuota(input, previous, now, runningGpt, sources, allowAlerts = true) {
@@ -130,6 +147,7 @@ export function buildQuota(input, previous, now, runningGpt, sources, allowAlert
     weeklyReserve:a.provider === "claude" && now < P.claudeUntil ? P.claudeReserve : P.reserve }));
   const plan = resetPlan(accounts, knownNextReset, sources, now, previous, P);
   for (const a of accounts) {
+    if (a.blockReason) { a.status = a.awaitingConfirmation ? "等確認" : "目前不能派"; continue; }
     const pair = ["5h", "Wk"].map(label => a.windows.find(w => w.label === label));
     a.status = a.stale || pair.some(w => !w || (w.resetAt && w.resetAt <= now)) ? "不明" : "可用";
     if (a.status === "可用" && (pair[0].remainingPercent < P.estimates.heavy[0] + P.reserve ||
@@ -139,7 +157,7 @@ export function buildQuota(input, previous, now, runningGpt, sources, allowAlert
   const recommendations = { small: rank("small"), normal: rank("normal"), heavy: rank("heavy"),
     reviewByAuthor: Object.fromEntries(providers.map(p => [p, rank("review", p)])) };
   const doc = { generatedAt: now, maxAgeSeconds: P.maxAge, knownNextReset, runningGpt, gptLimit: P.gptLimit, reserve5h: P.reserve,
-    estimatedCost5hWeekly: P.estimates, accounts, recommendations, upcoming_resets:plan.upcoming_resets,
+    gptAccountLimit:P.gptAccountLimit, estimatedCost5hWeekly: P.estimates, accounts, recommendations, upcoming_resets:plan.upcoming_resets,
     reminders:plan.reminders, sourceStatus:plan.sourceStatus };
   const pick = recommendations.heavy[0];
   const name = id => input[accounts.findIndex(a => a.accountId === id)]?.displayName || id;
@@ -149,7 +167,9 @@ export function buildQuota(input, previous, now, runningGpt, sources, allowAlert
     const labels = a.recentResets.filter(e => now - e.detectedAt < P.recent).map(e => e.label);
     return labels.length ? [name(a.accountId) + " " + [...new Set(labels)].join("/")] : [];
   });
-  const hold = runningGpt >= P.gptLimit ? "重活暫緩，GPT 已達並行上限" : "重活暫緩，請確認雙窗餘額與 GPT 件數";
+  const blocked = accounts.find(a => a.blockReason);
+  const hold = blocked ? name(blocked.accountId) + " " + blocked.status
+    : runningGpt >= P.gptLimit ? "重活暫緩，GPT 已達並行上限" : "重活暫緩，請確認雙窗餘額與 GPT 件數";
   const hint = (reset.length ? "剛重置 " + reset.join("、") + " · " : "") +
     (pick ? "重活先給 " + name(pick.accountId) + "，" + pick.reason : hold);
   return { doc, hint, alerts, view, events: observed.flatMap(({events}, i) => events.map(e => ({ ...e, id: input[i].id }))) };

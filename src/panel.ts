@@ -498,18 +498,17 @@ function elapsedPercent(label: string, resetAt: number | null): number | null {
 }
 
 /**
- * Any window past its reset time has rolled back to 100%.
+ * Codex values stay as observed until the server receives a new API reading.
  * On an outdated (>24h) Antigravity account, un-reset windows keep a "history" observation badge.
  */
 type WindowObs = "history";
 type ShownWindow = { label: string; remainingPercent: number; resetAt: number | null; obs?: WindowObs };
 
 function resolvePassedReset<T extends { remainingPercent: number; resetAt: number | null }>(
-  w: T,
-  now = Date.now() / 1000,
+  acc: AccountQuota, w: T, now: number,
 ): T {
   if (w.resetAt != null && w.resetAt <= now) {
-    return { ...w, remainingPercent: 100, resetAt: null };
+    return { ...w, remainingPercent: acc.provider === "codex" ? w.remainingPercent : 100, resetAt: null };
   }
   return w;
 }
@@ -540,7 +539,7 @@ function quotaSourceLabel(src: string | undefined): string {
 /** False when every 0% window already passed its reset (rolled over to 100%). */
 function depletionStillObserved(acc: AccountQuota): boolean {
   const now = Date.now() / 1000;
-  return acc.primaryWindows.some((w) => resolvePassedReset(w, now).remainingPercent <= 0);
+  return acc.primaryWindows.some((w) => resolvePassedReset(acc, w, now).remainingPercent <= 0);
 }
 
 /** Header tag + tooltip for a stale account (Antigravity: history with source and observation time). */
@@ -799,12 +798,12 @@ function renderLocalUsageBody(
 function pickWindows(acc: AccountQuota, showExtra: boolean): ShownWindow[] {
   const now = Date.now() / 1000;
   const shown = (w: ShownWindow): ShownWindow => {
-    const resolved = resolvePassedReset(w, now);
+    const resolved = resolvePassedReset(acc, w, now);
     const obs = antigravityWindowObs(acc, resolved);
     return obs ? { ...resolved, obs } : resolved;
   };
   let wins: ShownWindow[] = [...acc.primaryWindows, ...(showExtra ? acc.extraWindows : [])].map((w) =>
-    resolvePassedReset(w, now),
+    resolvePassedReset(acc, w, now),
   );
   if (cfg().compactAccounts) {
     // One tightest limit per account (from 5h/weekly main windows; ties keep the shorter window).
@@ -831,6 +830,10 @@ function accountNameTitle(acc: AccountQuota): string {
     return `${base}\n${t("agy CLI 目前登入帳號")}`;
   }
   return acc.status === "idle" && acc.error ? `${base}\n${acc.error}` : base;
+}
+
+function dispatchChip(acc: AccountQuota): string {
+  return acc.dispatchStatus ? `<span class="exhausted-chip">${escapeHtml(acc.dispatchStatus)}</span>` : "";
 }
 
 function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?: Set<string>): string {
@@ -881,7 +884,7 @@ function renderAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNames?
       <div class="row-main">
         <div class="row-title">
           <span class="name" title="${escapeHtml(accountNameTitle(acc))}">${escapeHtml(displayName(acc))}</span>
-          ${provChip}${plan}${quotaChip}${note}
+          ${provChip}${dispatchChip(acc)}${plan}${quotaChip}${note}
           <button type="button" class="row-more-btn" data-acc-more="${escapeHtml(acc.id)}" title="${t("更多操作")}"><svg><use href="#i-more" /></svg></button>
         </div>
         <div class="wins">${body}</div>
@@ -1007,7 +1010,7 @@ function depletedLongerWindow(
   wins: AccountQuota["primaryWindows"],
 ): AccountQuota["primaryWindows"][number] | null {
   const now = Date.now() / 1000;
-  const pool = (wins.length ? wins : acc.primaryWindows).map((w) => resolvePassedReset(w, now));
+  const pool = (wins.length ? wins : acc.primaryWindows).map((w) => resolvePassedReset(acc, w, now));
   const hit = pool
     .filter((w) => w.remainingPercent <= 0 && windowPriorityRank(w.label) <= 1)
     .sort((a, b) => windowPriorityRank(a.label) - windowPriorityRank(b.label))[0];
@@ -1025,8 +1028,9 @@ function isLockedByLonger(
 
 /** Neutral pill naming which quota window hit 0% (prioritizes longer bottleneck: Mo > Wk > 5h). */
 function exhaustedChip(acc: AccountQuota, wins: AccountQuota["primaryWindows"]): string {
+  if (acc.dispatchStatus) return "";
   const now = Date.now() / 1000;
-  const pool = (wins.length ? wins : acc.primaryWindows).map((w) => resolvePassedReset(w, now));
+  const pool = (wins.length ? wins : acc.primaryWindows).map((w) => resolvePassedReset(acc, w, now));
   const zeros = pool.filter((w) => w.remainingPercent <= 0);
   zeros.sort((a, b) => windowPriorityRank(a.label) - windowPriorityRank(b.label));
   const hit = zeros[0];
@@ -1086,7 +1090,7 @@ function renderDenseAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupN
       <div class="d-head">
         ${avatarHtml(acc.id, acc.provider)}
         <span class="d-name" title="${escapeHtml(accountNameTitle(acc))}">${escapeHtml(displayName(acc))}</span>
-        ${provChip}
+        ${provChip}${dispatchChip(acc)}
         ${badge}
         <span class="d-spacer"></span>
         ${costChip}
@@ -1222,7 +1226,7 @@ function renderIosAccountRow(acc: AccountQuota, snap: DashboardSnapshot, _dupNam
         <div class="ios-info">
           <div class="ios-title-line">
             <span class="ios-name" title="${escapeHtml(accountNameTitle(acc))}">${escapeHtml(displayName(acc))}</span>
-            ${provChip}
+            ${provChip}${dispatchChip(acc)}
             ${costChip}
           </div>
           ${subHtml}
@@ -1351,7 +1355,7 @@ function renderGlassAccountCard(
       <div class="g-head">
         ${avatarHtml(acc.id, acc.provider)}
         <span class="g-name" title="${escapeHtml(accountNameTitle(acc))}">${escapeHtml(displayName(acc))}</span>
-        ${provChip}
+        ${provChip}${dispatchChip(acc)}
         <span class="d-spacer"></span>
         ${outChip}
         ${costChip}
@@ -1409,6 +1413,12 @@ function renderAccounts(snap: DashboardSnapshot) {
     if (text) hint.append(row);
   }
   if (plan) {
+    for (const message of plan.blocked ?? []) {
+      const warning = document.createElement("p");
+      warning.style.margin = "4px 0";
+      warning.textContent = message;
+      hint.append(warning);
+    }
     const details = document.createElement("details");
     details.open = expanded;
     const summary = document.createElement("summary");

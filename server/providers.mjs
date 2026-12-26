@@ -519,6 +519,22 @@ export function readT3CacheUpdatedAt(cachePath, now = nowSec()) {
 // Codex / ChatGPT
 // ============================================================================
 
+// A zero credit balance alone also occurs on usable subscription accounts.
+export function codexBlock(limits) {
+  const reason = String(limits?.rateLimitReachedType ?? limits?.rate_limit_reached_type ?? "").trim().toLowerCase();
+  if (reason === "workspace_owner_credits_depleted") return "工作區點數用完";
+  if (limits?.spendControlReached || limits?.spend_control_reached) return "支出已達上限";
+  if (!["","none","ok"].includes(reason) || limits?.limit_reached || limits?.limitReached || limits?.allowed === false) return "用量已達上限";
+  return null;
+}
+
+export function codexApiAllowed(body) {
+  const rl = body?.rate_limit;
+  return rl?.allowed === true && rl.limit_reached === false && !codexBlock(body) && !codexBlock(rl) &&
+    [rl.primary_window, rl.secondary_window].every(w => Number.isFinite(w?.used_percent) &&
+      w.used_percent >= 0 && w.used_percent < 100);
+}
+
 function formatCodexPlan(raw) {
   switch (String(raw ?? "").trim().toLowerCase()) {
     case "free": return "Free";
@@ -546,11 +562,11 @@ function jwtExpired(token, now) {
   }
 }
 
-function parseCodexWindow(block, fallbackLabel, now, isLocal = false) {
+export function parseCodexWindow(block, fallbackLabel, now, isLocal = false) {
   if (!block || typeof block !== "object") return null;
   const used = Number(block.used_percent);
   if (!Number.isFinite(used)) return null;
-  let remaining = Math.max(0, Math.min(100, Math.round(100 - used)));
+  const remaining = Math.max(0, Math.min(100, Math.round(100 - used)));
 
   let label = fallbackLabel;
   if (isLocal) {
@@ -583,10 +599,6 @@ function parseCodexWindow(block, fallbackLabel, now, isLocal = false) {
     resetAt = now + Math.floor(block.reset_after_seconds);
   }
 
-  if (isLocal && resetAt != null && resetAt <= now) {
-    remaining = 100;
-    resetAt = null;
-  }
   return { id: codexWindowId(label), label, remainingPercent: remaining, resetAt };
 }
 
@@ -693,6 +705,7 @@ export function readLocalCodexQuota(id, name, codexHome, minTimestamp, now, auth
       const q = {
         id,
         provider: "codex",
+        dispatchBlock: codexBlock(rl),
         name,
         plan,
         effectiveRemaining: Math.min(...windows.map((w) => w.remainingPercent)),
@@ -774,9 +787,11 @@ export async function fetchCodexQuota(acc) {
   if (w2) windows.push(w2);
   const effective = windows.length ? Math.min(...windows.map((w) => w.remainingPercent)) : 0;
   return {
+    apiAllowed: codexApiAllowed(body),
     quota: {
       id: acc.id,
       provider: "codex",
+      dispatchBlock: codexBlock(body) ?? codexBlock(rl),
       name: acc.name,
       plan,
       effectiveRemaining: effective,

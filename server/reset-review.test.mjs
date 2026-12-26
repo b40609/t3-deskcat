@@ -38,11 +38,11 @@ test("weekly budget outranks short capacity",()=>{
  assert.equal(q.doc.recommendations.heavy[0].accountId,q.doc.accounts[1].accountId);
 });
 test("soft cap and unknown scope",()=>{
- const q=run(row("codex",90,80,80),null,item,"ok",3);
+ const q=run(row("codex",90,80,80),null,item,"ok",2);
  assert.match(q.alerts.flat().join(" "),/可以加派 1 件/);assert.equal(q.doc.accounts[0].weeklyReserve,5);
 });
 test("headline skips zero and gives action",()=>{
- const q=buildQuota([row("claude",0,0),row("codex",92,74,80)],null,t,3,{codex:{item,status:"ok"}});
+ const q=buildQuota([row("claude",0,0),row("codex",92,74,80)],null,t,2,{codex:{item,status:"ok"}});
  assert.match(q.view.summary,/92%.*加派/s);assert.equal(q.view.summary.split("\n").length,2);
 });
 test("HUD bounded with details in tooltip",()=>{
