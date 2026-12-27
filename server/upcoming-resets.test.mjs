@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { deadline, fromBackup, ResetSources } from "./reset-sources.mjs";
+import { CLEAR, deadline, fromBackup, ResetSources } from "./reset-sources.mjs";
 import { buildQuota } from "./quota-smart.mjs";
 
 const sec = s => Date.parse(s)/1000;
@@ -30,8 +30,9 @@ test("PST/PDT, tomorrow uses posting day, 12am/pm, fall-through to uncertain",()
 test("backup link allowlist, no forecast/banked, unknown time retains original and alerts once",()=>{
   assert.throws(()=>fromBackup({scheduled_reset:{...raw,tweet_url:"https://x.com/evil/status/2136595292728484104"}}));
   assert.throws(()=>fromBackup({forecast:{}}));
-  for(const s of [null,{status:"cancelled"},{status:"expired"},{reset_type:"banked"}])
-    assert.equal(fromBackup({scheduled_reset:s}),null);
+  assert.equal(fromBackup({scheduled_reset:null}),null);
+  for(const s of [{status:"cancelled"},{status:"expired"},{reset_type:"banked"}])
+    assert.equal(fromBackup({scheduled_reset:s}),CLEAR);
   const ambiguous=fromBackup({scheduled_reset:{...raw,scheduled_for:"2026-12-28T12:00:00Z"}});
   const q=run(now,null,81,source(ambiguous));
   assert.match(q.view.notices[0].text,/待確認.*Second reset/);
