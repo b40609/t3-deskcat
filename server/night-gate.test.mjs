@@ -31,9 +31,9 @@ function fixture(t) {
     for(const [path,data] of [[join(state,"approval.json"),job],[join(dir,"quota.json"),q],[join(dir,"quota_v1.json"),v]])
       writeFileSync(path,JSON.stringify(data));
   };
-  function run(id="report-01",instance="instance-codex:a",appdata=root) {
+  function run(id="report-01",instance="instance-codex:a",appdata=root,options=[]) {
     return new Promise((resolve,reject)=>{
-      const p=spawn(process.execPath,[script,id,instance],{env:{APPDATA:appdata},windowsHide:true});
+      const p=spawn(process.execPath,[...options,script,id,instance],{env:{APPDATA:appdata},windowsHide:true});
       let reason="";
       p.stderr.on("data",d=>reason+=d);
       p.on("error",reject);
@@ -86,6 +86,7 @@ const cases=[
   ["no spare short","reserve-low-5h",f=>f.remaining(1,0,49)],
   ["no spare weekly","reserve-low-Wk",f=>f.remaining(1,1,49)],
   ["no recommendation","not-recommended",f=>f.q.recommendations.heavy=[]],
+  ["different model","not-recommended",f=>f.q.recommendations.heavy[0].model="other"],
   ["missing input","data-unreadable",f=>delete f.q.accounts],
 ];
 for (const [name,reason,edit] of cases) test("night gate skips: "+name,async t=>{
@@ -121,4 +122,21 @@ test("night gate never grants permission when it cannot record the decision",asy
   mkdirSync(join(f.state,"decisions.jsonl"));
   assert.deepEqual(await f.run(),[1,"log-unavailable"]);
   assert.ok(readFileSync(join(f.state,"claim-report-01.json"),"utf8").includes("report-01"));
+});
+
+test("night gate records an exclusive write failure without authorizing the run",async t=>{
+  const f=fixture(t);
+  f.write();
+  // Simulate a disk rejecting only the claim. Portable across Windows and Linux.
+  const mock=`import fs from "node:fs";
+    import {syncBuiltinESMExports} from "node:module";
+    const write=fs.writeFileSync;
+    fs.writeFileSync=(path,data,opts)=>{
+      if(opts?.flag==="wx") throw Error("disk full");
+      return write(path,data,opts);
+    };
+    syncBuiltinESMExports();`;
+  assert.deepEqual(await f.run(undefined,undefined,undefined,["--import","data:text/javascript,"+encodeURIComponent(mock)]),
+    [1,"claim-unavailable"]);
+  assert.deepEqual(f.logs(),["claim-unavailable"]);
 });

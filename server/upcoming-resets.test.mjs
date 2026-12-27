@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CLEAR, deadline, fromBackup, ResetSources } from "./reset-sources.mjs";
+import { CLEAR, deadline, fromBackup, fromGemini, ResetSources } from "./reset-sources.mjs";
 import { buildQuota } from "./quota-smart.mjs";
 
 const sec = s => Date.parse(s)/1000;
@@ -202,4 +202,33 @@ test("explicit terminal states clear cached items and a reschedule replaces the 
     await feed.refresh(providers,now+2400);
     assert.equal(feed.view(now+2400).codex.item,null,status);
   }
+});
+
+test("an expired older cache does not hide a newer follow-up, and retracted text clears it",async()=>{
+  let result=parsed;
+  const feed=new ResetSources(null,{codex:async()=>result});
+  await feed.refresh(providers,now);
+  result=fromBackup({scheduled_reset:null,latest_reset:{text:third.text,source:{url:third.tweet_url}}});
+  await feed.refresh(providers,noon);
+  assert.equal(feed.view(noon).codex.item.latest_by,next);
+  assert.equal(feed.view(noon).codex.checked,null);
+  result=scheduled({...third,text:"Tomorrow's reset is cancelled."});
+  await feed.refresh(providers,noon+1200);
+  assert.equal(feed.view(noon+1200).codex.item,null);
+});
+
+test("undated Gemini posts keep a fixed 48h lifetime and explicit cancellation clears immediately",async()=>{
+  const entry={url:"https://x.com/antigravity/status/2136233307503525904",quoteText:"New reset soon"};
+  let result=fromGemini({upcomingReset:entry});
+  const start=Math.ceil(result.posted), end=result.posted+172800;
+  const feed=new ResetSources(null,{antigravity:async()=>result});
+  const refresh=t=>feed.refresh(new Set(["antigravity"]),t);
+  await refresh(start);
+  result=fromGemini({upcomingReset:null});
+  await refresh(start+1200);
+  assert.equal(feed.view(end-1).antigravity.item.pending,true);
+  assert.equal(feed.view(end).antigravity.item,null);
+  result=fromGemini({upcomingReset:{status:"canceled"}});
+  await refresh(start+2400);
+  assert.equal(feed.view(start+2400).antigravity.item,null);
 });

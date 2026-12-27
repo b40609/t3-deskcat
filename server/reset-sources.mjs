@@ -34,6 +34,9 @@ const terminal = s => ["cancelled","canceled","withdrawn","expired","completed"]
 const active = (item,provider,now) => item && original(item.source_url,provider) &&
   (item.latest_by??item.posted+172800)>now;
 
+// Keep this deliberately narrow when recovering a future event from history.
+export const mentionsFollowUp = text => /\b(another|again|third|one more|next (?:one|reset|refill))\b/i.test(text);
+
 function announcement(provider,text,url,supplied) {
   const id=original(url,provider);
   if (!id || typeof text!=="string") throw Error("invalid announcement");
@@ -51,7 +54,7 @@ export function fromBackup(data) {
     // Sometimes the source moves the entire post into latest_reset when only
     // its first refill landed. Never promote that text to a firm schedule.
     const last=data.latest_reset;
-    if (!last?.source?.url || !/\b(another|next|again|third)\b/i.test(last.text) ||
+    if (!last?.source?.url || !mentionsFollowUp(last.text) ||
         terminal(last) || last.reset_type==="banked") return null;
     const item=announcement("codex",last.text,last.source.url);
     return item.latest_by ? {...item,confidence:"待確認",pending:true} : null;
@@ -81,7 +84,7 @@ function refreshed(provider,previous,result,now) {
   if (active(previous?.item,provider,now)) {
     return {...poll,checked:previous.checked,item:{...previous.item,pending:true,confidence:"待確認"}};
   }
-  const closedAt=previous?.item ? now : previous?.closedAt;
+  const closedAt=previous?.item?.posted ?? previous?.closedAt;
   const fallback=active(result,provider,now) && result.posted>(closedAt??0);
   return fallback ? {...poll,item:result,checked:null} : {...poll,item:null,closedAt};
 }

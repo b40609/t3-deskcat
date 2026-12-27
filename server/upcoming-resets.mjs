@@ -1,3 +1,5 @@
+import { mentionsFollowUp } from "./reset-sources.mjs";
+
 const labels = { codex:"Codex", antigravity:"Gemini", claude:"Claude" };
 const clock = new Intl.DateTimeFormat("zh-TW", { timeZone:"Asia/Taipei", month:"2-digit", day:"2-digit",
   hour:"2-digit", minute:"2-digit", hourCycle:"h23" });
@@ -30,15 +32,17 @@ export function resetPlan(accounts, known, sources, now, previous, policy) {
     if (!item || (item.latest_by!=null && item.latest_by<=now)) continue;
     // A post can report a delayed refill and promise another. A jump alone
     // cannot settle the second event (or a manual deadline with no post time).
-    const followUp = /\b(another|next|again|third|done now|already|delayed)\b/i.test(item.text);
-    const confirmed = !followUp && !item.pending && item.posted!=null && a.recentResets.some(e => e.label === "Wk" && e.after > e.before &&
-      e.to >= item.posted && e.from >= item.posted);
+    const pending = item.pending || (item.latest_by!=null && item.confidence==="待確認");
+    const single = item.text && !mentionsFollowUp(item.text) &&
+      !/\b(done|already|delayed|landed|completed|yesterday|previous)\b/i.test(item.text);
+    const confirmed = single && !pending && item.posted!=null && a.recentResets.some(e =>
+      e.label === "Wk" && e.after > e.before && e.to >= item.posted && e.from >= item.posted);
     if (confirmed) continue;
     const weekly = a.windows.find(w=>w.label==="Wk");
     const r = { ...base, kind:"announced", latest_by:item.latest_by, window:"Wk",
       source_url:item.source_url, source_level:item.source_level, confidence:item.confidence,
       scope:"是否含此帳號未確認", remainingPercent:usable(weekly),
-      pending:!!item.pending, checked:item.pending ? source?.checked : source?.checked??item.posted,
+      pending:!!pending, checked:pending ? source?.checked : source?.checked??item.posted,
       unavailable:item.source_level!=="manual" && source?.status==="讀不到" };
     upcoming_resets.push(r);
     if (!notices.some(n=>n.provider===provider)) notices.push({provider, url:item.source_url,

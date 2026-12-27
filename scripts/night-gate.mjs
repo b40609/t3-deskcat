@@ -65,8 +65,11 @@ function quotaDecision(job, quota, contract, now) {
   if (worker) return "target-" + worker;
   const spare = checkAccount(job.reserve,quota,contract,now,[0,0]);
   if (spare) return "reserve-" + spare;
-  if (!quota.recommendations.heavy.some(r => r.accountId === job.target.id && r.extra === false))
-    return "not-recommended";
+  for (const pin of [job.target,job.reserve]) {
+    const picks=quota.recommendations.heavy.filter(r => r.accountId === pin.id);
+    if (picks.length !== 1 || picks[0].model !== "gpt-6.3-astra high" || picks[0].extra !== false)
+      return "not-recommended";
+  }
   return null;
 }
 
