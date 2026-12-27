@@ -34,7 +34,7 @@ import { createStaticCache, IMMUTABLE_CACHE, sendBody } from "./http-send.mjs";
 import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
 import { computeBurnRate, computeForecast } from "./forecast.mjs";
 import { HistoryStore } from "./history-store.mjs";
-import { publishQuota, POLICY, gptCount } from "./quota-smart.mjs";
+import { buildQuota, publishQuota, POLICY, gptCount } from "./quota-smart.mjs";
 import { ResetSources } from "./reset-sources.mjs";
 import { QuotaCache } from "./quota-cache.mjs";
 import { applySettingsPatch, DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
@@ -800,8 +800,6 @@ function sendDesktopNotification(title, body) {
 const resetSources = new ResetSources(join(CONFIG_DIR, "reset-sources.json"));
 
 async function updateSmartQuota(accounts, byId, now, notify = false) {
-  state.quotaHint = "";
-  state.upcoming = null;
   try {
     const room = await getWarRoom();
     const running = gptCount(room, now);
@@ -825,6 +823,8 @@ async function updateSmartQuota(accounts, byId, now, notify = false) {
     return { events, alerts };
   } catch (e) {
     logLine("quota.json update skipped: " + (e.code || e.name));
+    state.quotaHint = "";
+    state.upcoming = buildQuota([],null,now,null,resetSources.view(now),false).view;
     return {};
   }
 }

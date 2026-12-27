@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CLEAR, deadline, fromBackup, fromGemini, ResetSources } from "./reset-sources.mjs";
+import { deadline, fromBackup, fromGemini, ResetSources } from "./reset-sources.mjs";
 import { buildQuota } from "./quota-smart.mjs";
 
 const sec = s => Date.parse(s)/1000;
@@ -32,7 +32,7 @@ test("backup link allowlist, no forecast/banked, unknown time retains original a
   assert.throws(()=>fromBackup({forecast:{}}));
   assert.equal(fromBackup({scheduled_reset:null}),null);
   for(const s of [{status:"cancelled"},{status:"expired"},{reset_type:"banked"}])
-    assert.equal(fromBackup({scheduled_reset:s}),CLEAR);
+    assert.equal(fromBackup({scheduled_reset:s}),null);
   const ambiguous=fromBackup({scheduled_reset:{...raw,scheduled_for:"2026-12-28T12:00:00Z"}});
   const q=run(now,null,81,source(ambiguous));
   assert.match(q.view.notices[0].text,/待確認.*Second reset/);
@@ -61,7 +61,7 @@ test("announced discovery and 12/3/1 hours once after restart, skipped stages co
   assert.equal(run(now+30,muted.doc,75).alerts.length,1);
 });
 
-test("cancel, reschedule, failed read, and account-only confirmation",()=>{
+test("reschedule and failed read",()=>{
   const first=run();
   const moved=run(now+30,first.doc,90,source({...parsed,latest_by:by+hour}));
   assert.equal(moved.alerts.length,1);
@@ -71,12 +71,6 @@ test("cancel, reschedule, failed read, and account-only confirmation",()=>{
   assert.match(failed.view.errors,/讀不到/);
   assert.equal(failed.alerts.length,1);
   assert.equal(failed.doc.accounts[0].weeklyReserve,5);
-  const landed=run(now+600,first.doc,100);
-  assert.equal(landed.events.length,1);
-  assert.equal(landed.view.notices.length,0);
-  assert.equal(landed.doc.accounts[0].weeklyReserve,5);
-  const unseen=run(now+600,first.doc,100,source(),{id:"codex:b"});
-  assert.equal(unseen.view.notices.length,1);
 });
 
 test("scheduled Gemini and 3P separate, week 24h/6h, short countdown opt-in, stale excluded",()=>{
@@ -131,13 +125,19 @@ const noon = sec("2026-12-27T12:23:05+08:00"), next = by + 24*hour;
 const scheduled = scheduled_reset => fromBackup({scheduled_reset});
 const providers = new Set(["codex"]);
 
-test("12/27 noon refill does not consume 12/28 08:00 from the same post",()=>{
-  const feed=source(scheduled(third));
-  const before=run(noon-600,null,64,feed);
+for (const phrase of [
+  "Next reset lands tomorrow", "Another reset arrives tomorrow", "A second refill tomorrow",
+  "Reset lands tomorrow", "Second reset landing tomorrow", "Tomorrow", "More capacity tomorrow",
+  "Back to full tomorrow", "Fresh limits tomorrow", "Round three tomorrow", "Try again tomorrow",
+  "Yesterday was cancelled. Tomorrow", "Already refilled, more tomorrow",
+]) test("refill and next notice coexist: "+phrase,async()=>{
+  const feed=await replay()(noon-600,scheduled({...third,text:phrase+" by 4pm PST."}));
+  const before=run(noon-600,null,45,feed);
   const after=run(noon,before.doc,100,feed);
-  assert.equal(after.doc.accounts[0].recentResets[0].after,100);
+  assert.equal(after.events[0].after,100);
   assert.equal(after.doc.upcoming_resets.find(r=>r.kind==="announced")?.latest_by,next);
-  assert.match(after.view.notices[0].text,/12\/28 08:00/);
+  assert.match(after.view.summary,/已補滿.*\n.*預告.*12\/28 08:00/);
+  assert.equal(after.doc.accounts[0].announcedBy,undefined);
   assert.equal(run(next,after.doc,100,feed).view.notices.length,0);
 });
 
@@ -190,31 +190,14 @@ test("cold cache accepts only a dated follow-up from an allowed latest post, nev
   assert.throws(()=>fromBackup({scheduled_reset:null,latest_reset:{...latest_reset,source:{url:"https://example.org"}}}));
 });
 
-test("explicit terminal states clear cached items and a reschedule replaces the old deadline",async()=>{
-  for(const status of ["cancelled","canceled","withdrawn","completed","expired","confirmed"]){
-    let result=parsed;
-    const feed=new ResetSources(null,{codex:async()=>result});
-    await feed.refresh(providers,now);
-    result=scheduled(third);
-    await feed.refresh(providers,now+1200);
-    assert.equal(feed.view(now+1200).codex.item.latest_by,next);
-    result=scheduled({...third,status});
-    await feed.refresh(providers,now+2400);
-    assert.equal(feed.view(now+2400).codex.item,null,status);
+test("only a matching structured cancellation or completion closes a notice",async()=>{
+  for(const status of ["cancelled","canceled","withdrawn","completed"]){
+    const poll=replay();
+    await poll(noon,scheduled(third));
+    assert.ok((await poll(noon+1200,scheduled({status}))).codex.item);
+    assert.ok((await poll(noon+2400,scheduled({...raw,status}))).codex.item);
+    assert.equal((await poll(noon+3600,scheduled({...third,status}))).codex.item,null);
   }
-});
-
-test("an expired older cache does not hide a newer follow-up, and retracted text clears it",async()=>{
-  let result=parsed;
-  const feed=new ResetSources(null,{codex:async()=>result});
-  await feed.refresh(providers,now);
-  result=fromBackup({scheduled_reset:null,latest_reset:{text:third.text,source:{url:third.tweet_url}}});
-  await feed.refresh(providers,noon);
-  assert.equal(feed.view(noon).codex.item.latest_by,next);
-  assert.equal(feed.view(noon).codex.checked,null);
-  result=scheduled({...third,text:"Tomorrow's reset is cancelled."});
-  await feed.refresh(providers,noon+1200);
-  assert.equal(feed.view(noon+1200).codex.item,null);
 });
 
 test("undated Gemini posts keep a fixed 48h lifetime and explicit cancellation clears immediately",async()=>{
@@ -228,7 +211,7 @@ test("undated Gemini posts keep a fixed 48h lifetime and explicit cancellation c
   await refresh(start+1200);
   assert.equal(feed.view(end-1).antigravity.item.pending,true);
   assert.equal(feed.view(end).antigravity.item,null);
-  result=fromGemini({upcomingReset:{status:"canceled"}});
+  result=fromGemini({upcomingReset:{...entry,status:"canceled"}});
   await refresh(start+2400);
   assert.equal(feed.view(start+2400).antigravity.item,null);
 });
@@ -261,6 +244,15 @@ test("withdrawn latest post retires the matching schedule",async()=>{
     source:{url:third.tweet_url},text:third.text,status:"withdrawn"}});
   assert.equal((await poll(noon+1200,result)).codex.item,null);
 });
+test("old cache keyed only by URL survives empty reads and closes by post ID",async()=>{
+  const feed=new ResetSources(null,{codex:async()=>null});
+  feed.cache.codex={checked:noon,item:{source_url:third.tweet_url,posted:noon-3600,latest_by:next}};
+  await feed.refresh(providers,noon+1200);
+  assert.equal(feed.view(noon+1200).codex.items.length,1);
+  feed.read.codex=async()=>scheduled({...third,status:"completed"});
+  await feed.refresh(providers,noon+2400);
+  assert.deepEqual(feed.view(noon+2400).codex.items,[]);
+});
 test("withdrawal beats a simultaneous stale schedule for the same post",async()=>{
   const item=fromBackup({scheduled_reset:third,latest_reset:{tweet_url:third.tweet_url,status:"withdrawn"}});
   assert.equal((await replay()(noon,item)).codex.item,null);
@@ -269,14 +261,6 @@ test("broken supplied date cannot authorize extra work",async()=>{
   const sources=await replay()(noon,scheduled({...third,scheduled_for:"broken"}));
   assert.deepEqual(extraChoices(noon,sources),[]);
   assert.equal(sources.codex.status,"待確認");
-});
-test("a second refill tomorrow survives a 45 to 100 jump",()=>{
-  const item=scheduled({...third,scheduled_for:"2026-12-27T23:15:00Z",
-    text:"We just refilled your limits. A second refill arrives tomorrow by 3:15pm PT."});
-  const before=run(noon-600,null,45,source(item));
-  const after=run(noon,before.doc,100,source(item));
-  assert.equal(after.events.length,1);
-  assert.equal(after.doc.upcoming_resets.find(r=>r.kind==="announced")?.latest_by,next-2700);
 });
 const postUrl=t=>"https://x.com/thsottiaux/status/"+((BigInt(t*1000)-1288834974657n)<<22n);
 test("a post dated 30 years ahead cannot survive a year of polling",async()=>{
@@ -323,15 +307,24 @@ test("even repeated future-dated undated polls expire 48h after first sighting",
   assert.equal((await poll(noon+47*hour,item)).codex.item.firstSeen,noon);
   assert.equal((await poll(noon+48*hour,item)).codex.item,null);
 });
-test("unattributed refill keeps a differently phrased forecast informational only",async()=>{
-  const data={...third,text:"Limits are back — expect fresh capacity tomorrow by 4pm PT."};
-  const sources=await replay()(noon-600,scheduled(data));
-  const before=run(noon-600,null,25,sources);
-  const after=run(noon,before.doc,100,sources);
-  assert.equal(after.doc.upcoming_resets.find(r=>r.kind==="announced").latest_by,next);
-  assert.equal(after.doc.accounts[0].announcedBy,undefined);
-  assert.match(after.view.notices[0].text,/待確認/);
-  const history=fromBackup({scheduled_reset:null,latest_reset:{source:{url:data.tweet_url},text:data.text}});
-  assert.equal(history.latest_by,next);
-  assert.equal(history.pending,true);
+test("overlapping posts and a manual date stay visible until their individual deadlines",async()=>{
+  const poll=replay(), other={...third,tweet_url:postUrl(noon-60)};
+  await poll(noon,scheduled(third));
+  const both=await poll(noon+1200,scheduled(other));
+  const manual={knownNextReset:{codex:new Date((next+hour)*1000).toISOString()}};
+  const q=run(noon+1200,manual,90,both);
+  assert.deepEqual(new Set(q.view.notices.map(n=>n.url)),new Set([null,third.tweet_url,other.tweet_url]));
+  assert.equal(buildQuota([],null,noon+1200,0,both).view.notices.length,2);
+  const remaining=await poll(noon+2400,fromBackup({scheduled_reset:other,
+    latest_reset:{tweet_url:third.tweet_url,status:"completed"}}));
+  assert.deepEqual(run(noon+2400,null,90,remaining).view.notices.map(n=>n.url),[other.tweet_url]);
+});
+test("retained forecast cannot increase dispatch after refill or ignore current balances",()=>{
+  const feed=source(scheduled(third));
+  const sample=(t,p,n,count)=>buildQuota([{id:"codex:a",provider:"codex",updatedAt:t,status:"ok",activeGpt:0,
+    primaryWindows:[win("5h",90,t+hour),win("Wk",n,t+200000)]}],p,t,count,feed).doc;
+  const full=sample(noon,sample(noon-600,null,45,0),100,0);
+  assert.equal(sample(noon+7200,full,88,2).recommendations.heavy.length,0);
+  assert.equal(sample(noon+7200,full,88,0).recommendations.heavy[0].urgent,false);
+  assert.equal(sample(noon+7200,full,8,0).recommendations.heavy.length,0);
 });
