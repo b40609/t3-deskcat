@@ -1,3 +1,5 @@
+import { resetExpiresAt } from "./reset-sources.mjs";
+
 const labels = { codex:"Codex", antigravity:"Gemini", claude:"Claude" };
 const clock = new Intl.DateTimeFormat("zh-TW", { timeZone:"Asia/Taipei", month:"2-digit", day:"2-digit",
   hour:"2-digit", minute:"2-digit", hourCycle:"h23" });
@@ -15,10 +17,19 @@ export function resetPlan(accounts, known, sources, now, previous, policy) {
   const reminders = { minRemaining:threshold(config.minRemaining,15), announcedHours:hours(config.announcedHours,[1,3,12]),
     weeklyHours:hours(config.weeklyHours,[6,24]), shortHours:hours(config.shortHours,[]) };
   const upcoming_resets = [], notices = [], sourceStatus = {};
+  const knownNextReset={}, manualResetSeen={};
   for (const provider of Object.keys(labels)) {
-    const source=sources?.[provider], manual=Date.parse(known[provider])/1000;
+    const source=sources?.[provider], date=known?.[provider];
     const items=source?.items??(source?.item?[source.item]:[]);
-    if (manual>now) notices.push({provider,latest_by:manual,source_level:"manual",source_url:null,confidence:"手動預告"});
+    // The editable ISO date is the identity. Re-reading it must not renew its lifetime.
+    const latest_by=typeof date==="string" ? Date.parse(date)/1000 : NaN;
+    const old=previous?.manualResetSeen?.[provider];
+    const firstSeen=old?.latest_by===latest_by && Number.isFinite(old.firstSeen) ? Math.min(old.firstSeen,now) : now;
+    if (resetExpiresAt({latest_by,firstSeen})>now) {
+      knownNextReset[provider]=new Date(date).toISOString();
+      manualResetSeen[provider]={latest_by,firstSeen};
+      notices.push({provider,latest_by,source_level:"manual",source_url:null,confidence:"手動預告"});
+    }
     for (const item of items)
       if (item.latest_by==null || item.latest_by>now) notices.push({...item,provider});
   }
@@ -49,7 +60,7 @@ export function resetPlan(accounts, known, sources, now, previous, policy) {
     }
   }
   upcoming_resets.sort((a,b)=>deadlineOf(a)-deadlineOf(b));
-  return { upcoming_resets, notices, sourceStatus, reminders };
+  return { upcoming_resets, notices, sourceStatus, reminders, knownNextReset, manualResetSeen };
 }
 
 export function describePlan(doc, previous, name, now, allowAlerts) {

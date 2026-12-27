@@ -800,6 +800,7 @@ function sendDesktopNotification(title, body) {
 const resetSources = new ResetSources(join(CONFIG_DIR, "reset-sources.json"));
 
 async function updateSmartQuota(accounts, byId, now, notify = false) {
+  const path = join(CONFIG_DIR, "quota.json");
   try {
     const room = await getWarRoom();
     const running = gptCount(room, now);
@@ -811,8 +812,9 @@ async function updateSmartQuota(accounts, byId, now, notify = false) {
         ? "error" : a.status,
     }));
     const allow = notify && state.settings.notifyOnReset !== false && !inQuietHours(state.settings);
-    const { doc, hint, events, alerts, view } = publishQuota(join(CONFIG_DIR, "quota.json"), input, now, running,
-      resetSources.view(now), allow);
+    const { doc, hint, events, alerts, view } = publishQuota(path, input, now, running,
+      resetSources.view(now), allow, state.manualQuota?.manualResetSeen);
+    state.manualQuota = { knownNextReset: doc.knownNextReset, manualResetSeen: doc.manualResetSeen };
     state.dispatchBlocked = new Map();
     input.forEach((a,i) => {
       const row = doc.accounts[i];
@@ -824,7 +826,16 @@ async function updateSmartQuota(accounts, byId, now, notify = false) {
   } catch (e) {
     logLine("quota.json update skipped: " + (e.code || e.name));
     state.quotaHint = "";
-    state.upcoming = buildQuota([],null,now,null,resetSources.view(now),false).view;
+    // Keep only the manual schedule. Never reuse stale balances or dispatch advice.
+    if (!state.manualQuota) {
+      let saved;
+      try { saved = JSON.parse(readFileSync(path, "utf8")); } catch {}
+      state.manualQuota = { knownNextReset: saved?.knownNextReset, manualResetSeen: saved?.manualResetSeen };
+    }
+    const fallback = buildQuota([],state.manualQuota,now,null,resetSources.view(now),false);
+    // Retain first sightings even after expiry so repeated failures cannot renew them.
+    state.manualQuota.manualResetSeen = { ...state.manualQuota.manualResetSeen, ...fallback.doc.manualResetSeen };
+    state.upcoming = fallback.view;
     return {};
   }
 }

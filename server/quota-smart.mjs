@@ -137,15 +137,10 @@ export function gptCount(room, now, instance) {
 }
 
 export function buildQuota(input, previous, now, runningGpt, sources, allowAlerts = true) {
-  const knownNextReset = {};
-  for (const p of providers) {
-    const t=previous?.knownNextReset?.[p];
-    if(typeof t==="string" && Date.parse(t)/1000>now) knownNextReset[p]=new Date(t).toISOString();
-  }
   const observed = input.map(a => observe(a, previous?.accounts ?? [], now));
   const accounts = observed.map(({row:a}) => ({ ...a,
     weeklyReserve:a.provider === "claude" && now < P.claudeUntil ? P.claudeReserve : P.reserve }));
-  const plan = resetPlan(accounts, knownNextReset, sources, now, previous, P);
+  const plan = resetPlan(accounts, previous?.knownNextReset, sources, now, previous, P);
   for (const a of accounts) {
     if (a.blockReason) { a.status = a.awaitingConfirmation ? "等確認" : "目前不能派"; continue; }
     const pair = ["5h", "Wk"].map(label => a.windows.find(w => w.label === label));
@@ -156,7 +151,8 @@ export function buildQuota(input, previous, now, runningGpt, sources, allowAlert
   const rank = (task, author) => recommend(accounts.filter(a => a.status !== "不明"), { now, runningGpt, task, author });
   const recommendations = { small: rank("small"), normal: rank("normal"), heavy: rank("heavy"),
     reviewByAuthor: Object.fromEntries(providers.map(p => [p, rank("review", p)])) };
-  const doc = { generatedAt: now, maxAgeSeconds: P.maxAge, knownNextReset, runningGpt, gptLimit: P.gptLimit, reserve5h: P.reserve,
+  const doc = { generatedAt: now, maxAgeSeconds: P.maxAge, runningGpt, gptLimit: P.gptLimit, reserve5h: P.reserve,
+    knownNextReset:plan.knownNextReset, manualResetSeen:plan.manualResetSeen,
     gptAccountLimit:P.gptAccountLimit, estimatedCost5hWeekly: P.estimates, accounts, recommendations, upcoming_resets:plan.upcoming_resets,
     reminders:plan.reminders, sourceStatus:plan.sourceStatus };
   const pick = recommendations.heavy[0];
@@ -175,10 +171,11 @@ export function buildQuota(input, previous, now, runningGpt, sources, allowAlert
   return { doc, hint, alerts, view, events: observed.flatMap(({events}, i) => events.map(e => ({ ...e, id: input[i].id }))) };
 }
 
-export function publishQuota(path, input, now, runningGpt, sources, allowAlerts) {
+export function publishQuota(path, input, now, runningGpt, sources, allowAlerts, manualResetSeen) {
   let previous;
   try { previous = JSON.parse(readFileSync(path, "utf8")); }
   catch (e) { if (e.code !== "ENOENT") throw e; }
+  if (previous && manualResetSeen) previous.manualResetSeen = { ...previous.manualResetSeen, ...manualResetSeen };
   const result = buildQuota(input, previous, now, runningGpt, sources, allowAlerts);
   writeFileAtomicSync(path, JSON.stringify(result.doc, null, 2));
   return result;

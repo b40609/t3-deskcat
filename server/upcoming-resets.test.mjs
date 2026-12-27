@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { deadline, fromBackup, fromGemini, ResetSources } from "./reset-sources.mjs";
 import { buildQuota } from "./quota-smart.mjs";
 
@@ -237,6 +238,27 @@ test("withdrawn schedule cannot be replayed to authorize extra work",async()=>{
   assert.deepEqual(extraChoices(noon+2400,stale),[]);
   assert.equal(stale.codex.item,null);
 });
+
+for (const status of ["withdrawn","completed","canceled","cancelled"]) {
+  for (const badSchedule of [true,false]) test(status+" survives malformed "+(badSchedule?"schedule":"history")+" and replay",async()=>{
+    let data={scheduled_reset:third};
+    const feed=new ResetSources(null,{codex:async()=>fromBackup(data)});
+    await feed.refresh(providers,noon);
+    assert.equal(extraChoices(noon,feed.view(noon))[0].extra,true);
+    data=badSchedule
+      ? {scheduled_reset:{...third,tweet_url:undefined},latest_reset:{status,source:{url:third.tweet_url}}}
+      : {scheduled_reset:{status,tweet_url:third.tweet_url},latest_reset:{status,source:{url:"https://x.com/thsottiaux/status/"}}};
+    await feed.refresh(providers,noon+1200);
+    const closed=feed.view(noon+1200);
+    feed.cache=JSON.parse(JSON.stringify(feed.cache));
+    data={scheduled_reset:third};
+    await feed.refresh(providers,noon+3600);
+    const replayed=feed.view(noon+3600);
+    assert.deepEqual(extraChoices(noon+3600,replayed),[]);
+    assert.equal(closed.codex.item,null);
+    assert.equal(replayed.codex.item,null);
+  });
+}
 test("withdrawn latest post retires the matching schedule",async()=>{
   const poll=replay();
   await poll(noon,scheduled(third));
@@ -327,4 +349,55 @@ test("retained forecast cannot increase dispatch after refill or ignore current 
   assert.equal(sample(noon+7200,full,88,2).recommendations.heavy.length,0);
   assert.equal(sample(noon+7200,full,88,0).recommendations.heavy[0].urgent,false);
   assert.equal(sample(noon+7200,full,8,0).recommendations.heavy.length,0);
+});
+
+const iso=t=>new Date(t*1000).toISOString();
+test("manual forecasts expire at the earlier of their deadline and 48 hours, even after reload",()=>{
+  let previous={knownNextReset:{codex:iso(noon+365*86400),claude:iso(noon+hour)}};
+  for (const [elapsed,count] of [[0,2],[hour,1],[48*hour-1,1],[48*hour,0],[49*hour,0]]) {
+    const q=buildQuota([],previous,noon+elapsed,null,{});
+    assert.equal(q.view.notices.length,count);
+    assert.equal(Object.keys(q.doc.knownNextReset).length,count);
+    previous=JSON.parse(JSON.stringify(q.doc));
+  }
+});
+
+test("manual edits start a new lifetime only for the changed provider",()=>{
+  const far=iso(noon+90*hour);
+  const first=buildQuota([],{knownNextReset:{codex:far,claude:far}},noon,null,{}).doc;
+  first.knownNextReset.codex=iso(noon+91*hour);
+  const edited=buildQuota([],first,noon+24*hour,null,{}).doc;
+  assert.deepEqual(buildQuota([],edited,noon+48*hour,null,{}).doc.knownNextReset,{codex:iso(noon+91*hour)});
+  assert.deepEqual(buildQuota([],edited,noon+72*hour,null,{}).doc.knownNextReset,{});
+});
+
+// Exercise the actual update path without importing the server's startup code.
+test("getWarRoom failure keeps live manual notices, filters expired ones and does not dispatch",async()=>{
+  const src=readFileSync(new URL("./index.mjs",import.meta.url),"utf8");
+  const fn=src.slice(src.indexOf("async function updateSmartQuota("),src.indexOf("function evaluateNotifications("));
+  const state={settings:{}}, resetSources={view:()=>({})};
+  let offline=false;
+  const previous={knownNextReset:{codex:iso(noon+hour),claude:iso(noon+80*hour)}};
+  const deps={state,resetSources,buildQuota,CONFIG_DIR:"fixture",join:()=>"fixture",logLine(){},
+    readFileSync:()=>JSON.stringify({...previous,manualResetSeen:{}}),
+    getWarRoom:async()=>{if(offline) throw Error("offline"); return {};},gptCount:()=>0,
+    publishQuota:()=>buildQuota([],previous,noon,0,{})};
+  const update=Function(...Object.keys(deps),fn+";return updateSmartQuota;")(...Object.values(deps));
+  await update([],new Map(),noon);
+  assert.equal(state.upcoming.notices.length,2);
+  offline=true;
+  for (const [elapsed,count] of [[60,2],[hour,1],[48*hour-1,1],[48*hour,0]]) {
+    assert.deepEqual(await update([],new Map(),noon+elapsed),{});
+    assert.equal(state.upcoming.notices.length,count);
+    assert.equal(state.quotaHint,"");
+    assert.equal(state.upcoming.summary,"");
+  }
+  // First refresh after a restart may fail before the manual edit has been observed.
+  delete state.manualQuota;
+  await update([],new Map(),noon);
+  assert.equal(state.upcoming.notices.length,2);
+  await update([],new Map(),noon+48*hour);
+  assert.equal(state.upcoming.notices.length,0);
+  await update([],new Map(),noon+49*hour);
+  assert.equal(state.upcoming.notices.length,0);
 });

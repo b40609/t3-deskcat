@@ -70,13 +70,19 @@ export function fromBackup(data) {
   const s=data?.scheduled_reset;
   const last=data?.latest_reset;
   const url=last?.source?.url??last?.tweet_url;
-  if (s==null && url) return announcement("codex",last,url,last.text,true);
-  if (s===null) return null;
-  if (!s) throw Error("missing scheduled_reset");
-  const end=terminal("codex",last,url);
-  if (end) return end.id===original(s.tweet_url,"codex") ? end :
-    [end,announcement("codex",s,s.tweet_url,s.text)];
-  return announcement("codex",s,s.tweet_url,s.text);
+  // A malformed sibling must not turn a valid closure into a failed poll.
+  let scheduled, history, error;
+  try {
+    if (s) scheduled=announcement("codex",s,s.tweet_url,s.text);
+    else if (s!==null && !url) throw Error("missing scheduled_reset");
+  } catch (e) { error=e; }
+  try {
+    if (url) history=scheduled ? terminal("codex",last,url) : announcement("codex",last,url,last.text,true);
+  } catch (e) { error=e; }
+  if (scheduled && history && scheduled.id!==history.id) return [history,scheduled];
+  if (history || scheduled) return history || scheduled;
+  if (error) throw error;
+  return null;
 }
 export function fromGemini(data) {
   const s=data?.upcomingReset;
@@ -98,7 +104,8 @@ function recordsOf(feed,provider) {
   if (id && !closed(records[id]?.state)) records[id]={...old,id,checked:feed.checked,retired:records[id]?.retired};
   return records;
 }
-const expires = r => Math.min(r.posted+lifetime,(r.firstSeen??r.posted)+lifetime,r.latest_by??Infinity);
+export const resetExpiresAt = ({posted,firstSeen=posted,latest_by}) =>
+  Math.min((posted??Infinity)+lifetime,firstSeen+lifetime,latest_by??Infinity);
 const pending = r => ({...r,state:"pending",pending:true,confidence:"待確認"});
 
 function refreshed(provider,previous,result,now) {
@@ -116,7 +123,7 @@ function refreshed(provider,previous,result,now) {
       continue;
     }
     const firstSeen=old?.firstSeen??now, retired=old?.retired??[];
-    if (old && (expires(old)<=now || retired.includes(item.latest_by))) continue;
+    if (old && (resetExpiresAt(old)<=now || retired.includes(item.latest_by))) continue;
     const confirmed=item.state==="confirmed" && item.posted<=firstSeen && item.latest_by>now;
     if (!confirmed && old?.source_url) continue;
     if (old?.latest_by && old.latest_by!==item.latest_by) retired.push(old.latest_by);
@@ -153,7 +160,7 @@ export class ResetSources {
     for(const p of Object.keys(authors)){
       const s=this.cache[p];
       const items=Object.values(recordsOf(s,p))
-        .filter(r=>original(r.source_url,p) && !closed(r.state) && expires(r)>now)
+        .filter(r=>original(r.source_url,p) && !closed(r.state) && resetExpiresAt(r)>now)
         .map(r=>r.state==="confirmed" && r.posted<=now ? r : pending(r))
         .sort((a,b)=>b.posted-a.posted);
       const item=items[0]??null;
