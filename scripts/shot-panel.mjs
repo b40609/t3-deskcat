@@ -367,13 +367,21 @@ if (args.includes("--codex-confirm")) {
 if (args.includes("--reset-fixture")) {
   const replay = JSON.parse(readFileSync(args[args.indexOf("--reset-fixture")+1],"utf8"));
   const before = { ...snapshot };
-  Object.assign(snapshot, { accounts:replay.accounts, upcoming:replay.view, quotaHint:replay.hint });
+  Object.assign(snapshot, { accounts:replay.accounts, upcoming:replay.view, quotaHint:replay.hint,
+    dispatchPause:replay.dispatchPause });
   for (const [engine,options,path,file] of [
     [chromium,{viewport:{width:400,height:760},deviceScaleFactor:2},"/panel.html?host=desktop","reset-desktop.png"],
     [webkit,devices["iPhone 15"],"/panel.html","reset-phone.png"],
   ]) {
     const {browser,page,errors} = await open(engine,options,path);
     const card = page.locator("#quota-hint");
+    if (snapshot.dispatchPause) {
+      const headline=await card.innerText();
+      const picks=await page.locator("#sec-picks").isVisible();
+      report.checks[file]={headline,picks};
+      if (picks || !headline.includes(snapshot.dispatchPause) || !headline.includes("預告"))
+        throw Error("pause reason or reset forecast missing, or picks still visible");
+    }
     await card.locator("summary").click();
     await card.locator("a").first().waitFor({timeout:5000});
     if (!((await card.innerText()).includes(replay.view.notices[0].text)) || errors.length ||
@@ -386,7 +394,7 @@ if (args.includes("--reset-fixture")) {
     report.shots.push(shot);
     await browser.close();
   }
-  Object.assign(snapshot,before);
+  Object.assign(snapshot,before,{dispatchPause:before.dispatchPause});
 }
 
 // ---- desktop panel (Chromium ~ WebView2)

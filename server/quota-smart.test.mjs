@@ -111,7 +111,13 @@ test("manual known deadline survives round trip, reservations, model limits and 
   assert.equal(r.reviewByAuthor.codex[0].accountId,"ag:a");
   assert.equal(doc.accounts[2].weeklyReserve,10);
   assert.equal(snapshot([acc(at("30T00:00:00"),35,{provider:"claude"})],null,at("30T00:00:00")).doc.accounts[0].weeklyReserve,5);
-  for (const count of [2,3,null]) assert.deepEqual(snapshot(rows,doc,t,count).doc.recommendations.heavy.map(x=>x.accountId),["ag:a","claude:c"]);
+  for (const count of [2,3]) assert.deepEqual(snapshot(rows,doc,t,count).doc.recommendations.heavy.map(x=>x.accountId),["ag:a","claude:c"]);
+  for (const count of [null,-1,NaN,0.5]) {
+    const {doc:paused,hint}=snapshot(rows,doc,t,count);
+    const {small,normal,heavy,reviewByAuthor}=paused.recommendations;
+    for (const picks of [small,normal,heavy,...Object.values(reviewByAuthor)]) assert.deepEqual(picks,[]);
+    assert.equal(hint,"工作負載讀不到，暫停派工");
+  }
   doc.knownNextReset = {antigravity:"2026-12-27T06:00:00+08:00"};
   const edited = snapshot(rows,restart(doc),t).doc;
   assert.equal(edited.recommendations.heavy[0].accountId,"ag:a");

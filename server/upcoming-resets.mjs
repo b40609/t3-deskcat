@@ -94,11 +94,11 @@ export function describePlan(doc, previous, name, now, allowAlerts) {
     if (Number.isFinite(last)) sent[key] = last;
     const eligible = task => doc.recommendations[task].find(c=>c.accountId===r.accountId);
     const heavy=eligible("heavy");
-    const advice = a.blockReason ? a.status : a.stale ? "先更新額度再派工" : r.window.startsWith("3P") || r.window.startsWith("Argon") ?
+    const advice = doc.dispatchPause || (a.blockReason ? a.status : a.stale ? "先更新額度再派工" : r.window.startsWith("3P") || r.window.startsWith("Argon") ?
       "先確認該模型雙窗" : heavy?.extra ? "這個帳號可以加派 1 件" :
       heavy && (!r.window.startsWith("Wk ") || r.remainingPercent>=a.weeklyReserve+doc.estimatedCost5hWeekly.heavy[1]) ?
       "現在可派重活"+(a.provider==="claude"?" "+(r.window.startsWith("Wk ")?r.window.slice(3):heavy.model):"") :
-      eligible("normal") ? "可派一般工作" : eligible("small") ? "可派小修改" : "先確認餘額或換帳號";
+      eligible("normal") ? "可派一般工作" : eligible("small") ? "可派小修改" : "先確認餘額或換帳號");
     r.action=advice;
     if (!allowAlerts || stage==null || last<=stage || (!(announced && last==null) &&
         (!r.remainingPercent || r.remainingPercent<cfg.minRemaining))) continue;
@@ -132,11 +132,14 @@ export function describePlan(doc, previous, name, now, allowAlerts) {
   });
   const refill=doc.accounts.flatMap(a=>a.recentResets).filter(e=>e.after===100 && e.before<100)
     .sort((a,b)=>b.to-a.to)[0];
-  if (refill && notices.length) {
-    const n=notices[0];
-    summary=name(refill.accountId).slice(0,12)+" "+windowName(refill.label)+"已補滿 · "+when(refill.to)+"\n"+
-      labels[n.provider]+" 預告"+(n.latest_by?"最晚 "+when(n.latest_by):"時間待確認")+
-      (n.latest_by && noticesView[0].pending?" · 待確認":"")+(notices.length>1?" 等 "+notices.length+" 則":"");
+  const n=notices[0];
+  const forecast=n ? labels[n.provider]+" 預告"+(n.latest_by?"最晚 "+when(n.latest_by):"時間待確認")+
+    (n.latest_by && noticesView[0].pending?" · 待確認":"")+(notices.length>1?" 等 "+notices.length+" 則":"") : "";
+  if (doc.dispatchPause) {
+    const status=[refill?"已補滿":"",forecast].filter(Boolean).join(" · ");
+    summary=[doc.dispatchPause,status].filter(Boolean).join("\n");
+  } else if (refill && n) {
+    summary=name(refill.accountId).slice(0,12)+" "+windowName(refill.label)+"已補滿 · "+when(refill.to)+"\n"+forecast;
   }
   const errors = Object.entries(sourceStatus).filter(([,s])=>s!=="ok").map(([p,s])=>labels[p]+" 預告"+s).join(" · ");
   const fixed = rows.filter(r=>r.kind==="scheduled").map(r=>when(r.at)+" · "+describe(r)+" · 倒數 "+left(Math.ceil((r.at-now)/60)));

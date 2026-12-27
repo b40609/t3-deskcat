@@ -144,7 +144,7 @@ function makeHudItem(
  * `ranking.rs` (P2-6).
  */
 export function selectHudItems(snap: DashboardSnapshot | null, activeId: string | null): HudItem[] {
-  if (!snap) return [];
+  if (!snap || snap.dispatchPause) return [];
   const s = snap.settings;
   const visible = prepareRankableAccounts(snap.accounts, s);
   if (visible.length === 0) return [];

@@ -1,8 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { prepareRankableAccounts, selectHudPicks, selectRankedPicks } from "../shared/ranking.mjs";
 import { deadline, fromBackup, fromGemini, ResetSources } from "./reset-sources.mjs";
-import { buildQuota } from "./quota-smart.mjs";
+import { buildQuota, gptCount, publishQuota } from "./quota-smart.mjs";
 
 const sec = s => Date.parse(s)/1000;
 const hour = 3600, by = sec("2026-12-27T08:00:00+08:00"), now=by-20*hour;
@@ -371,33 +374,106 @@ test("manual edits start a new lifetime only for the changed provider",()=>{
   assert.deepEqual(buildQuota([],edited,noon+72*hour,null,{}).doc.knownNextReset,{});
 });
 
-// Exercise the actual update path without importing the server's startup code.
-test("getWarRoom failure keeps live manual notices, filters expired ones and does not dispatch",async()=>{
+// Exercise the server functions with a private quota file, without starting the server.
+const pause="工作負載讀不到，暫停派工";
+test("unknown workload keeps the refill event, forecast and reminder together",()=>{
+  const feed=source(scheduled(third));
+  const row=(time,n)=>({id:"codex:a",provider:"codex",name:"A",status:"ok",updatedAt:time,
+    primaryWindows:[win("5h",95,noon+hour),win("Wk",n,noon+3*86400)]});
+  const prior=buildQuota([row(noon-600,45)],null,noon-600,0,{}).doc;
+  const result=buildQuota([row(noon,100)],prior,noon,null,feed);
+  assert.equal(result.events[0].after,100);
+  assert.match(result.view.summary,/工作負載讀不到，暫停派工\n已補滿.*預告.*12\/28 08:00/);
+  assert.equal(result.view.notices[0].url,third.tweet_url);
+  assert.doesNotMatch(JSON.stringify(result.alerts),/可派|加派|換帳號/);
+});
+
+function quotaFixture(t,knownNextReset={}) {
+  const dir=mkdtempSync(join(tmpdir(),"deskcat-load-"));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const path=join(dir,"quota.json");
+  const read=()=>JSON.parse(readFileSync(path,"utf8"));
+  const save=doc=>writeFileSync(path,JSON.stringify(doc));
+  save({knownNextReset});
   const src=readFileSync(new URL("./index.mjs",import.meta.url),"utf8");
-  const fn=src.slice(src.indexOf("async function updateSmartQuota("),src.indexOf("function evaluateNotifications("));
-  const state={settings:{}}, resetSources={view:()=>({})};
-  let offline=false;
-  const previous={knownNextReset:{codex:iso(noon+hour),claude:iso(noon+80*hour)}};
-  const deps={state,resetSources,buildQuota,CONFIG_DIR:"fixture",join:()=>"fixture",logLine(){},
-    readFileSync:()=>JSON.stringify({...previous,manualResetSeen:{}}),
-    getWarRoom:async()=>{if(offline) throw Error("offline"); return {};},gptCount:()=>0,
-    publishQuota:()=>buildQuota([],previous,noon,0,{})};
-  const update=Function(...Object.keys(deps),fn+";return updateSmartQuota;")(...Object.values(deps));
-  await update([],new Map(),noon);
-  assert.equal(state.upcoming.notices.length,2);
-  offline=true;
-  for (const [elapsed,count] of [[60,2],[hour,1],[48*hour-1,1],[48*hour,0]]) {
-    assert.deepEqual(await update([],new Map(),noon+elapsed),{});
-    assert.equal(state.upcoming.notices.length,count);
-    assert.equal(state.quotaHint,"");
-    assert.equal(state.upcoming.summary,"");
+  const slice=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
+  const functions=slice("function rankableAccounts(","function computeOverallScore(")+
+    slice("async function updateSmartQuota(","function evaluateNotifications(");
+  function start() {
+    const state={settings:{picksPinActive:true},activeAccountId:"ag:a",credStamps:new Map(),agyProfileSignedIn:{}};
+    let room,write;
+    const deps={state,resetSources:{view:()=>({})},buildQuota,CONFIG_DIR:dir,join,readFileSync,logLine(){},
+      agyRefresher:{lastAttemptAt:new Map()},isHidden:()=>false,displayName:(_,a)=>a.name,inQuietHours:()=>false,
+      prepareRankableAccounts,selectHudPicks,selectRankedPicks,toSmartPick:(_,e)=>e.acc.id,
+      getWarRoom:async()=>{if(room instanceof Error) throw room; return room;},gptCount,
+      publishQuota:(path,input,now,count,sources,allow)=>publishQuota(path,input,now,count,sources,allow,write)};
+    const [update,panel,hud]=Function(...Object.keys(deps),functions+
+      ";return [updateSmartQuota,computePicks,computeHudPicks];")(...Object.values(deps));
+    return async (time,mode="ok")=>{
+      room={present:true,schema_version:2,running_complete:true,running:[],generated_at:iso(time)};
+      if(mode==="null") room=null;
+      if(mode==="throw") room=Error("offline");
+      if(mode==="stale") room.generated_at=iso(time-901);
+      if(mode==="incomplete") room.running_complete=false;
+      write=mode==="disk"?()=>{throw Object.assign(Error("full"),{code:"ENOSPC"});}:undefined;
+      const rows=["antigravity","codex","claude"].map((provider,i)=>({
+        id:["ag:a","codex:b","claude:c"][i],name:provider,provider,status:"ok",updatedAt:time,effectiveRemaining:90,
+        primaryWindows:[win("5h",90,time+hour),win("Wk",90,time+10*hour)]}));
+      const {alerts}=await update(rows,new Map(),time,true);
+      return {state,alerts,doc:read(),panel:panel(rows,state.settings,{},time),hud:hud(rows,state.settings,{},time)};
+    };
   }
-  // First refresh after a restart may fail before the manual edit has been observed.
-  delete state.manualQuota;
-  await update([],new Map(),noon);
+  return {start,read,save};
+}
+
+for (const mode of ["null","throw","stale","incomplete"]) test("unknown workload pauses every outlet, then recovers: "+mode,async t=>{
+  const {start,read,save}=quotaFixture(t,{codex:iso(noon+hour)});
+  const update=start();
+  const before=await update(noon);
+  assert.ok(before.doc.recommendations.heavy.length && before.panel.length && before.hud.length);
+  const edit=read();
+  edit.knownNextReset.claude=iso(noon+2*hour);
+  save(edit);
+  const {state,alerts,doc,panel,hud}=await update(noon+60,mode);
   assert.equal(state.upcoming.notices.length,2);
-  await update([],new Map(),noon+48*hour);
-  assert.equal(state.upcoming.notices.length,0);
-  await update([],new Map(),noon+49*hour);
-  assert.equal(state.upcoming.notices.length,0);
+  assert.equal(doc.generatedAt,noon+60);
+  assert.equal(doc.runningGpt,null);
+  assert.equal(state.quotaHint,pause);
+  assert.ok(state.upcoming.summary.includes(pause));
+  assert.deepEqual(panel,[]);
+  assert.deepEqual(hud,[]);
+  const {small,normal,heavy,reviewByAuthor}=doc.recommendations;
+  for (const picks of [small,normal,heavy,...Object.values(reviewByAuthor)]) assert.deepEqual(picks,[]);
+  assert.ok(alerts.some(([,body])=>body.includes(pause)));
+  assert.doesNotMatch(JSON.stringify([alerts,doc.upcoming_resets]),/可派|加派|換帳號/);
+  const resumed=await update(noon+120);
+  assert.ok(resumed.doc.recommendations.heavy.length && resumed.panel.length && resumed.hud.length);
+  assert.match(resumed.state.quotaHint,/重活先給/);
+});
+
+test("first workload failure persists manual deadlines through reload and recovery",async t=>{
+  const {start,read}=quotaFixture(t,{codex:iso(noon+hour),claude:iso(noon+72*hour)});
+  const update=start();
+  assert.equal((await update(noon,"throw")).state.upcoming.notices.length,2);
+  assert.equal(read().manualResetSeen.claude.firstSeen,noon);
+  assert.equal((await update(noon+hour,"throw")).state.upcoming.notices.length,1);
+  assert.equal((await start()(noon+48*hour-1,"throw")).state.upcoming.notices.length,1);
+  assert.equal((await start()(noon+48*hour,"throw")).state.upcoming.notices.length,0);
+  const reload=start();
+  assert.equal((await reload(noon+49*hour,"throw")).state.upcoming.notices.length,0);
+  assert.equal((await reload(noon+50*hour)).state.upcoming.notices.length,0);
+});
+
+test("quota write failure shows an error, keeps notices and suspends picks until recovery",async t=>{
+  const {start}=quotaFixture(t,{codex:iso(noon+hour)});
+  const update=start();
+  const before=await update(noon);
+  const failed=await update(noon+60,"disk");
+  assert.match(failed.state.quotaHint,/更新失敗/);
+  assert.match(failed.state.upcoming.summary,/更新失敗/);
+  assert.equal(failed.state.upcoming.notices.length,1);
+  assert.deepEqual(failed.doc,before.doc);
+  assert.deepEqual(failed.panel,[]);
+  assert.deepEqual(failed.hud,[]);
+  assert.ok((await update(noon+120)).hud.length);
 });
