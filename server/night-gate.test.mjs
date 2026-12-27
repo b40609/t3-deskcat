@@ -50,6 +50,13 @@ function fixture(t) {
 }
 
 const cases=[
+  ["weekly reset past seven days","reserve-window-unknown",f=>{
+    f.q.accounts[1].windows[1].resetAt=f.v.accounts[1].windows[1].resetsAt=f.now+7*86400+1;
+  }],
+  ["reserve week missing used","reserve-window-unknown",f=>delete f.v.accounts[1].windows[1].usedPercent],
+  ["global work with no assigned instance","load",f=>f.q.runningGpt=1],
+  ["model absent from approval","not-approved",f=>delete f.job.model],
+  ["approval model differs","not-approved",f=>f.job.model="other"],
   ["expired milliseconds in both files","target-window-unknown",f=>{
     f.q.accounts[0].windows[0].resetAt=f.v.accounts[0].windows[0].resetsAt=(f.now-60)*1000;
   }],
@@ -117,6 +124,26 @@ test("night gate rejects an unapproved model even when CLI and approval agree",a
   f.job.model="different-model";
   f.write();
   assert.deepEqual(await f.run(undefined,undefined,undefined,[],[f.job.model]),[1,"not-approved"]);
+});
+
+test("CLI model is mandatory and rejects trailing arguments",async t=>{
+  const f=fixture(t);
+  f.write();
+  for(const args of [[],["other"],[f.job.model,"other"]])
+    assert.deepEqual(await f.run(undefined,undefined,undefined,[],args),[1,"not-approved"]);
+});
+
+test("global count matches bound instances, while an unbound native profile mirrors the total",async t=>{
+  const f=fixture(t);
+  f.q.runningGpt=1;
+  for(const id of ["c","native"]){
+    const accountId="codex:"+id;
+    f.q.accounts.push({...f.q.accounts[0],accountId,identity:id,activeGpt:1});
+    f.v.accounts.push({...f.v.accounts[0],accountId,canonicalId:id,sourceKind:id==="c"?"t3":"native_cli",
+      bindings:id==="c"?{t3InstanceId:id}:{}});
+  }
+  f.write();
+  assert.deepEqual(await f.run(),[0,"allow"]);
 });
 
 test("night gate fails closed on missing approval, corrupt snapshot and missing AppData",async t=>{

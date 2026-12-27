@@ -261,6 +261,10 @@ test("withdrawn latest post retires the matching schedule",async()=>{
     source:{url:third.tweet_url},text:third.text,status:"withdrawn"}});
   assert.equal((await poll(noon+1200,result)).codex.item,null);
 });
+test("withdrawal beats a simultaneous stale schedule for the same post",async()=>{
+  const item=fromBackup({scheduled_reset:third,latest_reset:{tweet_url:third.tweet_url,status:"withdrawn"}});
+  assert.equal((await replay()(noon,item)).codex.item,null);
+});
 test("broken supplied date cannot authorize extra work",async()=>{
   const sources=await replay()(noon,scheduled({...third,scheduled_for:"broken"}));
   assert.deepEqual(extraChoices(noon,sources),[]);
@@ -280,4 +284,54 @@ test("a post dated 30 years ahead cannot survive a year of polling",async()=>{
   const item=scheduled({...third,tweet_url:postUrl(noon+30*year),text:"Reset soon"});
   await poll(noon,item);
   assert.equal((await poll(noon+year,item)).codex.item,null);
+});
+
+test("completion, stale repost and old withdrawal cannot replace a different live notice",async()=>{
+  const poll=replay();
+  const a={...third,tweet_url:postUrl(noon-7200)};
+  const b={...third,tweet_url:postUrl(noon-3600)};
+  await poll(noon,scheduled(a));
+  await poll(noon+1200,scheduled({...a,status:"completed"}));
+  assert.equal((await poll(noon+2400,scheduled(a))).codex.item,null);
+  await poll(noon+3600,scheduled(b));
+  const old=fromBackup({scheduled_reset:null,latest_reset:{tweet_url:a.tweet_url,status:"cancelled"}});
+  assert.equal((await poll(noon+4800,old)).codex.item.source_url,b.tweet_url);
+  assert.equal((await poll(noon+6000,scheduled(a))).codex.item.source_url,b.tweet_url);
+});
+test("valid reschedule retires its previous time even across cache reload",async()=>{
+  const poll=replay();
+  await poll(noon,scheduled(third));
+  const later={...third,scheduled_for:"2026-12-28T00:45:00Z",text:"Reset lands tomorrow by 4:45pm PST."};
+  assert.equal((await poll(noon+1200,scheduled(later))).codex.item.latest_by,next+2700);
+  const replayed=await poll(noon+2400,scheduled(third));
+  assert.equal(replayed.codex.item.latest_by,next+2700);
+  assert.deepEqual(extraChoices(noon+2400,replayed),[]);
+});
+test("unverified time cannot renew confirmation or affect dispatch",async()=>{
+  for (const scheduled_for of [null,undefined,"2026-12-28T00:00:00","2026-12-27T24:00:00Z","2026-12-28T00:00:00.001Z"]){
+    const poll=replay();
+    await poll(noon,scheduled(third));
+    const sources=await poll(noon+1200,scheduled({...third,scheduled_for}));
+    assert.equal(sources.codex.checked,noon);
+    assert.equal(sources.codex.item.confidence,"待確認");
+    assert.deepEqual(extraChoices(noon+1200,sources),[]);
+  }
+});
+test("even repeated future-dated undated polls expire 48h after first sighting",async()=>{
+  const poll=replay(), item=scheduled({...third,tweet_url:postUrl(noon+hour),text:"Reset soon"});
+  assert.equal((await poll(noon,item)).codex.status,"待確認");
+  assert.equal((await poll(noon+47*hour,item)).codex.item.firstSeen,noon);
+  assert.equal((await poll(noon+48*hour,item)).codex.item,null);
+});
+test("unattributed refill keeps a differently phrased forecast informational only",async()=>{
+  const data={...third,text:"Limits are back — expect fresh capacity tomorrow by 4pm PT."};
+  const sources=await replay()(noon-600,scheduled(data));
+  const before=run(noon-600,null,25,sources);
+  const after=run(noon,before.doc,100,sources);
+  assert.equal(after.doc.upcoming_resets.find(r=>r.kind==="announced").latest_by,next);
+  assert.equal(after.doc.accounts[0].announcedBy,undefined);
+  assert.match(after.view.notices[0].text,/待確認/);
+  const history=fromBackup({scheduled_reset:null,latest_reset:{source:{url:data.tweet_url},text:data.text}});
+  assert.equal(history.latest_by,next);
+  assert.equal(history.pending,true);
 });

@@ -7,10 +7,13 @@ const validId = id => typeof id === "string" && /^[a-z0-9][a-z0-9_-]{0,79}$/.tes
 const present = value => typeof value === "string" && value.trim().length > 0;
 const fresh = (time, now, age) => Number.isSafeInteger(time) && time <= now && now - time <= age;
 const percent = n => Number.isFinite(n) && n >= 0 && n <= 100;
+const model = "gpt-6.3-astra high";
+const windows = [["5h",5*3600],["Wk",7*86400]];
 
 function approved(job, id, instance, now) {
   if (!validId(id) || job?.id !== id || job.approved !== true || job.readOnly !== true ||
-      !present(instance) || job.target?.instance !== instance) return "not-approved";
+      !present(instance) || job.target?.instance !== instance || job.model !== model ||
+      process.argv.length !== 5 || process.argv[4] !== model) return "not-approved";
   if (job.state !== "ready") return "not-ready";
   if (!Number.isSafeInteger(job.from) || !Number.isSafeInteger(job.until) ||
       job.from > now || now >= job.until || job.until - job.from > 8*3600) return "outside-window";
@@ -22,7 +25,32 @@ function approved(job, id, instance, now) {
   return null;
 }
 
-function checkAccount(pin, quota, contract, now, cost) {
+// gptCount without an instance returns the global count. Count each bound
+// instance once, and refuse missing or overlapping attribution.
+function consistentLoad(quota,contract) {
+  const instances=new Set();
+  let sum=0;
+  for (const a of quota.accounts) {
+    if (a.provider !== "codex") {
+      if (a.activeGpt!=null || a.accountId?.startsWith("codex:")) return false;
+      continue;
+    }
+    const profiles=contract.accounts.filter(p=>p.accountId===a.accountId);
+    if (profiles.length!==1 || profiles[0].provider!=="codex" ||
+        !Number.isSafeInteger(a.activeGpt) || a.activeGpt<0 || a.activeGpt>quota.runningGpt) return false;
+    const p=profiles[0], instance=p.bindings?.t3InstanceId;
+    if (!present(instance)) {
+      if (p.sourceKind!=="native_cli" || a.activeGpt!==quota.runningGpt) return false;
+      continue;
+    }
+    if (instances.has(instance)) return false;
+    instances.add(instance);
+    sum+=a.activeGpt;
+  }
+  return sum===quota.runningGpt;
+}
+
+function checkAccount(pin, quota, contract, now) {
   if (!present(pin.id) || !pin.id.startsWith("codex:") || !present(pin.identity)) return "identity";
   const rows = quota.accounts.filter(a => a.accountId === pin.id || a.identity === pin.identity);
   const profiles = contract.accounts.filter(a => a.accountId === pin.id || a.bindings?.t3InstanceId === pin.instance);
@@ -37,18 +65,19 @@ function checkAccount(pin, quota, contract, now, cost) {
   if (p.updatedAt !== a.readAt || !fresh(a.readAt, Math.min(quota.generatedAt, contract.generatedAt), 1200) ||
       !fresh(a.readAt, now, Math.min(quota.maxAgeSeconds, 1200))) return "stale";
   const reserves = [quota.reserve5h, a.weeklyReserve];
-  for (const [i,label] of ["5h","Wk"].entries()) {
-    const windows = a.windows.filter(w => w.label === label);
+  const balances=[];
+  for (const [i,[label,span]] of windows.entries()) {
+    const matches = a.windows.filter(w => w.label === label);
     const primary = p.windows.filter(w => w.label === label);
-    const [w] = windows, [x] = primary;
-    if (windows.length !== 1 || primary.length !== 1 || x.isPrimary !== true || w.readAt !== a.readAt ||
-        !Number.isSafeInteger(w.resetAt) || w.resetAt <= now || x.resetsAt !== w.resetAt ||
+    const [w] = matches, [x] = primary;
+    if (matches.length !== 1 || primary.length !== 1 || x.isPrimary !== true || w.readAt !== a.readAt ||
+        !Number.isSafeInteger(w.resetAt) || w.resetAt <= now || w.resetAt > w.readAt+span || x.resetsAt !== w.resetAt ||
         !percent(w.remainingPercent) || x.remainingPercent !== w.remainingPercent ||
+        !percent(x.usedPercent) || Math.abs(x.usedPercent+w.remainingPercent-100)>1e-8 ||
         !percent(reserves[i])) return "window-unknown";
-    // Keep at least half of each window, even after a heavy task. Ignore forecasts.
-    if (w.remainingPercent < cost[i] + Math.max(50, reserves[i])) return "low-" + label;
+    balances.push(w.remainingPercent-Math.max(50,reserves[i]));
   }
-  return null;
+  return balances;
 }
 
 function quotaDecision(job, quota, contract, now) {
@@ -61,14 +90,19 @@ function quotaDecision(job, quota, contract, now) {
   const cost = quota.estimatedCost5hWeekly?.heavy;
   if (!Array.isArray(cost) || cost.length !== 2 || !percent(cost[0]) || !percent(cost[1]) ||
       cost[0] < 15 || cost[1] < 5) return "cost-unknown";
-  const worker = checkAccount(job.target,quota,contract,now,cost);
-  if (worker) return "target-" + worker;
-  const spare = checkAccount(job.reserve,quota,contract,now,[0,0]);
-  if (spare) return "reserve-" + spare;
+  const worker = checkAccount(job.target,quota,contract,now);
+  if (typeof worker==="string") return "target-" + worker;
+  const spare = checkAccount(job.reserve,quota,contract,now);
+  if (typeof spare==="string") return "reserve-" + spare;
+  if (!consistentLoad(quota,contract)) return "load";
   for (const pin of [job.target,job.reserve]) {
     const picks=quota.recommendations.heavy.filter(r => r.accountId === pin.id);
-    if (picks.length !== 1 || picks[0].model !== "gpt-6.3-astra high" || picks[0].extra !== false)
+    if (picks.length !== 1 || picks[0].model !== job.model || picks[0].extra !== false)
       return "not-recommended";
+  }
+  for (const [i,[label]] of windows.entries()) {
+    if (worker[i]<cost[i]) return "target-low-"+label;
+    if (spare[i]<0) return "reserve-low-"+label;
   }
   return null;
 }

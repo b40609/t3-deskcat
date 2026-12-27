@@ -7,7 +7,7 @@ const authors = {codex:["thsottiaux"],antigravity:["_mohansolo","antigravity"]};
 const epoch = s => Date.parse(s)/1000;
 function original(url,p) {
   const m = typeof url==="string" && /^https:\/\/x\.com\/(\w+)\/status\/(\d{15,22})$/.exec(url);
-  return m && authors[p].includes(m[1]) ? m[2] : null;
+  return m && authors[p].includes(m[1]) ? BigInt(m[2]).toString() : null;
 }
 
 const pacific = new Intl.DateTimeFormat("en-US",{timeZone:"America/Los_Angeles",hour:"numeric",hourCycle:"h23"});
@@ -28,46 +28,73 @@ export function deadline(text, posted) {
   return candidates.length===1 && candidates[0]>posted ? candidates[0] : null;
 }
 
-// null is an empty poll. Only explicit terminal evidence invalidates the cache.
-export const CLEAR = Symbol("terminal reset status");
-const terminal = s => ["cancelled","canceled","withdrawn","expired","completed"].includes(s?.status);
-const active = (item,provider,now) => item && original(item.source_url,provider) &&
-  (item.latest_by??item.posted+172800)>now;
+// A missing schedule is not a retraction. A terminal observation is scoped
+// to a post, even if it came from the history part of the response.
+export const CLEAR = Symbol("unidentified terminal reset");
+const lifetime = 48*3600;
+const closed = state => ["withdrawn","completed","expired"].includes(state);
 
-// Keep this deliberately narrow when recovering a future event from history.
-export const mentionsFollowUp = text => /\b(another|again|third|one more|next (?:one|reset|refill))\b/i.test(text);
-
-function announcement(provider,text,url,supplied) {
+function post(provider,url) {
   const id=original(url,provider);
-  if (!id || typeof text!=="string") throw Error("invalid announcement");
-  if (/\b(cancelled|canceled|banked|redeem|withdrawn)\b/i.test(text)) return CLEAR;
-  const posted=Number((BigInt(id)>>22n)+1288834974657n)/1000;
-  const parsed=deadline(text,posted);
-  const latest_by=Number.isFinite(supplied) && parsed!==supplied ? null : parsed;
-  return {source_level:"backup",source_url:url,posted,latest_by,text:text.slice(0,500),
-    confidence:latest_by?"最晚時間":"待確認"};
+  if (!id) throw Error("invalid announcement URL");
+  return {id,source_url:url,posted:Number((BigInt(id)>>22n)+1288834974657n)/1000};
+}
+
+function terminal(provider,s,url,text) {
+  const status=String(s.status??"").toLowerCase();
+  let state;
+  if (["cancelled","canceled","withdrawn"].includes(status) ||
+      /\b(cancelled|canceled|withdrawn)\b/i.test(text)) state="withdrawn";
+  else if (status==="expired") state="expired";
+  else if (["completed","confirmed"].includes(status) || s.reset_type==="banked" ||
+           /\b(banked|redeem)\b/i.test(text)) state="completed";
+  if (state) return url ? {...post(provider,url),state} : CLEAR;
+}
+
+// Date.parse normalizes impossible calendar dates and accepts local times.
+// Only an explicit instant can corroborate the separately parsed post text.
+function suppliedTime(s) {
+  if (typeof s!=="string" || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/.test(s)) return null;
+  const date=s.slice(0,10), day=new Date(date+"T00:00:00Z");
+  return Number.isFinite(day.valueOf()) && day.toISOString().startsWith(date) ? epoch(s) : null;
+}
+
+function announcement(provider,s,url,text,history=false) {
+  const end=terminal(provider,s,url,text);
+  if (end) return end;
+  if (typeof text!=="string") throw Error("invalid announcement");
+  const origin=post(provider,url);
+  const parsed=deadline(text,origin.posted);
+  if (history && (!parsed || !/\btomorrow\b/i.test(text))) return null;
+  const supplied=suppliedTime(s.scheduled_for);
+  const verified=!history && parsed!==null && parsed===supplied;
+  const latest_by=history || verified || s.scheduled_for==null ? parsed : null;
+  // Require a standalone schedule, not the absence of known follow-up words.
+  const singleEvent=verified && /^(?:\w+ )?reset (?:landing|lands|arrives) (?:today|tomorrow) by \d{1,2}(?::\d\d)?\s*(?:am|pm)\s*(?:PST|PDT|PT)\.?$/i.test(text.trim());
+  return {...origin,source_level:"backup",latest_by,singleEvent,text:text.slice(0,500),
+    state:verified?"confirmed":"pending",pending:!verified,confidence:verified?"最晚時間":"待確認"};
 }
 
 export function fromBackup(data) {
   const s=data?.scheduled_reset;
+  const last=data?.latest_reset;
+  const url=last?.source?.url??last?.tweet_url;
   if (s===null) {
-    // Sometimes the source moves the entire post into latest_reset when only
-    // its first refill landed. Never promote that text to a firm schedule.
-    const last=data.latest_reset;
-    if (!last?.source?.url || !mentionsFollowUp(last.text) ||
-        terminal(last) || last.reset_type==="banked") return null;
-    const item=announcement("codex",last.text,last.source.url);
-    return item.latest_by ? {...item,confidence:"待確認",pending:true} : null;
+    if (!url) return null;
+    return announcement("codex",last,url,last.text,true);
   }
   if (!s) throw Error("missing scheduled_reset");
-  if (terminal(s) || s.status==="confirmed" || s.reset_type==="banked") return CLEAR;
-  return announcement("codex",s.text,s.tweet_url,epoch(s.scheduled_for));
+  if (url && original(url,"codex")===original(s.tweet_url,"codex")) {
+    const end=terminal("codex",last,url,last.text);
+    if (end?.state==="withdrawn") return end;
+  }
+  return announcement("codex",s,s.tweet_url,s.text);
 }
 export function fromGemini(data) {
   const s=data?.upcomingReset;
   if (s===null) return null;
-  if (terminal(s)) return CLEAR;
-  return announcement("antigravity",s?.quoteText??s?.rawText,s?.url??s?.sourceUrl,epoch(s?.scheduled_for));
+  if (!s) throw Error("missing upcomingReset");
+  return announcement("antigravity",s,s.url??s.sourceUrl,s.quoteText??s.rawText);
 }
 async function json(url) {
   const res=await fetch(url,{signal:AbortSignal.timeout(10000),redirect:"error",credentials:"omit"});
@@ -76,17 +103,62 @@ async function json(url) {
 }
 export async function backup(){ return fromBackup((await json(backupUrl)).data); }
 
+function active(item,provider,now) {
+  return item && original(item.source_url,provider) && !closed(item.state) &&
+    item.posted<=now+lifetime && now<Math.min(item.posted+lifetime,
+      (item.firstSeen??item.posted)+lifetime, item.latest_by??Infinity);
+}
+
+function pending(item) {
+  return {...item,state:"pending",pending:true,confidence:"待確認"};
+}
+
 function refreshed(provider,previous,result,now) {
-  const poll={next:now+1200,checked:now};
-  if (result===CLEAR) return {...poll,item:null,closedAt:now};
-  if (result && !result.pending) return {...poll,item:result};
-  // Empty polls must not renew the expiry or last positive observation.
-  if (active(previous?.item,provider,now)) {
-    return {...poll,checked:previous.checked,item:{...previous.item,pending:true,confidence:"待確認"}};
+  // Keep compact per-post records until even a replay is too old to display.
+  const records=structuredClone(previous?.records??{});
+  for (const [id,r] of Object.entries(records)) {
+    if (r.posted+lifetime<=now) delete records[id];
+    else if (!closed(r.state) && (r.firstSeen+lifetime<=now || (r.deadline??Infinity)<=now)) r.state="expired";
   }
-  const closedAt=previous?.item?.posted ?? previous?.closedAt;
-  const fallback=active(result,provider,now) && result.posted>(closedAt??0);
-  return fallback ? {...poll,item:result,checked:null} : {...poll,item:null,closedAt};
+  const poll={next:now+1200,records,item:null,checked:null};
+  // Preserve the older cache's provider-wide withdrawal until it ages out.
+  if (previous?.closedAt>now-lifetime) poll.closedAt=previous.closedAt;
+  const old=previous?.item;
+  const prior=active(old,provider,now) ? old : null;
+  const retain=()=>{
+    if (!prior) return poll;
+    if (records[prior.id]) records[prior.id].state="pending";
+    return {...poll,item:pending(prior),checked:previous.checked};
+  };
+  if (!result) return retain();
+  if (result===CLEAR) {
+    if (!old) return poll;
+    result={...old,id:original(old.source_url,provider),state:"withdrawn"};
+  }
+  const {id,posted,state,latest_by}=result;
+  if (!id || posted>now+lifetime || posted+lifetime<=now) return retain();
+  const record=records[id]??={posted,firstSeen:now,retired:[]};
+  const same=prior && original(prior.source_url,provider)===id;
+  if (closed(state)) {
+    record.state=state;
+    return same ? poll : retain();
+  }
+  if (closed(record.state) || posted<=(poll.closedAt??0) || (prior && posted<prior.posted))
+    return retain();
+  if (record.retired.includes(latest_by)) return retain();
+  const confirmed=state==="confirmed" && posted<=record.firstSeen && latest_by>now;
+  if (!confirmed && same) return retain();
+  if (confirmed && record.deadline && latest_by!==record.deadline)
+    record.retired.push(record.deadline);
+  const item={...result,firstSeen:record.firstSeen};
+  if (!active(item,provider,now)) {
+    record.state="expired";
+    return retain();
+  }
+  if (prior && !same && records[prior.id]) records[prior.id].state="expired";
+  record.deadline=latest_by;
+  record.state=confirmed?"confirmed":"pending";
+  return {...poll,item:confirmed?item:pending(item),checked:confirmed?now:null};
 }
 
 export class ResetSources {
@@ -116,7 +188,8 @@ export class ResetSources {
     const out={};
     for(const p of Object.keys(authors)){
       const s=this.cache[p],item=s?.item;
-      const current=active(item,p,now)?item:null;
+      // Old cache entries predate validation of the supplied date.
+      const current=active(item,p,now) ? item.state==="confirmed" && item.posted<=now ? item : pending(item) : null;
       out[p]={status:!s?"查詢中":s.failures||s.next<now?"讀不到":current?.pending?"待確認":"ok",
         checked:s?.checked,item:current};
     }
