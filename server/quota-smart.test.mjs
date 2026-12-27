@@ -15,6 +15,22 @@ const snapshot = (rows, prev, t = now, count = 0) => buildQuota(rows, prev, t, c
 const first = snapshot([acc(now-900, 30)], null, now-900).doc;
 const restart = doc => JSON.parse(JSON.stringify(doc));
 
+test("six well funded GPT accounts: ordinary cap and one-hour pause on urgent extras", () => {
+  const six = (t,n) => Array.from({length:6}, (_,i) =>
+    acc(t,n,{provider:"codex",id:"codex:"+i,activeGpt:i<2?1:0}));
+  const forecast={codex:{status:"ok",item:{posted:now+1,latest_by:now+7200,source_level:"backup"}}};
+  const count = (t,prev,running=2) => buildQuota(six(t,100),prev,t,running,forecast).doc.recommendations.heavy.length;
+  assert.equal(snapshot(six(now,100),null,now,1).doc.recommendations.heavy.length,6);
+  assert.equal(snapshot(six(now,100),null,now,2).doc.recommendations.heavy.length,0);
+  assert.equal(count(now+1,null),6);
+  const prior=snapshot(six(now-600,60),null,now-600,2).doc;
+  const fresh=snapshot(six(now,100),prior,now,2).doc;
+  assert.equal(fresh.recommendations.heavy.length,0);
+  assert.equal(count(now+3599,fresh),0);
+  assert.equal(count(now+3600,fresh),6);
+  assert.equal(count(now+1,null,null),0);
+});
+
 test("12/25 06:51 unchanged deadline, 10 points to full, bounded interval and durable dedup", () => {
   const t = at("25T06:51:00");
   for (const provider of ["claude", "antigravity"]) {

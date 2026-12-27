@@ -104,7 +104,7 @@ test("unannounced distant window and Claude reserve stay intact, high unused wee
   assert.equal(run(now,null,90,source(null)).doc.accounts[0].weeklyReserve,5);
 });
 
-test("public post source, independent backoff, cancelled or expired backup disappears",async()=>{
+test("public post source, independent backoff, empty is not cancellation",async()=>{
   let tries=0, backups=0;
   const reader=new ResetSources(null,{antigravity:async()=>{tries++;throw Error("HTTP 502")},codex:async()=>{backups++;return parsed}});
   const providers=new Set(["codex","antigravity"]);
@@ -118,5 +118,87 @@ test("public post source, independent backoff, cancelled or expired backup disap
   assert.equal(reader.view(by).codex.item,null);
   reader.read.codex=async()=>null;
   await reader.refresh(providers,now+2400);
-  assert.equal(reader.view(now+2400).codex.item,null);
+  assert.equal(reader.view(now+2400).codex.item?.confidence,"待確認");
+  assert.equal(reader.view(by).codex.item,null);
+});
+
+// Reworded fixture for the two events in the Dec 27 post, times in Taipei.
+const third = { ...raw, tweet_url:"https://x.com/thsottiaux/status/2136995950824673692",
+  scheduled_for:"2026-12-28T00:00:00Z",
+  text:"Delayed Plus refill is done now. Another one tomorrow. Lands by 4pm PST." };
+const noon = sec("2026-12-27T12:23:05+08:00"), next = by + 24*hour;
+const scheduled = scheduled_reset => fromBackup({scheduled_reset});
+const providers = new Set(["codex"]);
+
+test("12/27 noon refill does not consume 12/28 08:00 from the same post",()=>{
+  const feed=source(scheduled(third));
+  const before=run(noon-600,null,64,feed);
+  const after=run(noon,before.doc,100,feed);
+  assert.equal(after.doc.accounts[0].recentResets[0].after,100);
+  assert.equal(after.doc.upcoming_resets.find(r=>r.kind==="announced")?.latest_by,next);
+  assert.match(after.view.notices[0].text,/12\/28 08:00/);
+  assert.equal(run(next,after.doc,100,feed).view.notices.length,0);
+});
+
+test("empty reads keep provenance across reload without extra dispatch, urgency or countdown alerts",async()=>{
+  let result=scheduled(third);
+  const feed=new ResetSources(null,{codex:async()=>result});
+  await feed.refresh(providers,noon);
+  result=scheduled(null);
+  for(const t of [noon+1200,noon+2400]){
+    await feed.refresh(providers,t);
+    feed.cache=JSON.parse(JSON.stringify(feed.cache));
+    const sources=feed.view(t);
+    const q=run(t,null,90,sources,{primaryWindows:[win("5h",90,t+hour),win("Wk",90,t+200000)]});
+    const r=q.doc.upcoming_resets.find(r=>r.kind==="announced");
+    assert.equal(r?.source_url,third.tweet_url);
+    assert.equal(r.checked,noon);
+    assert.equal(r.confidence,"待確認");
+    assert.match(q.view.notices[0].text,/待確認.*12\/28 08:00.*12\/27 12:23/);
+    assert.equal(q.doc.accounts[0].weeklyReserve,5);
+    assert.equal(q.doc.accounts[0].announcedBy,undefined);
+    assert.equal(q.doc.recommendations.heavy[0].urgent,false);
+    assert.equal(q.alerts.length,0);
+    assert.doesNotMatch(q.view.summary,/可能作廢.*加派/);
+    assert.equal(buildQuota([{provider:"codex",id:"codex:a",updatedAt:t,status:"ok",
+      primaryWindows:[win("5h",90,t+hour),win("Wk",90,t+200000)]}],null,t,2,sources).doc.recommendations.heavy.length,0);
+  }
+  result=scheduled(third);
+  await feed.refresh(providers,noon+3600);
+  assert.equal(feed.view(noon+3600).codex.item.confidence,"最晚時間");
+  assert.equal(feed.view(next).codex.item,null);
+});
+
+test("cold cache accepts only a dated follow-up from an allowed latest post, never resurrects a withdrawal",async()=>{
+  const latest_reset={text:third.text,source:{url:third.tweet_url}};
+  const fallback=()=>fromBackup({scheduled_reset:null,latest_reset});
+  let result=fallback();
+  const feed=new ResetSources(null,{codex:async()=>result});
+  await feed.refresh(providers,noon);
+  const r=feed.view(noon).codex.item;
+  assert.equal(r?.latest_by,next);
+  assert.equal(r.confidence,"待確認");
+  result=scheduled({...third,status:"withdrawn"});
+  await feed.refresh(providers,noon+1200);
+  assert.equal(feed.view(noon+1200).codex.item,null);
+  result=fallback();
+  await feed.refresh(providers,noon+2400);
+  assert.equal(feed.view(noon+2400).codex.item,null);
+  for(const text of ["Reset done", "Another tomorrow", "Reset completed today by 4pm PST"])
+    assert.equal(fromBackup({scheduled_reset:null,latest_reset:{...latest_reset,text}}),null);
+  assert.throws(()=>fromBackup({scheduled_reset:null,latest_reset:{...latest_reset,source:{url:"https://example.org"}}}));
+});
+
+test("explicit terminal states clear cached items and a reschedule replaces the old deadline",async()=>{
+  for(const status of ["cancelled","canceled","withdrawn","completed","expired","confirmed"]){
+    let result=parsed;
+    const feed=new ResetSources(null,{codex:async()=>result});
+    await feed.refresh(providers,now);
+    result=scheduled(third);
+    await feed.refresh(providers,now+1200);
+    assert.equal(feed.view(now+1200).codex.item.latest_by,next);
+    result=scheduled({...third,status});
+    await feed.refresh(providers,now+2400);
+    assert.equal(feed.view(now+2400).codex.item,null,status);
+  }
 });
