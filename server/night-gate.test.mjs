@@ -18,22 +18,23 @@ function fixture(t) {
     provider:"codex",id:"codex:"+id,status:"ok",activeGpt:0,updatedAt:now-30,
     primaryWindows:["5h","Wk"].map((label,n)=>({label,remainingPercent:i?50:[65,55][n],resetAt:now+3600})),
   }));
-  const q=buildQuota(rows,null,now,1).doc;
+  const q=buildQuota(rows,null,now,0).doc;
   const v={schemaVersion:1,producer:"deskcat-web",generatedAt:now,accounts:rows.map(a=>({
     accountId:a.id,canonicalId:"profile-"+a.id,sourceKind:"t3",bindings:{t3InstanceId:"instance-"+a.id},
     updatedAt:a.updatedAt,provider:a.provider,status:"ok",usable:true,stale:false,
-    windows:a.primaryWindows.map(w=>({...w,isPrimary:true,resetsAt:w.resetAt})),
+    windows:a.primaryWindows.map(w=>({label:w.label,remainingPercent:w.remainingPercent,
+      usedPercent:100-w.remainingPercent,isPrimary:true,resetsAt:w.resetAt})),
   }))};
   const pin=i=>({id:rows[i].id,instance:v.accounts[i].bindings.t3InstanceId,identity:q.accounts[i].identity});
-  const job={id:"report-01",approved:true,readOnly:true,state:"ready",from:now-10,until:now+600,
+  const job={id:"report-01",model:"gpt-6.3-astra high",approved:true,readOnly:true,state:"ready",from:now-10,until:now+600,
     target:pin(0),reserve:pin(1),independentAccountsVerified:true};
   const write=()=>{
     for(const [path,data] of [[join(state,"approval.json"),job],[join(dir,"quota.json"),q],[join(dir,"quota_v1.json"),v]])
       writeFileSync(path,JSON.stringify(data));
   };
-  function run(id="report-01",instance="instance-codex:a",appdata=root,options=[]) {
+  function run(id="report-01",instance="instance-codex:a",appdata=root,options=[],args=["gpt-6.3-astra high"]) {
     return new Promise((resolve,reject)=>{
-      const p=spawn(process.execPath,[...options,script,id,instance],{env:{APPDATA:appdata},windowsHide:true});
+      const p=spawn(process.execPath,[...options,script,id,instance,...args],{env:{APPDATA:appdata},windowsHide:true});
       let reason="";
       p.stderr.on("data",d=>reason+=d);
       p.on("error",reject);
@@ -41,11 +42,25 @@ function fixture(t) {
     });
   }
   const logs=()=>readFileSync(join(state,"decisions.jsonl"),"utf8").trim().split("\n").map(s=>JSON.parse(s).reason);
-  const remaining=(i,n,p)=>{ q.accounts[i].windows[n].remainingPercent=v.accounts[i].windows[n].remainingPercent=p; };
+  const remaining=(i,n,p)=>{
+    q.accounts[i].windows[n].remainingPercent=v.accounts[i].windows[n].remainingPercent=p;
+    v.accounts[i].windows[n].usedPercent=100-p;
+  };
   return {state,dir,now,job,q,v,write,run,logs,remaining};
 }
 
 const cases=[
+  ["expired milliseconds in both files","target-window-unknown",f=>{
+    f.q.accounts[0].windows[0].resetAt=f.v.accounts[0].windows[0].resetsAt=(f.now-60)*1000;
+  }],
+  ["90 left and 100 used","target-window-unknown",f=>{
+    f.remaining(0,0,90);
+    f.v.accounts[0].windows[0].usedPercent=100;
+  }],
+  ["global zero but another account runs two","load",f=>{
+    f.q.accounts.push({...f.q.accounts[0],accountId:"codex:c",identity:"c",activeGpt:2});
+    f.v.accounts.push({...f.v.accounts[0],accountId:"codex:c",canonicalId:"c",bindings:{t3InstanceId:"c"}});
+  }],
   ["unapproved","not-approved",f=>f.job.approved=false],
   ["write permission","not-approved",f=>f.job.readOnly=false],
   ["wrong job","not-approved",f=>f.job.id="other"],
@@ -95,6 +110,13 @@ for (const [name,reason,edit] of cases) test("night gate skips: "+name,async t=>
   f.write();
   assert.deepEqual(await f.run(),[1,reason]);
   assert.deepEqual(f.logs(),[reason]);
+});
+
+test("night gate rejects an unapproved model even when CLI and approval agree",async t=>{
+  const f=fixture(t);
+  f.job.model="different-model";
+  f.write();
+  assert.deepEqual(await f.run(undefined,undefined,undefined,[],[f.job.model]),[1,"not-approved"]);
 });
 
 test("night gate fails closed on missing approval, corrupt snapshot and missing AppData",async t=>{

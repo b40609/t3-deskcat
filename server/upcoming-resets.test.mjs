@@ -232,3 +232,52 @@ test("undated Gemini posts keep a fixed 48h lifetime and explicit cancellation c
   await refresh(start+2400);
   assert.equal(feed.view(start+2400).antigravity.item,null);
 });
+
+function replay() {
+  const feed=new ResetSources(null,{});
+  return async (at,item)=>{
+    feed.read.codex=async()=>item;
+    await feed.refresh(providers,at);
+    feed.cache=JSON.parse(JSON.stringify(feed.cache));
+    return feed.view(at);
+  };
+}
+function extraChoices(t,sources) {
+  return buildQuota([{provider:"codex",id:"codex:a",activeGpt:0,status:"ok",updatedAt:t,
+    primaryWindows:[win("5h",90,t+hour),win("Wk",90,t+200000)]}],null,t,2,sources).doc.recommendations.heavy;
+}
+test("withdrawn schedule cannot be replayed to authorize extra work",async()=>{
+  const poll=replay();
+  assert.equal(extraChoices(noon,await poll(noon,scheduled(third)))[0].extra,true);
+  assert.equal((await poll(noon+1200,scheduled({...third,status:"withdrawn"}))).codex.item,null);
+  const stale=await poll(noon+2400,scheduled(third));
+  assert.deepEqual(extraChoices(noon+2400,stale),[]);
+  assert.equal(stale.codex.item,null);
+});
+test("withdrawn latest post retires the matching schedule",async()=>{
+  const poll=replay();
+  await poll(noon,scheduled(third));
+  const result=fromBackup({scheduled_reset:null,latest_reset:{
+    source:{url:third.tweet_url},text:third.text,status:"withdrawn"}});
+  assert.equal((await poll(noon+1200,result)).codex.item,null);
+});
+test("broken supplied date cannot authorize extra work",async()=>{
+  const sources=await replay()(noon,scheduled({...third,scheduled_for:"broken"}));
+  assert.deepEqual(extraChoices(noon,sources),[]);
+  assert.equal(sources.codex.status,"待確認");
+});
+test("a second refill tomorrow survives a 45 to 100 jump",()=>{
+  const item=scheduled({...third,scheduled_for:"2026-12-27T23:15:00Z",
+    text:"We just refilled your limits. A second refill arrives tomorrow by 3:15pm PT."});
+  const before=run(noon-600,null,45,source(item));
+  const after=run(noon,before.doc,100,source(item));
+  assert.equal(after.events.length,1);
+  assert.equal(after.doc.upcoming_resets.find(r=>r.kind==="announced")?.latest_by,next-2700);
+});
+const postUrl=t=>"https://x.com/thsottiaux/status/"+((BigInt(t*1000)-1288834974657n)<<22n);
+test("a post dated 30 years ahead cannot survive a year of polling",async()=>{
+  const poll=replay(), year=365*86400;
+  const item=scheduled({...third,tweet_url:postUrl(noon+30*year),text:"Reset soon"});
+  await poll(noon,item);
+  assert.equal((await poll(noon+year,item)).codex.item,null);
+});
