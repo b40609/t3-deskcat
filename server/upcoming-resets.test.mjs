@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { prepareRankableAccounts, selectHudPicks, selectRankedPicks } from "../shared/ranking.mjs";
 import { deadline, fromBackup, fromGemini, ResetSources } from "./reset-sources.mjs";
 import { buildQuota, gptCount, publishQuota } from "./quota-smart.mjs";
+import { boundedWorkloadRead, WarRoomReader } from "./warroom.mjs";
 
 const sec = s => Date.parse(s)/1000;
 const hour = 3600, by = sec("2026-12-27T08:00:00+08:00"), now=by-20*hour;
@@ -405,26 +406,74 @@ function quotaFixture(t,knownNextReset={}) {
     const deps={state,resetSources:{view:()=>({})},buildQuota,CONFIG_DIR:dir,join,readFileSync,logLine(){},
       agyRefresher:{lastAttemptAt:new Map()},isHidden:()=>false,displayName:(_,a)=>a.name,inQuietHours:()=>false,
       prepareRankableAccounts,selectHudPicks,selectRankedPicks,toSmartPick:(_,e)=>e.acc.id,
+      boundedWorkloadRead:operation=>boundedWorkloadRead(operation,80),
       getWarRoom:async()=>{if(room instanceof Error) throw room; return room;},gptCount,
       publishQuota:(path,input,now,count,sources,allow)=>publishQuota(path,input,now,count,sources,allow,write)};
     const [update,panel,hud]=Function(...Object.keys(deps),functions+
       ";return [updateSmartQuota,computePicks,computeHudPicks];")(...Object.values(deps));
-    return async (time,mode="ok")=>{
+    return async (time,mode="ok",remaining=90)=>{
       room={present:true,schema_version:2,running_complete:true,running:[],generated_at:iso(time)};
+      if(typeof mode==="function") room=mode(time);
       if(mode==="null") room=null;
       if(mode==="throw") room=Error("offline");
       if(mode==="stale") room.generated_at=iso(time-901);
       if(mode==="incomplete") room.running_complete=false;
       write=mode==="disk"?()=>{throw Object.assign(Error("full"),{code:"ENOSPC"});}:undefined;
       const rows=["antigravity","codex","claude"].map((provider,i)=>({
-        id:["ag:a","codex:b","claude:c"][i],name:provider,provider,status:"ok",updatedAt:time,effectiveRemaining:90,
-        primaryWindows:[win("5h",90,time+hour),win("Wk",90,time+10*hour)]}));
-      const {alerts}=await update(rows,new Map(),time,true);
+        id:["ag:a","codex:b","claude:c"][i],name:provider,provider,status:"ok",updatedAt:time,effectiveRemaining:remaining,
+        primaryWindows:[win("5h",remaining,time+hour),win("Wk",remaining,time+10*hour)]}));
+      const {alerts}=await update(rows,new Map([["codex:b",{t3InstanceId:"codex:b"}]]),time,true);
       return {state,alerts,doc:read(),panel:panel(rows,state.settings,{},time),hud:hud(rows,state.settings,{},time)};
     };
   }
   return {start,read,save};
 }
+
+test("a workload provider that never responds cannot hold quota publication open",async t=>{
+  const update=quotaFixture(t,{claude:iso(noon+hour)}).start();
+  assert.ok((await update(noon)).hud.length);
+  const paused=await update(noon+60,()=>new Promise(()=>{}),79);
+  assert.deepEqual([paused.panel,paused.hud,paused.doc.recommendations.heavy],[[],[],[]]);
+  assert.equal(paused.doc.generatedAt,noon+60);
+  assert.equal(paused.doc.accounts[0].windows[0].remainingPercent,79);
+  assert.equal(paused.state.upcoming.notices.length,1);
+  const good=await update(noon+120,"ok",76);
+  assert.ok(good.panel.length && good.hud.length && good.doc.recommendations.heavy.length);
+  assert.equal(good.doc.accounts[0].windows[0].remainingPercent,76);
+});
+
+test("raw workload corruption and hung calls publish paused, fresh quotas until a valid poll",async t=>{
+  const {start,read}=quotaFixture(t,{codex:iso(noon+hour)});
+  const update=start();
+  const row={kind:"running",project_id:"demo",project_name:"Demo",thread_id:"b",title:"test",is_mainline:false,
+    status_tag:"",reason:"執行中",provider_instance_id:"codex:b",model:"gpt-6",updated_at:iso(noon),open_url:null};
+  const raw=running_threads=>time=>new WarRoomReader({readFile:()=>JSON.stringify({
+    schema_version:2,generated_at:iso(time),attention_queue:[],running_threads})}).read();
+  assert.equal((await update(noon,raw([]),85)).panel.length,3);
+  let release;
+  const late=new Promise(resolve=>{release=resolve;});
+  let time=noon;
+  for (const mode of [raw([null]),raw([{},"bad"]),raw([{model:"gpt-6",provider_instance_id:"codex:b"},null]),
+    raw([row,null]),()=>late]) {
+    time+=60;
+    const {doc,state,panel,hud}=await update(time,mode,81);
+    assert.equal(doc.runningGpt,null);
+    assert.equal(doc.generatedAt,time);
+    assert.equal(doc.accounts[0].windows[0].remainingPercent,81);
+    assert.equal(state.upcoming.notices.length,1);
+    assert.equal(state.quotaHint,pause);
+    assert.deepEqual([panel,hud,doc.recommendations.heavy],[[],[],[]]);
+  }
+  const good=await update(time+60,raw([row,{...row,thread_id:"c",model:"claude",provider_instance_id:"claude:c"}]),76);
+  assert.equal(good.doc.runningGpt,1);
+  assert.equal(good.doc.accounts.find(a=>a.provider==="codex").activeGpt,1);
+  assert.equal(good.doc.accounts[0].windows[0].remainingPercent,76);
+  assert.deepEqual([good.panel.length,good.hud.length,good.doc.recommendations.heavy.length],[3,2,3]);
+  release(await raw([])(time));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(read(),good.doc);
+  assert.equal(good.state.dispatchPause,"");
+});
 
 for (const mode of ["null","throw","stale","incomplete"]) test("unknown workload pauses every outlet, then recovers: "+mode,async t=>{
   const {start,read,save}=quotaFixture(t,{codex:iso(noon+hour)});

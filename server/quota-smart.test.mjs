@@ -139,8 +139,11 @@ test("rotation after refill, weekly deadline, missing and independent window bud
 });
 
 test("count only from current War Room, missing count fails closed", () => {
+  const running=(thread_id,model,provider_instance_id)=>({kind:"running",project_id:"demo",project_name:"Demo",
+    thread_id,title:"Test",is_mainline:false,status_tag:"",reason:"執行中",model,provider_instance_id,
+    updated_at:"",open_url:null});
   const raw = {schema_version:2, generated_at:new Date(now*1000).toISOString(), attention_queue:[],
-    running_threads:[{model:"gpt-6.3-astra"},{provider_instance_id:"codex"},{model:"gemini"}]};
+    running_threads:[running("1","gpt-6.3-astra",""),running("2","","codex"),running("3","gemini","ag")]};
   const room = buildView(raw);
   assert.equal(gptCount(buildView({...raw,running_threads:null}),now),null);
   assert.equal(gptCount(room,now),2);

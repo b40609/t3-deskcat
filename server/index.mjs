@@ -80,7 +80,7 @@ import {
   sendPreviewError,
   servePreviewHttpRequest,
 } from "./cockpit-previews.mjs";
-import { getWarRoom, refreshWarRoom, safeOpenUrl } from "./warroom.mjs";
+import { boundedWorkloadRead, getWarRoom, refreshWarRoom, safeOpenUrl } from "./warroom.mjs";
 import { cockpitReader } from "./cockpit.mjs";
 import { DispositionStore } from "./dispositions.mjs";
 
@@ -804,7 +804,9 @@ async function updateSmartQuota(accounts, byId, now, notify = false) {
   const path = join(CONFIG_DIR, "quota.json");
   // A missing workload suspends dispatch, not quota publication or reset tracking.
   let room;
-  try { room = await getWarRoom(); }
+  // Keep quota publication bounded even if the entire workload provider stops responding.
+  state.readWorkload ??= boundedWorkloadRead(() => getWarRoom(), 2_500);
+  try { room = await state.readWorkload(); }
   catch (e) { logLine("workload unavailable: " + (e?.code || e?.name)); }
   try {
     const running = gptCount(room, now);
