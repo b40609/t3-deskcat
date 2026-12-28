@@ -64,7 +64,8 @@ export function describePlan(doc, previous, name, now, allowAlerts) {
     if (!Number.isFinite(t)) {
       const key="pending:"+r.source_url;
       if (allowAlerts && !sent[key] && !previous?.reminded?.[key])
-        alerts.push([labels[r.provider]+" 有新預告，時間待確認",notices.find(n=>n.provider===r.provider).text+" "+r.source_url+cache(r)]);
+        alerts.push([labels[r.provider]+" 有新預告，時間待確認",notices.find(n=>n.provider===r.provider).text+" "+r.source_url+cache(r),
+          { provider:r.provider, key, stage:0 }]);
       if (allowAlerts || previous?.reminded?.[key]) sent[key]=1;
       continue;
     }
@@ -90,7 +91,8 @@ export function describePlan(doc, previous, name, now, allowAlerts) {
     const who = name(r.accountId);
     const prefix = who.startsWith(labels[r.provider]) ? "" : labels[r.provider] + " ";
     alerts.push([prefix + who + " " + windowName(r.window) + " 重置提醒",
-      time + "，" + amount(r)+cache(r) + " 可能作廢，" + advice + (announced ? "。"+r.scope : "")]);
+      time + "，" + amount(r)+cache(r) + " 可能作廢，" + advice + (announced ? "。"+r.scope : ""),
+      { provider:r.provider, accountId:r.accountId, label:r.window, percent:r.remainingPercent, key, stage }]);
     sent[key] = stage;
   }
   for (const [k,v] of Object.entries(previous?.reminded ?? {})) {

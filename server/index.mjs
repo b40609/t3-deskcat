@@ -7,6 +7,9 @@ import { createServer } from "node:http";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, homedir, networkInterfaces, platform } from "node:os";
 import { extname, join, resolve } from "node:path";
+import { createResetDelivery, discordReceiver } from "./reset-delivery.mjs";
+import { collectResets } from "./reset-notices.mjs";
+import { showToast } from "./windows-toast.mjs";
 import QRCode from "qrcode";
 
 import { isUsableAccount } from "../shared/account-health.mjs";
@@ -767,35 +770,18 @@ function inQuietHours(s) {
 }
 
 function sendDesktopNotification(title, body) {
-  if (platform() !== "win32") return;
-  const esc = (str) => String(str ?? "").replace(/'/g, "''");
-  const ps = [
-    "Add-Type -AssemblyName System.Windows.Forms, System.Drawing",
-    "$ni = New-Object System.Windows.Forms.NotifyIcon",
-    `$ico = '${esc(join(REPO_ROOT, "src-tauri", "icons", "icon.ico"))}'`,
-    "if (Test-Path $ico) { $ni.Icon = New-Object System.Drawing.Icon($ico) } else { $ni.Icon = [System.Drawing.SystemIcons]::Information }",
-    "$ni.Visible = $true",
-    `$ni.ShowBalloonTip(5000, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(title).toString("base64")}')), [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(body).toString("base64")}')), [System.Windows.Forms.ToolTipIcon]::Info)`,
-    "$timer = New-Object System.Windows.Forms.Timer",
-    "$timer.Interval = 30000",
-    "$timer.add_Tick({ [System.Windows.Forms.Application]::ExitThread() })",
-    "$ni.add_BalloonTipClosed({ [System.Windows.Forms.Application]::ExitThread() })",
-    "$timer.Start()",
-    "try { [System.Windows.Forms.Application]::Run() } finally { $timer.Dispose(); $ni.Dispose() }",
-  ].join("; ");
-  try {
-    const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const child = spawn(powershell, ["-NoProfile", "-NonInteractive", "-STA", "-Command", ps], {
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    child.once("error", err => logLine("notification launch error: " + err.code));
-    child.once("exit", code => { if (code !== 0) logLine("notification exit: " + code); });
-    child.unref();
-  } catch (err) {
-    logLine(`notification error: ${err.message}`);
-  }
+  if (platform() === "win32") showToast(title, body).catch(() => logLine("notification failed"));
 }
+
+let phone;
+try { phone = discordReceiver(process.env); }
+catch { logLine("reset phone configuration invalid"); }
+const enqueueResets = createResetDelivery({
+  path: join(CONFIG_DIR, "reset-delivery.json"), log: logLine, phone,
+  desktop: platform() === "win32" ? showToast : null,
+  quiet: () => inQuietHours(state.settings),
+  enabled: () => state.settings.notifyOnReset !== false,
+});
 
 const resetSources = new ResetSources(join(CONFIG_DIR, "reset-sources.json"));
 
@@ -822,26 +808,21 @@ async function updateSmartQuota(accounts, byId, now, notify = false) {
     });
     state.quotaHint = hint;
     state.upcoming = view;
-    return { events, alerts };
+    return { events, alerts, ids: new Map(doc.accounts.map((row, i) => [row.accountId, input[i].id])) };
   } catch (e) {
     logLine("quota.json update skipped: " + (e.code || e.name));
     return {};
   }
 }
 
-function evaluateNotifications(accounts, now = nowSec(), { events = [], alerts = [] } = {}) {
+function evaluateNotifications(accounts, now = nowSec(), quota = {}) {
   const s = state.settings;
   const ns = state.notifyState;
-  const pendingAlerts = [...alerts];
-  const nameById = new Map(accounts.map((a) => [a.id, displayName(s, a)]));
-  if (s.notifyOnReset !== false) {
-    for (const e of events) {
-      delete ns.pending_resets[e.id + "|" + e.label];
-      ns.dirty = true;
-      const time = t => new Date(t * 1000).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
-      pendingAlerts.push([nameById.get(e.id) + " " + e.label + " 剛重置",
-        "剩餘 " + e.before + "% → " + e.after + "%（" + time(e.from) + " 至 " + time(e.to) + " 之間）"]);
-    }
+  const pendingAlerts = [];
+  try {
+    enqueueResets(collectResets(accounts, s, ns, now, quota));
+  } catch {
+    logLine("reset notification processing failed");
   }
 
   for (const acc of accounts) {
@@ -879,53 +860,6 @@ function evaluateNotifications(accounts, now = nowSec(), { events = [], alerts =
           ns.dirty = true;
         }
       }
-    }
-
-    if (s.notifyOnReset !== false) {
-      for (const w of acc.primaryWindows ?? []) {
-        if (w.label.includes(" ") || w.label === "5h") continue;
-        const key = `${acc.id}|${w.label}`;
-        if (w.remainingPercent < 50 && w.resetAt != null && w.resetAt > now) {
-          const cur = ns.pending_resets[key];
-          if (!cur || cur[0] !== w.resetAt) {
-            ns.pending_resets[key] = [w.resetAt, acc.id, w.label];
-            ns.dirty = true;
-          }
-        } else if (w.remainingPercent >= 95 && ns.pending_resets[key]?.[0] > now) {
-          delete ns.pending_resets[key];
-          ns.dirty = true;
-        }
-      }
-    }
-  }
-
-  // Fire resets whose scheduled resetAt timestamp has passed
-  if (s.notifyOnReset !== false) {
-    for (const [key, entry] of Object.entries(ns.pending_resets)) {
-      if (!Array.isArray(entry) || entry.length < 3) continue;
-      const [resetAt, accId, label] = entry;
-      if (label === "5h") {
-        delete ns.pending_resets[key];
-        ns.dirty = true;
-        continue;
-      }
-      if (Number(resetAt) <= now) {
-        delete ns.pending_resets[key];
-        ns.dirty = true;
-        if (nameById.has(accId) && !isHidden(s, accId)) {
-          const name = nameById.get(accId);
-          const lbl = label === "Wk" ? "每週" : label === "5h" ? "5 小時" : label;
-          const blocked = state.dispatchBlocked?.get(accId);
-          pendingAlerts.push(blocked
-            ? [`${name} 的 ${lbl} 額度到期`, `${name} · ${blocked}`]
-            : [`✨ ${name} 的 ${lbl} 額度已重設`, `${name} 的 ${lbl} 限制已重設，可以繼續使用`]);
-        }
-      }
-    }
-  } else {
-    if (Object.keys(ns.pending_resets).length > 0) {
-      ns.pending_resets = {};
-      ns.dirty = true;
     }
   }
 
