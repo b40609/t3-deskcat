@@ -1583,6 +1583,11 @@ function pickTagToneClass(strategy: string, pick: { tag?: string; useBeforeReset
 
 function renderPicks(snap: DashboardSnapshot) {
   const secPicks = $("sec-picks");
+  if (snap.dispatchPause) {
+    secPicks.classList.add("hidden");
+    picksSection.replaceChildren();
+    return;
+  }
   const strategy = snap.settings.picksStrategy ?? "most_left";
   const agOnly = snap.settings.picksProvider === "antigravity";
   const isRisk = strategy === "risk_first";

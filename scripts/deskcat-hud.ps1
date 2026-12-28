@@ -1803,6 +1803,7 @@ function Update-HudView($data) {
     }
     $items = @($data.items)
     if ($items.Count -eq 0) {
+        if ($data.dispatchPause) { return } # The quota hint already explains why picks are paused.
         $msg = New-Object System.Windows.Controls.TextBlock
         $msg.Text = "尚無可用額度資料"
         $msg.FontSize = 11.5

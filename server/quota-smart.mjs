@@ -91,13 +91,16 @@ function observe(a, previous, now) {
   return { row, events };
 }
 
+const loadPause = count => Number.isSafeInteger(count) && count >= 0 ? "" : "工作負載讀不到，暫停派工";
+
 export function recommend(accounts, { now, runningGpt = null, task = "heavy", author } = {}) {
+  if (loadPause(runningGpt)) return [];
   const [five, week] = P.estimates[task];
   const choices = [];
   for (const a of accounts) {
     let model = P.models[task][a.provider];
     if (!model || a.stale || (task === "review" && (!providers.includes(author) || author === a.provider))) continue;
-    if (a.provider === "codex" && (a.blockReason || !Number.isInteger(runningGpt) || runningGpt < 0 ||
+    if (a.provider === "codex" && (a.blockReason ||
         (a.activeGpt ?? runningGpt) >= P.gptAccountLimit)) continue;
     const h = a.windows.find(w => w.label === "5h"), w = a.windows.find(w => w.label === "Wk");
     if (!h || !w || h.remainingPercent < five + P.reserve || w.remainingPercent < week + a.weeklyReserve) continue;
@@ -131,21 +134,17 @@ export function recommend(accounts, { now, runningGpt = null, task = "heavy", au
 export function gptCount(room, now, instance) {
   const age = now - Date.parse(room?.generated_at) / 1000;
   if (!room?.present || room.stale || room.unsupported_schema || !room.running_complete ||
-      room.schema_version !== 2 || !(age >= 0 && age <= P.poll)) return null;
+      room.schema_version !== 2 || !(age >= 0 && age <= P.poll) || !Array.isArray(room.running) ||
+      room.running.some(r => !r || typeof r !== "object")) return null;
   return room.running.filter(r => /gpt|codex|\bo[34]\b/i.test(r.model + " " + r.provider_instance_id) &&
     (!instance || !r.provider_instance_id || r.provider_instance_id === instance)).length;
 }
 
 export function buildQuota(input, previous, now, runningGpt, sources, allowAlerts = true) {
-  const knownNextReset = {};
-  for (const p of providers) {
-    const t=previous?.knownNextReset?.[p];
-    if(typeof t==="string" && Date.parse(t)/1000>now) knownNextReset[p]=new Date(t).toISOString();
-  }
   const observed = input.map(a => observe(a, previous?.accounts ?? [], now));
   const accounts = observed.map(({row:a}) => ({ ...a,
     weeklyReserve:a.provider === "claude" && now < P.claudeUntil ? P.claudeReserve : P.reserve }));
-  const plan = resetPlan(accounts, knownNextReset, sources, now, previous, P);
+  const plan = resetPlan(accounts, previous?.knownNextReset, sources, now, previous, P);
   for (const a of accounts) {
     if (a.blockReason) { a.status = a.awaitingConfirmation ? "等確認" : "目前不能派"; continue; }
     const pair = ["5h", "Wk"].map(label => a.windows.find(w => w.label === label));
@@ -156,7 +155,9 @@ export function buildQuota(input, previous, now, runningGpt, sources, allowAlert
   const rank = (task, author) => recommend(accounts.filter(a => a.status !== "不明"), { now, runningGpt, task, author });
   const recommendations = { small: rank("small"), normal: rank("normal"), heavy: rank("heavy"),
     reviewByAuthor: Object.fromEntries(providers.map(p => [p, rank("review", p)])) };
-  const doc = { generatedAt: now, maxAgeSeconds: P.maxAge, knownNextReset, runningGpt, gptLimit: P.gptLimit, reserve5h: P.reserve,
+  const doc = { generatedAt: now, maxAgeSeconds: P.maxAge, runningGpt, gptLimit: P.gptLimit, reserve5h: P.reserve,
+    dispatchPause: loadPause(runningGpt),
+    knownNextReset:plan.knownNextReset, manualResetSeen:plan.manualResetSeen,
     gptAccountLimit:P.gptAccountLimit, estimatedCost5hWeekly: P.estimates, accounts, recommendations, upcoming_resets:plan.upcoming_resets,
     reminders:plan.reminders, sourceStatus:plan.sourceStatus };
   const pick = recommendations.heavy[0];
@@ -170,16 +171,16 @@ export function buildQuota(input, previous, now, runningGpt, sources, allowAlert
   const blocked = accounts.find(a => a.blockReason);
   const hold = blocked ? name(blocked.accountId) + " " + blocked.status
     : runningGpt >= P.gptLimit ? "重活暫緩，GPT 已達並行上限" : "重活暫緩，請確認雙窗餘額與 GPT 件數";
-  const hint = (reset.length ? "剛重置 " + reset.join("、") + " · " : "") +
+  const hint = doc.dispatchPause || (reset.length ? "剛重置 " + reset.join("、") + " · " : "") +
     (pick ? "重活先給 " + name(pick.accountId) + "，" + pick.reason : hold);
   return { doc, hint, alerts, view, events: observed.flatMap(({events}, i) => events.map(e => ({ ...e, id: input[i].id }))) };
 }
 
-export function publishQuota(path, input, now, runningGpt, sources, allowAlerts) {
+export function publishQuota(path, input, now, runningGpt, sources, allowAlerts, write = writeFileAtomicSync) {
   let previous;
   try { previous = JSON.parse(readFileSync(path, "utf8")); }
   catch (e) { if (e.code !== "ENOENT") throw e; }
   const result = buildQuota(input, previous, now, runningGpt, sources, allowAlerts);
-  writeFileAtomicSync(path, JSON.stringify(result.doc, null, 2));
+  write(path, JSON.stringify(result.doc, null, 2));
   return result;
 }

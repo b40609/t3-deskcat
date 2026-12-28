@@ -15,6 +15,22 @@ const snapshot = (rows, prev, t = now, count = 0) => buildQuota(rows, prev, t, c
 const first = snapshot([acc(now-900, 30)], null, now-900).doc;
 const restart = doc => JSON.parse(JSON.stringify(doc));
 
+test("six well funded GPT accounts: ordinary cap and one-hour pause on urgent extras", () => {
+  const six = (t,n) => Array.from({length:6}, (_,i) =>
+    acc(t,n,{provider:"codex",id:"codex:"+i,activeGpt:i<2?1:0}));
+  const forecast={codex:{status:"ok",item:{posted:now+1,latest_by:now+7200,source_level:"backup"}}};
+  const count = (t,prev,running=2) => buildQuota(six(t,100),prev,t,running,forecast).doc.recommendations.heavy.length;
+  assert.equal(snapshot(six(now,100),null,now,1).doc.recommendations.heavy.length,6);
+  assert.equal(snapshot(six(now,100),null,now,2).doc.recommendations.heavy.length,0);
+  assert.equal(count(now+1,null),6);
+  const prior=snapshot(six(now-600,60),null,now-600,2).doc;
+  const fresh=snapshot(six(now,100),prior,now,2).doc;
+  assert.equal(fresh.recommendations.heavy.length,0);
+  assert.equal(count(now+3599,fresh),0);
+  assert.equal(count(now+3600,fresh),6);
+  assert.equal(count(now+1,null,null),0);
+});
+
 test("12/25 06:51 unchanged deadline, 10 points to full, bounded interval and durable dedup", () => {
   const t = at("25T06:51:00");
   for (const provider of ["claude", "antigravity"]) {
@@ -95,7 +111,13 @@ test("manual known deadline survives round trip, reservations, model limits and 
   assert.equal(r.reviewByAuthor.codex[0].accountId,"ag:a");
   assert.equal(doc.accounts[2].weeklyReserve,10);
   assert.equal(snapshot([acc(at("30T00:00:00"),35,{provider:"claude"})],null,at("30T00:00:00")).doc.accounts[0].weeklyReserve,5);
-  for (const count of [2,3,null]) assert.deepEqual(snapshot(rows,doc,t,count).doc.recommendations.heavy.map(x=>x.accountId),["ag:a","claude:c"]);
+  for (const count of [2,3]) assert.deepEqual(snapshot(rows,doc,t,count).doc.recommendations.heavy.map(x=>x.accountId),["ag:a","claude:c"]);
+  for (const count of [null,-1,NaN,0.5]) {
+    const {doc:paused,hint}=snapshot(rows,doc,t,count);
+    const {small,normal,heavy,reviewByAuthor}=paused.recommendations;
+    for (const picks of [small,normal,heavy,...Object.values(reviewByAuthor)]) assert.deepEqual(picks,[]);
+    assert.equal(hint,"工作負載讀不到，暫停派工");
+  }
   doc.knownNextReset = {antigravity:"2026-12-27T06:00:00+08:00"};
   const edited = snapshot(rows,restart(doc),t).doc;
   assert.equal(edited.recommendations.heavy[0].accountId,"ag:a");
@@ -117,8 +139,11 @@ test("rotation after refill, weekly deadline, missing and independent window bud
 });
 
 test("count only from current War Room, missing count fails closed", () => {
+  const running=(thread_id,model,provider_instance_id)=>({kind:"running",project_id:"demo",project_name:"Demo",
+    thread_id,title:"Test",is_mainline:false,status_tag:"",reason:"執行中",model,provider_instance_id,
+    updated_at:"",open_url:null});
   const raw = {schema_version:2, generated_at:new Date(now*1000).toISOString(), attention_queue:[],
-    running_threads:[{model:"gpt-6.3-astra"},{provider_instance_id:"codex"},{model:"gemini"}]};
+    running_threads:[running("1","gpt-6.3-astra",""),running("2","","codex"),running("3","gemini","ag")]};
   const room = buildView(raw);
   assert.equal(gptCount(buildView({...raw,running_threads:null}),now),null);
   assert.equal(gptCount(room,now),2);

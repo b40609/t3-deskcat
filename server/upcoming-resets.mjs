@@ -1,3 +1,5 @@
+import { resetExpiresAt } from "./reset-sources.mjs";
+
 const labels = { codex:"Codex", antigravity:"Gemini", claude:"Claude" };
 const clock = new Intl.DateTimeFormat("zh-TW", { timeZone:"Asia/Taipei", month:"2-digit", day:"2-digit",
   hour:"2-digit", minute:"2-digit", hourCycle:"h23" });
@@ -15,6 +17,23 @@ export function resetPlan(accounts, known, sources, now, previous, policy) {
   const reminders = { minRemaining:threshold(config.minRemaining,15), announcedHours:hours(config.announcedHours,[1,3,12]),
     weeklyHours:hours(config.weeklyHours,[6,24]), shortHours:hours(config.shortHours,[]) };
   const upcoming_resets = [], notices = [], sourceStatus = {};
+  const knownNextReset={}, manualResetSeen={};
+  for (const provider of Object.keys(labels)) {
+    const source=sources?.[provider], date=known?.[provider];
+    const items=source?.items??(source?.item?[source.item]:[]);
+    // The editable ISO date is the identity. Re-reading it must not renew its lifetime.
+    const latest_by=typeof date==="string" ? Date.parse(date)/1000 : NaN;
+    const old=previous?.manualResetSeen?.[provider];
+    const firstSeen=old?.latest_by===latest_by && Number.isFinite(old.firstSeen) ? Math.min(old.firstSeen,now) : now;
+    if (resetExpiresAt({latest_by,firstSeen})>now) {
+      knownNextReset[provider]=new Date(date).toISOString();
+      manualResetSeen[provider]={latest_by,firstSeen};
+      notices.push({provider,latest_by,source_level:"manual",source_url:null,confidence:"手動預告"});
+    }
+    for (const item of items)
+      if (item.latest_by==null || item.latest_by>now) notices.push({...item,provider});
+  }
+  notices.sort((a,b)=>deadlineOf(a)-deadlineOf(b));
   for (const a of accounts) {
     const {provider,accountId} = a;
     const source = sources?.[provider];
@@ -25,27 +44,23 @@ export function resetPlan(accounts, known, sources, now, previous, policy) {
       if ((wk(w.label) || short(w.label)) && w.resetAt > now) upcoming_resets.push({
         ...base, window:w.label, at:w.resetAt, remainingPercent:usable(w) });
     }
-    const manual = Date.parse(known[provider])/1000;
-    const item = manual>now ? {latest_by:manual,source_level:"manual",source_url:null,confidence:"手動預告"} : source?.item;
-    if (!item) continue;
-    const confirmed = a.recentResets.some(e => e.label === "Wk" && e.after > e.before &&
-      e.to >= (item.posted ?? manual-86400) && e.from >= (item.posted ?? manual-86400));
-    if (confirmed) continue;
-    const weekly = a.windows.find(w=>w.label==="Wk");
-    const r = { ...base, kind:"announced", latest_by:item.latest_by, window:"Wk",
-      source_url:item.source_url, source_level:item.source_level, confidence:item.confidence,
-      scope:"是否含此帳號未確認", remainingPercent:usable(weekly),
-      checked:source?.checked??item.posted, unavailable:item.source_level!=="manual" && source?.status==="讀不到" };
-    upcoming_resets.push(r);
-    if (!notices.some(n=>n.provider===provider)) notices.push({provider, url:item.source_url,
-      level:item.source_level, latest:item.latest_by, text:item.latest_by ? "" : item.text });
-    if (item.latest_by > now && item.latest_by <= now + policy.day) {
-      a.announcedBy = item.latest_by;
-
+    for (const item of notices) {
+      if (item.provider!==provider) continue;
+      const {latest_by,source_url,source_level}=item;
+      // Refills affect advice for this account, never the lifetime of a post.
+      const pending=item.pending || item.confidence==="待確認" || item.posted>now ||
+        a.recentResets.some(e=>e.label==="Wk" && e.after>e.before && e.to>=item.posted);
+      const unavailable=source_level!=="manual" && source?.status==="讀不到";
+      upcoming_resets.push({...base,kind:"announced",window:"Wk",latest_by,source_url,source_level,
+        confidence:pending?"待確認":item.confidence,scope:"是否含此帳號未確認",pending,unavailable,
+        checked:"checked" in item ? item.checked : source?.checked??(pending?null:item.posted),
+        remainingPercent:usable(a.windows.find(w=>w.label==="Wk"))});
+      if (!pending && !unavailable && latest_by<=now+policy.day && latest_by>now)
+        a.announcedBy??=latest_by;
     }
   }
   upcoming_resets.sort((a,b)=>deadlineOf(a)-deadlineOf(b));
-  return { upcoming_resets, notices, sourceStatus, reminders };
+  return { upcoming_resets, notices, sourceStatus, reminders, knownNextReset, manualResetSeen };
 }
 
 export function describePlan(doc, previous, name, now, allowAlerts) {
@@ -64,10 +79,11 @@ export function describePlan(doc, previous, name, now, allowAlerts) {
     if (!Number.isFinite(t)) {
       const key="pending:"+r.source_url;
       if (allowAlerts && !sent[key] && !previous?.reminded?.[key])
-        alerts.push([labels[r.provider]+" 有新預告，時間待確認",notices.find(n=>n.provider===r.provider).text+" "+r.source_url+cache(r)]);
+        alerts.push([labels[r.provider]+" 有新預告，時間待確認",notices.find(n=>n.source_url===r.source_url).text+" "+r.source_url+cache(r)]);
       if (allowAlerts || previous?.reminded?.[key]) sent[key]=1;
       continue;
     }
+    if (r.pending) continue;
     const prior=Object.keys(previous?.reminded??{}).find(k=>k.startsWith(prefixKey) &&
       (Math.abs(Number(k.slice(prefixKey.length))-t)<=(announced?0:600) ||
        (!announced && short(r.window) && Number(k.slice(prefixKey.length))>now)));
@@ -78,11 +94,11 @@ export function describePlan(doc, previous, name, now, allowAlerts) {
     if (Number.isFinite(last)) sent[key] = last;
     const eligible = task => doc.recommendations[task].find(c=>c.accountId===r.accountId);
     const heavy=eligible("heavy");
-    const advice = a.blockReason ? a.status : a.stale ? "先更新額度再派工" : r.window.startsWith("3P") || r.window.startsWith("Argon") ?
+    const advice = doc.dispatchPause || (a.blockReason ? a.status : a.stale ? "先更新額度再派工" : r.window.startsWith("3P") || r.window.startsWith("Argon") ?
       "先確認該模型雙窗" : heavy?.extra ? "這個帳號可以加派 1 件" :
       heavy && (!r.window.startsWith("Wk ") || r.remainingPercent>=a.weeklyReserve+doc.estimatedCost5hWeekly.heavy[1]) ?
       "現在可派重活"+(a.provider==="claude"?" "+(r.window.startsWith("Wk ")?r.window.slice(3):heavy.model):"") :
-      eligible("normal") ? "可派一般工作" : eligible("small") ? "可派小修改" : "先確認餘額或換帳號";
+      eligible("normal") ? "可派一般工作" : eligible("small") ? "可派小修改" : "先確認餘額或換帳號");
     r.action=advice;
     if (!allowAlerts || stage==null || last<=stage || (!(announced && last==null) &&
         (!r.remainingPercent || r.remainingPercent<cfg.minRemaining))) continue;
@@ -103,15 +119,28 @@ export function describePlan(doc, previous, name, now, allowAlerts) {
     .sort((a,b)=>Number(b.accountId===preferred)-Number(a.accountId===preferred) || b.remainingPercent-a.remainingPercent)[0] ?? candidates[0];
   const left = m => (m>=1440 ? Math.floor(m/1440)+" 天 " : "") +
     (m>=60 ? Math.floor(m%1440/60)+" 小時 " : "") + m%60+" 分";
-  const summary=next ? name(next.accountId).slice(0,14)+" "+(next.latest_by?"最晚 ":"")+when(deadlineOf(next))+" 前\n"+
+  let summary=next ? name(next.accountId).slice(0,14)+" "+(next.latest_by?"最晚 ":"")+when(deadlineOf(next))+" 前\n"+
     windowName(next.window)+" "+next.remainingPercent+"% 可能作廢 · "+next.action : "";
   const noticesView = notices.map(n=>{
-    const affected = rows.filter(r=>r.provider===n.provider && r.kind==="announced");
-    const level = { backup:"備援來源",primary:"第一手",manual:"手動預告" }[n.level];
-    const time = n.latest ? due(affected[0]) : "待確認";
-    return { url:n.url, text:labels[n.provider]+" "+time+" · "+level+" · "+affected.map(describe).join("、")+
-      "，可能作廢。是否含此帳號未確認"+(n.text ? "。原文 "+n.text : "") };
+    const affected = rows.filter(r=>r.kind==="announced" && r.provider===n.provider && r.source_url===n.source_url);
+    const level = { backup:"備援來源",primary:"第一手",manual:"手動預告" }[n.source_level];
+    const first=affected.find(r=>r.pending)??affected[0]??n;
+    const time = first.pending ? "待確認"+(n.latest_by?"，原訂"+due(first):"")+
+      (first.checked?"，最後確認 "+when(first.checked):"，尚無排程確認") : n.latest_by ? due(first) : "待確認";
+    return { url:n.source_url, pending:first.pending, text:labels[n.provider]+" "+time+" · "+level+" · "+affected.map(describe).join("、")+
+      (first.pending?"。請等來源確認":"，可能作廢。是否含此帳號未確認")+(!n.latest_by && n.text ? "。原文 "+n.text : "") };
   });
+  const refill=doc.accounts.flatMap(a=>a.recentResets).filter(e=>e.after===100 && e.before<100)
+    .sort((a,b)=>b.to-a.to)[0];
+  const n=notices[0];
+  const forecast=n ? labels[n.provider]+" 預告"+(n.latest_by?"最晚 "+when(n.latest_by):"時間待確認")+
+    (n.latest_by && noticesView[0].pending?" · 待確認":"")+(notices.length>1?" 等 "+notices.length+" 則":"") : "";
+  if (doc.dispatchPause) {
+    const status=[refill?"已補滿":"",forecast].filter(Boolean).join(" · ");
+    summary=[doc.dispatchPause,status].filter(Boolean).join("\n");
+  } else if (refill && n) {
+    summary=name(refill.accountId).slice(0,12)+" "+windowName(refill.label)+"已補滿 · "+when(refill.to)+"\n"+forecast;
+  }
   const errors = Object.entries(sourceStatus).filter(([,s])=>s!=="ok").map(([p,s])=>labels[p]+" 預告"+s).join(" · ");
   const fixed = rows.filter(r=>r.kind==="scheduled").map(r=>when(r.at)+" · "+describe(r)+" · 倒數 "+left(Math.ceil((r.at-now)/60)));
   const blocked = doc.accounts.filter(a=>a.blockReason).map(a=>{

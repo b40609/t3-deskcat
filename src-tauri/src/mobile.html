@@ -268,6 +268,7 @@ function render() {
   const n = $("notice");
   const stale = lastError && nowSec() - fetchedAt > 90;
   if (stale) { n.textContent = `連不到電腦（${lastError}），請確認電腦與 Tailscale 連線`; n.classList.remove("hidden"); }
+  else if (data.dispatchPause) { n.textContent = data.dispatchPause; n.classList.remove("hidden"); }
   else if (data.offline) { n.textContent = "離線，顯示上次資料"; n.classList.remove("hidden"); }
   else n.classList.add("hidden");
 

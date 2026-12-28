@@ -192,6 +192,7 @@ function renderHudCard() {
     .join(";");
   const key = [
     petSize,
+    currentSnapshot?.dispatchPause,
     hudCount,
     hudLayout,
     offline,
@@ -217,7 +218,7 @@ function renderHudCard() {
         <span class="hud-tile claude"><svg><use href="#m-claude" /></svg></span>
         <span class="hud-name">T3 DeskCat</span>
       </div>
-      <div class="hud-empty">${escapeHtml(t("尚未偵測到帳號"))}</div>
+      <div class="hud-empty">${escapeHtml(currentSnapshot?.dispatchPause || t("尚未偵測到帳號"))}</div>
     `;
     return;
   }

@@ -34,7 +34,7 @@ import { createStaticCache, IMMUTABLE_CACHE, sendBody } from "./http-send.mjs";
 import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
 import { computeBurnRate, computeForecast } from "./forecast.mjs";
 import { HistoryStore } from "./history-store.mjs";
-import { publishQuota, POLICY, gptCount } from "./quota-smart.mjs";
+import { buildQuota, publishQuota, POLICY, gptCount } from "./quota-smart.mjs";
 import { ResetSources } from "./reset-sources.mjs";
 import { QuotaCache } from "./quota-cache.mjs";
 import { applySettingsPatch, DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
@@ -80,7 +80,7 @@ import {
   sendPreviewError,
   servePreviewHttpRequest,
 } from "./cockpit-previews.mjs";
-import { getWarRoom, refreshWarRoom, safeOpenUrl } from "./warroom.mjs";
+import { boundedWorkloadRead, getWarRoom, refreshWarRoom, safeOpenUrl } from "./warroom.mjs";
 import { cockpitReader } from "./cockpit.mjs";
 import { DispositionStore } from "./dispositions.mjs";
 
@@ -367,6 +367,7 @@ function toSmartPick(settings, entry, forecasts, now) {
 }
 
 function rankableAccounts(accounts, settings) {
+  if (state.dispatchPause) return [];
   return prepareRankableAccounts(accounts.filter(a => !state.dispatchBlocked?.has(a.id)), settings);
 }
 
@@ -800,10 +801,14 @@ function sendDesktopNotification(title, body) {
 const resetSources = new ResetSources(join(CONFIG_DIR, "reset-sources.json"));
 
 async function updateSmartQuota(accounts, byId, now, notify = false) {
-  state.quotaHint = "";
-  state.upcoming = null;
+  const path = join(CONFIG_DIR, "quota.json");
+  // A missing workload suspends dispatch, not quota publication or reset tracking.
+  let room;
+  // Keep quota publication bounded even if the entire workload provider stops responding.
+  state.readWorkload ??= boundedWorkloadRead(() => getWarRoom(), 2_500);
+  try { room = await state.readWorkload(); }
+  catch (e) { logLine("workload unavailable: " + (e?.code || e?.name)); }
   try {
-    const room = await getWarRoom();
     const running = gptCount(room, now);
     const input = accounts.filter(a => !isHidden(state.settings, a.id)).map(a => ({
       ...a, displayName: displayName(state.settings, a),
@@ -813,8 +818,8 @@ async function updateSmartQuota(accounts, byId, now, notify = false) {
         ? "error" : a.status,
     }));
     const allow = notify && state.settings.notifyOnReset !== false && !inQuietHours(state.settings);
-    const { doc, hint, events, alerts, view } = publishQuota(join(CONFIG_DIR, "quota.json"), input, now, running,
-      resetSources.view(now), allow);
+    const { doc, hint, events, alerts, view } = publishQuota(path, input, now, running, resetSources.view(now), allow);
+    state.dispatchPause = doc.dispatchPause;
     state.dispatchBlocked = new Map();
     input.forEach((a,i) => {
       const row = doc.accounts[i];
@@ -825,6 +830,13 @@ async function updateSmartQuota(accounts, byId, now, notify = false) {
     return { events, alerts };
   } catch (e) {
     logLine("quota.json update skipped: " + (e.code || e.name));
+    state.dispatchPause = state.quotaHint = "額度檔更新失敗，暫停派工";
+    let saved;
+    try { saved = JSON.parse(readFileSync(path, "utf8")); } catch {}
+    // Show readable notices without treating old account data as a fresh snapshot.
+    state.upcoming = buildQuota([], {knownNextReset:saved?.knownNextReset, manualResetSeen:saved?.manualResetSeen},
+      now, null, resetSources.view(now), false).view;
+    state.upcoming.summary = state.dispatchPause;
     return {};
   }
 }
@@ -861,7 +873,7 @@ function evaluateNotifications(accounts, now = nowSec(), { events = [], alerts =
           ns.zero_notified[acc.id] = true;
           ns.low_notified[acc.id] = true;
           ns.dirty = true;
-          pendingAlerts.push([`⚠️ ${name} 額度已用盡`, `${name} 目前剩餘 0%，建議切換其他帳號`]);
+          pendingAlerts.push([`⚠️ ${name} 額度已用盡`, `${name} 目前剩餘 0%，${state.dispatchPause || "建議切換其他帳號"}`]);
         }
       } else {
         if (ns.zero_notified[acc.id]) {
@@ -915,7 +927,7 @@ function evaluateNotifications(accounts, now = nowSec(), { events = [], alerts =
         if (nameById.has(accId) && !isHidden(s, accId)) {
           const name = nameById.get(accId);
           const lbl = label === "Wk" ? "每週" : label === "5h" ? "5 小時" : label;
-          const blocked = state.dispatchBlocked?.get(accId);
+          const blocked = state.dispatchPause || state.dispatchBlocked?.get(accId);
           pendingAlerts.push(blocked
             ? [`${name} 的 ${lbl} 額度到期`, `${name} · ${blocked}`]
             : [`✨ ${name} 的 ${lbl} 額度已重設`, `${name} 的 ${lbl} 限制已重設，可以繼續使用`]);
@@ -933,7 +945,7 @@ function evaluateNotifications(accounts, now = nowSec(), { events = [], alerts =
     ns.defer(pendingAlerts);
   } else {
     const summary = ns.takeBacklogSummary();
-    if (summary) sendDesktopNotification(summary[0], summary[1]);
+    if (summary) sendDesktopNotification(summary[0], state.dispatchPause || summary[1]);
     for (const [title, body] of pendingAlerts) {
       sendDesktopNotification(title, body);
     }
@@ -1119,6 +1131,7 @@ function buildSnapshot(accounts, now) {
     mood,
     tooltipText: `T3 DeskCat Web · ${overallScore}%`,
     quotaHint: state.quotaHint,
+    dispatchPause: state.dispatchPause,
     upcoming: state.upcoming,
     lastRefreshedAt: now,
     settings: s,
@@ -1447,6 +1460,7 @@ function legacyMobileView(snap) {
     workingThreshold: s.workingThreshold ?? 70,
     sleepingThreshold: s.sleepingThreshold ?? 20,
     picks: s.showPicks ? snap.picks : [],
+    dispatchPause: snap.dispatchPause,
     accounts,
     totalCostUsd: s.showUsageStats ? accounts.reduce((sum, a) => sum + (a.usage?.costUsd ?? 0), 0) : null,
     hidden: snap.accounts.length - visible.length,
@@ -1887,6 +1901,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
       mood: snap.mood,
       activeAccountId: state.activeAccountId,
       items,
+      dispatchPause: snap.dispatchPause,
       quotaHint: snap.upcoming?.summary || snap.quotaHint,
       quotaDetails: [snap.upcoming?.summary, ...((snap.upcoming?.notices ?? []).map(n=>n.text)),
         snap.upcoming?.errors, snap.quotaHint].filter(Boolean).join("\n"),

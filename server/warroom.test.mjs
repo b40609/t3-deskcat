@@ -45,6 +45,63 @@ function tmp() {
   return mkdtempSync(join(tmpdir(), "deskcat-warroom-"));
 }
 
+const work = { ...V2.attention_queue[0], kind:"running", model:"gpt-6", provider_instance_id:"codex:b", open_url:null };
+const valid = { ...V2, running_threads:[work], sick_threads:[{...work,kind:"sick",item_count:18}],
+  deferred_threads:[{...work,kind:"deferred"}],
+  attention_queue:[{...work,kind:"needs_me",thread_id:"",model:"",provider_instance_id:""}] };
+
+test("validate raw v2 thread lists, including optional lists and project-only attention",()=>{
+  assert.equal(buildView(valid).running_complete,true);
+  const invalid = [
+    [null], [{}, "bad"], [{model:"gpt-6",provider_instance_id:"codex:b"},null],
+    [work,null], [work,[]], [{...work,kind:"needs_me"}], [{...work,thread_id:" "}],
+    [{...work,model:"",provider_instance_id:" "}], [{...work,model:42}], [{...work,provider_instance_id:{}}],
+    [{...work,is_mainline:"false"}], [{...work,open_url:false}], [{...work,project_id:5}],
+    ...Object.keys(work).map(key=>[Object.fromEntries(Object.entries(work).filter(([k])=>k!==key))])
+  ];
+  for(const running_threads of invalid)
+    assert.equal(buildView({...valid,running_threads}).running_complete,false,JSON.stringify(running_threads));
+  for(const key of ["attention_queue","deferred_threads","sick_threads"]) {
+    for(const rows of [null,[...valid[key],{}],[null],[work],[{...valid[key][0],model:5}]])
+      assert.equal(buildView({...valid,[key]:rows}).running_complete,false,key);
+  }
+  assert.equal(buildView({...valid,running_threads:[]}).running_complete,true);
+  const {item_count,...sick}=valid.sick_threads[0];
+  assert.equal(buildView({...valid,attention_queue:[sick]}).running_complete,true);
+  for(const count of [undefined,null,"18",-1])
+    assert.equal(buildView({...valid,sick_threads:[{...sick,item_count:count}]}).running_complete,false);
+});
+
+test("one stuck read times out, is aborted and cannot replace newer cache on late completion",async()=>{
+  let release,signal,calls=0;
+  const reader=new WarRoomReader({timeoutMs:35,delayMs:1,readFile:(_,options)=>{
+    calls++;
+    if(calls===1) {
+      signal=options?.signal;
+      return new Promise(resolve=>{release=resolve;});
+    }
+    if(calls===2) return JSON.stringify({...valid,running_threads:[]});
+    throw new Error("disk");
+  }});
+  const views=await Promise.all(Array.from({length:12},()=>reader.read()));
+  assert.equal(calls,1);
+  assert.ok(views.every(v=>!v.present && /逾時/.test(v.error)));
+  assert.ok(signal.aborted);
+  assert.equal((await reader.read()).running_complete,true);
+  release(JSON.stringify(valid));
+  await new Promise(resolve=>setImmediate(resolve));
+  const stale=await reader.read();
+  assert.equal(stale.stale,true);
+  assert.deepEqual(stale.running,[]);
+});
+
+test("a permanently unresponsive filesystem cannot accumulate reads",async()=>{
+  let calls=0;
+  const reader=new WarRoomReader({timeoutMs:20,readFile:()=>{calls++; return new Promise(()=>{});}});
+  for(let n=0;n<8;n++) assert.equal((await reader.read()).present,false);
+  assert.equal(calls,2);
+});
+
 test("v2 queue maps attention, running, sick and filters unknown kinds", () => {
   const v = buildView(V2);
   assert.equal(v.present, true);
