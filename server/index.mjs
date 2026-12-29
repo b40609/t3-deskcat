@@ -35,6 +35,9 @@ import { effectiveCredChanged, minIntervalFor } from "./probe-policy.mjs";
 import { computeBurnRate, computeForecast } from "./forecast.mjs";
 import { HistoryStore } from "./history-store.mjs";
 import { buildQuota, publishQuota, POLICY, gptCount } from "./quota-smart.mjs";
+import { createFullNotices } from "./full-notices.mjs";
+import { discordReceiver, testPhone } from "./discord-full.mjs";
+import { showToast, toastWarning } from "./windows-toast.mjs";
 import { ResetSources } from "./reset-sources.mjs";
 import { QuotaCache } from "./quota-cache.mjs";
 import { applySettingsPatch, DEFAULT_SETTINGS, isPlainObject, mergeSettingsUpdate, sanitizeSettings } from "./settings-sanitize.mjs";
@@ -767,36 +770,28 @@ function inQuietHours(s) {
   return cur >= start || cur < end;
 }
 
-function sendDesktopNotification(title, body) {
-  if (platform() !== "win32") return;
-  const esc = (str) => String(str ?? "").replace(/'/g, "''");
-  const ps = [
-    "Add-Type -AssemblyName System.Windows.Forms, System.Drawing",
-    "$ni = New-Object System.Windows.Forms.NotifyIcon",
-    `$ico = '${esc(join(REPO_ROOT, "src-tauri", "icons", "icon.ico"))}'`,
-    "if (Test-Path $ico) { $ni.Icon = New-Object System.Drawing.Icon($ico) } else { $ni.Icon = [System.Drawing.SystemIcons]::Information }",
-    "$ni.Visible = $true",
-    `$ni.ShowBalloonTip(5000, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(title).toString("base64")}')), [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(body).toString("base64")}')), [System.Windows.Forms.ToolTipIcon]::Info)`,
-    "$timer = New-Object System.Windows.Forms.Timer",
-    "$timer.Interval = 30000",
-    "$timer.add_Tick({ [System.Windows.Forms.Application]::ExitThread() })",
-    "$ni.add_BalloonTipClosed({ [System.Windows.Forms.Application]::ExitThread() })",
-    "$timer.Start()",
-    "try { [System.Windows.Forms.Application]::Run() } finally { $timer.Dispose(); $ni.Dispose() }",
-  ].join("; ");
+let windowsWarning = "";
+async function notifyWindows(title, body, options) {
   try {
-    const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const child = spawn(powershell, ["-NoProfile", "-NonInteractive", "-STA", "-Command", ps], {
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    child.once("error", err => logLine("notification launch error: " + err.code));
-    child.once("exit", code => { if (code !== 0) logLine("notification exit: " + code); });
-    child.unref();
+    await showToast(title, body, options);
+    windowsWarning = "";
   } catch (err) {
-    logLine(`notification error: ${err.message}`);
+    windowsWarning = toastWarning(err);
+    throw err;
   }
 }
+function sendDesktopNotification(title, body) {
+  if (platform() === "win32") notifyWindows(title, body).catch(() => logLine("notification failed"));
+}
+
+const phone = discordReceiver(process.env);
+if (phone?.invalid) logLine("full phone configuration invalid");
+const fullNotices = createFullNotices({
+  path: join(CONFIG_DIR, "full-notices.json"), log: logLine, phone,
+  desktop: platform() === "win32" ? notifyWindows : null,
+  quiet: () => inQuietHours(state.settings),
+  enabled: () => state.settings.notifyOnReset !== false,
+});
 
 const resetSources = new ResetSources(join(CONFIG_DIR, "reset-sources.json"));
 
@@ -817,8 +812,12 @@ async function updateSmartQuota(accounts, byId, now, notify = false) {
       status: (agyRefresher.lastAttemptAt.get(a.id) > a.updatedAt && agyRefresher.backoffStatus.has(a.id))
         ? "error" : a.status,
     }));
+    if (notify) {
+      try { fullNotices.update(input, state.settings, now); }
+      catch { logLine("full notification processing failed"); }
+    }
     const allow = notify && state.settings.notifyOnReset !== false && !inQuietHours(state.settings);
-    const { doc, hint, events, alerts, view } = publishQuota(path, input, now, running, resetSources.view(now), allow);
+    const { doc, hint, alerts, view } = publishQuota(path, input, now, running, resetSources.view(now), allow);
     state.dispatchPause = doc.dispatchPause;
     state.dispatchBlocked = new Map();
     input.forEach((a,i) => {
@@ -827,7 +826,7 @@ async function updateSmartQuota(accounts, byId, now, notify = false) {
     });
     state.quotaHint = hint;
     state.upcoming = view;
-    return { events, alerts };
+    return { alerts };
   } catch (e) {
     logLine("quota.json update skipped: " + (e.code || e.name));
     state.dispatchPause = state.quotaHint = "額度檔更新失敗，暫停派工";
@@ -841,20 +840,10 @@ async function updateSmartQuota(accounts, byId, now, notify = false) {
   }
 }
 
-function evaluateNotifications(accounts, now = nowSec(), { events = [], alerts = [] } = {}) {
+function evaluateNotifications(accounts, _now = nowSec(), { alerts = [] } = {}) {
   const s = state.settings;
   const ns = state.notifyState;
   const pendingAlerts = [...alerts];
-  const nameById = new Map(accounts.map((a) => [a.id, displayName(s, a)]));
-  if (s.notifyOnReset !== false) {
-    for (const e of events) {
-      delete ns.pending_resets[e.id + "|" + e.label];
-      ns.dirty = true;
-      const time = t => new Date(t * 1000).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
-      pendingAlerts.push([nameById.get(e.id) + " " + e.label + " 剛重置",
-        "剩餘 " + e.before + "% → " + e.after + "%（" + time(e.from) + " 至 " + time(e.to) + " 之間）"]);
-    }
-  }
 
   for (const acc of accounts) {
     if (isHidden(s, acc.id) || acc.status !== "ok") continue;
@@ -891,53 +880,6 @@ function evaluateNotifications(accounts, now = nowSec(), { events = [], alerts =
           ns.dirty = true;
         }
       }
-    }
-
-    if (s.notifyOnReset !== false) {
-      for (const w of acc.primaryWindows ?? []) {
-        if (w.label.includes(" ") || w.label === "5h") continue;
-        const key = `${acc.id}|${w.label}`;
-        if (w.remainingPercent < 50 && w.resetAt != null && w.resetAt > now) {
-          const cur = ns.pending_resets[key];
-          if (!cur || cur[0] !== w.resetAt) {
-            ns.pending_resets[key] = [w.resetAt, acc.id, w.label];
-            ns.dirty = true;
-          }
-        } else if (w.remainingPercent >= 95 && ns.pending_resets[key]?.[0] > now) {
-          delete ns.pending_resets[key];
-          ns.dirty = true;
-        }
-      }
-    }
-  }
-
-  // Fire resets whose scheduled resetAt timestamp has passed
-  if (s.notifyOnReset !== false) {
-    for (const [key, entry] of Object.entries(ns.pending_resets)) {
-      if (!Array.isArray(entry) || entry.length < 3) continue;
-      const [resetAt, accId, label] = entry;
-      if (label === "5h") {
-        delete ns.pending_resets[key];
-        ns.dirty = true;
-        continue;
-      }
-      if (Number(resetAt) <= now) {
-        delete ns.pending_resets[key];
-        ns.dirty = true;
-        if (nameById.has(accId) && !isHidden(s, accId)) {
-          const name = nameById.get(accId);
-          const lbl = label === "Wk" ? "每週" : label === "5h" ? "5 小時" : label;
-          const blocked = state.dispatchPause || state.dispatchBlocked?.get(accId);
-          pendingAlerts.push(blocked
-            ? [`${name} 的 ${lbl} 額度到期`, `${name} · ${blocked}`]
-            : [`✨ ${name} 的 ${lbl} 額度已重設`, `${name} 的 ${lbl} 限制已重設，可以繼續使用`]);
-        }
-      }
-    }
-  } else {
-    if (Object.keys(ns.pending_resets).length > 0) {
-      ns.pending_resets = {};
-      ns.dirty = true;
     }
   }
 
@@ -1515,6 +1457,7 @@ async function handleInvoke(cmd, args, ctx = {}) {
   };
   const decorateSnapshot = (snap) => {
     if (!snap) return snap;
+    if (isLoopback) snap = { ...snap, windowsWarning, phoneWarning: fullNotices.status() };
     const canRefreshOfficialAgy = dispositions.canRefreshQuota({ isLoopback, headers: ctx.headers });
     // `settings` and `settingsRev` always describe the same saved state (a snapshot built before an
     // external settings.json edit was picked up must not pair old settings with the new rev).
@@ -1740,10 +1683,17 @@ async function handleInvoke(cmd, args, ctx = {}) {
     requireLoopback();
     return launchAddAccountLogin(String(args?.provider ?? ""), String(args?.name ?? ""));
   }
+  if (cmd === "test_phone_notification") {
+    requireLoopback();
+    return testPhone(phone);
+  }
   if (cmd === "test_notification") {
     requireLoopback();
-    sendDesktopNotification("T3 DeskCat 測試通知", "通知功能正常運作，達到門檻時會在這裡提醒你。");
-    return null;
+    if (platform() !== "win32") return "僅支援 Windows 通知";
+    try {
+      await notifyWindows("T3 DeskCat 測試通知", "請確認這則通知出現在通知中心。");
+      return "已交給 Windows，請確認通知中心";
+    } catch { return windowsWarning; }
   }
   if (cmd === "hotkey_status") {
     requireLoopback();
@@ -2195,6 +2145,7 @@ async function main() {
 
   localServer = await listenOn("127.0.0.1", currentPort);
   logLine(`listening on http://127.0.0.1:${currentPort} (loopback)`);
+  if (platform() === "win32") void notifyWindows("", "", { checkOnly: true }).catch(() => {});
 
   // Ensure Windows Startup shortcut matches launchAtStartup on every launch
   syncAutostartShortcut(Boolean(state.settings.launchAtStartup));

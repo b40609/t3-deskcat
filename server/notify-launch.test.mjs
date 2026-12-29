@@ -1,27 +1,43 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { showToast, toastWarning } from "./windows-toast.mjs";
 import { spawnSync } from "node:child_process";
-import { join } from "node:path";
+
 import { buildQuota, gptCount } from "./quota-smart.mjs";
 import { codexBlock } from "./providers.mjs";
 
-test("notification launcher actually reaches PowerShell without showing a notification",()=>{
-  const src=readFileSync(new URL("./index.mjs",import.meta.url),"utf8");
-  const fn=src.slice(src.indexOf("function sendDesktopNotification("),src.indexOf("const resetSources"));
+test("notification launcher actually reaches PowerShell without showing a notification",async ()=>{
   let launch;
-  const spawn=(exe,args,options)=>{launch={exe,args,options};return {unref(){},on(){return this},once(){return this}}};
-  Function("platform","join","REPO_ROOT","spawn","logLine",fn+';sendDesktopNotification("DeskCat 測試","DeskCat 測試")')(
-    ()=>"win32",join,process.cwd(),spawn,assert.fail);
+  const spawn=(exe,args,options)=>{
+    launch={exe,args,options};
+    return {unref(){},once(name,fn){if(name==="exit") fn(0); return this;}};
+  };
+  await showToast("DeskCat 測試","<測試>'", {tag:"1234567890abcdef",silent:true},spawn);
   const {exe,args,options}=launch;
   assert.equal(options.windowsHide,true);
   assert.match(exe,/powershell\.exe$/i);
   assert.notEqual(options.detached,true);
-  assert.match(args.at(-1),/Application\]::Run/);
+  assert.match(args.at(-1),/CreateToastNotifier/);
+  assert.match(args.at(-1),/AppID -eq '\{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7\}/);
+  assert.match(args.at(-1),/Tag = '1234567890abcdef'/);
+  assert.match(args.at(-1),/SuppressPopup = \$true/);
+  assert.doesNotMatch(args.at(-1),/ShowBalloonTip|<測試>/);
   if(process.platform==="win32"){
-    const dry=[...args.slice(0,-1),"exit 37"];
+    const dry=[...args.slice(0,-1),args.at(-1).replace("$notifier.Show($toast)", "exit 37")];
+    assert.doesNotMatch(dry.at(-1), /\.Show\(/);
+    assert.match(dry.at(-1), /notifier\.Setting.*exit 37/);
     const res=spawnSync(exe,dry,{...options,timeout:12000});
-    assert.equal(res.status,37,"conhost may return 0 without starting PowerShell");
+    assert.ok([37,3,2].includes(res.status),"unexpected PowerShell exit " + res.status);
+    console.log("Windows permission probe:", {37:"Enabled",3:"Disabled",2:"Missing AppID"}[res.status]);
+  }
+});
+
+test("權限檢查明確區別關閉和缺少 AppID，兩者都不回報傳送成功", async () => {
+  for (const [code, expected] of [[3,/Windows 通知被關閉/],[2,/識別碼/]]) {
+    await assert.rejects(showToast("", "", {checkOnly:true}, (_, args) => {
+      assert.doesNotMatch(args.at(-1), /\.Show\(/);
+      return { unref(){}, once(event, cb){ if(event==="exit") cb(code); } };
+    }), err => expected.test(toastWarning(err)));
   }
 });
 

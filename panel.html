@@ -60,6 +60,7 @@
 
           <div class="scroll" id="dash-quota">
             <div id="offline-note" class="notice hidden" data-i18n>離線，顯示上次資料</div>
+            <div id="notification-warning" class="notice hidden" role="status" style="white-space:pre-line;overflow-wrap:anywhere"></div>
             <div id="quota-hint" class="notice hidden" style="overflow-wrap:anywhere"></div>
             <div id="accounts-alert" class="notice notice-bad hidden"></div>
 
@@ -432,7 +433,7 @@
                     <input id="inp-notify" class="switch" type="checkbox" checked />
                   </label>
                   <label class="row">
-                    <span><span data-i18n>額度重設</span><small class="row-hint" data-i18n>用逾 50% 恢復時提醒</small></span>
+                    <span><span data-i18n>額度重設</span><small class="row-hint" data-i18n>確認補滿時，每個帳號提醒一次</small></span>
                     <input id="inp-notify-reset" class="switch" type="checkbox" checked />
                   </label>
                   <label class="row">
@@ -646,7 +647,9 @@
                   <button class="row row-link" data-open="logs"><span data-i18n>開啟記錄檔資料夾</span><svg class="chev"><use href="#i-chev" /></svg></button>
                   <button class="row row-link" id="btn-diag"><span data-i18n>複製診斷資訊</span><span class="value" id="diag-state"></span></button>
                   <button class="row row-button" id="btn-test-notify" data-i18n>傳送測試通知</button>
+                  <button class="row row-button" id="btn-test-phone" data-i18n>傳送手機測試通知</button>
                 </div>
+                <div class="group-footer" id="notify-result" role="status"></div>
                 <div class="group-footer" data-i18n>僅含狀態與記錄檔，不含憑證</div>
               </section>
             </div>

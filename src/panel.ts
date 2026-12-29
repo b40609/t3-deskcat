@@ -1401,6 +1401,9 @@ function renderDenseToolbar(visible: AccountQuota[]) {
 }
 
 function renderAccounts(snap: DashboardSnapshot) {
+  const warning = $("notification-warning");
+  warning.textContent = [snap.windowsWarning, snap.phoneWarning].filter(Boolean).join("\n");
+  warning.classList.toggle("hidden", !warning.textContent);
   const hint = $("quota-hint");
   const expanded = hint.querySelector("details")?.open ?? false;
   hint.replaceChildren();
@@ -3623,9 +3626,24 @@ window.addEventListener("pointercancel", (e) => finishDrag(false, e));
 
 inpAutostart.addEventListener("change", () => commitSettings({ launchAtStartup: inpAutostart.checked }, true));
 
-$("btn-test-notify").addEventListener("click", () => {
-  invoke("test_notification").catch(() => {});
-});
+const phoneTest = $<HTMLButtonElement>("btn-test-phone");
+phoneTest.classList.toggle("hidden", isTauri || isRemote);
+async function testNotice(button: HTMLButtonElement, mobile: boolean) {
+  const result = $("notify-result");
+  button.disabled = true;
+  result.textContent = "正在檢查通知…";
+  try {
+    const message = mobile ? await invoke<string>("test_phone_notification") : await invoke<string>("test_notification");
+    result.textContent = message || "已送出測試通知";
+  } catch {
+    result.textContent = "無法完成測試，請確認桌寵服務是否在線。";
+  } finally {
+    button.disabled = false;
+  }
+}
+const windowsTest = $<HTMLButtonElement>("btn-test-notify");
+windowsTest.addEventListener("click", () => void testNotice(windowsTest, false));
+phoneTest.addEventListener("click", () => void testNotice(phoneTest, true));
 
 
 // Track keyboard vs pointer navigation so opening the window never leaves a harsh focus ring.

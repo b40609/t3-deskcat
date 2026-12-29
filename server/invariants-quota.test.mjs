@@ -125,7 +125,7 @@ function assertRolledOver(before, after, now) {
   assert.equal(after.length, before.length);
   before.forEach((w, i) => {
     if (w.resetAt != null && w.resetAt <= now) {
-      assert.deepEqual(after[i], { ...w, remainingPercent: 100, resetAt: null }, "過了重設時間就是 100%、沒有重設時間");
+      assert.deepEqual(after[i], { ...w, remainingPercent: 100, resetAt: null, unconfirmedFull: true }, "過期只顯示 100%，尚未確認補滿");
     } else {
       assert.deepEqual(after[i], w, "還沒到重設時間的視窗原封不動");
     }
@@ -378,7 +378,7 @@ test("屬性：過期快取可提早探測；Codex 保留原值等待 API，其�
       const view = cache.skipped("a", good, now);
       good.primaryWindows.forEach((w, i) => {
         const passed = provider !== "codex" && w.resetAt != null && w.resetAt <= now;
-        assert.deepEqual(view.primaryWindows[i], passed ? { ...w, remainingPercent: 100, resetAt: null } : w);
+        assert.deepEqual(view.primaryWindows[i], passed ? { ...w, remainingPercent: 100, resetAt: null, unconfirmedFull: true } : w);
       });
       const expectPassed = good.primaryWindows.some((w) => w.remainingPercent < 100 && w.resetAt != null && w.resetAt <= now);
       assert.equal(cache.hasPassedReset("a", now), expectPassed);

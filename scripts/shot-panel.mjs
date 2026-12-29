@@ -120,6 +120,7 @@ const forecasts = {
   "c-low": { label: "5h", exhaustAt: now + 40 * 60, resetAt: now + 2 * h, ratePerHour: 18.0 },
 };
 const snapshot = {
+  windowsWarning: "Windows 通知被關閉。請到「設定 → 系統 → 通知 → Windows PowerShell」確認通知與通知中心權限。",
   upcoming: { summary:"固定重置倒數 1h 0m · claude-out 5h 剩 0% 未用將作廢", fixed:[], errors:"Gemini 預告讀不到", notices:[] },
   quotaHint: "剛重置 ag-usable · 重活先給 ag-usable，平均分配",
   accounts, picks: [], overallScore: 64, mood: "working", tooltipText: "fixture",
@@ -192,7 +193,11 @@ async function open(browserType, contextOpts, path = "/panel.html") {
       const cmd = url.pathname.slice("/api/invoke/".length);
       const step = route.request().postDataJSON()?.action;
       const connect = { id: "shot-flow", phase: "waiting", url: "https://accounts.google.com/", method: "code" };
-      const body = cmd === "get_snapshot" || cmd === "rescan_accounts" ? snapshot : cmd === "get_settings" ? settings
+      const body = cmd === "get_snapshot" || cmd === "rescan_accounts" ? {
+        ...snapshot, windowsWarning: path.includes("host=desktop") ? snapshot.windowsWarning : "",
+      } : cmd === "get_settings" ? settings
+        : cmd === "test_phone_notification" ? "模擬 Discord 已接收，請在 iPhone 確認是否收到"
+        : cmd === "test_notification" ? snapshot.windowsWarning
         : cmd === "agy_connect_start" ? connect
         : cmd === "agy_connect_update" ? (step === "complete" ? { ...connect, phase: "connected", url: null, method: null } : connect)
         : cmd === "get_omnikit_warroom" || cmd === "refresh_omnikit_warroom" ? warroomBody()
@@ -401,6 +406,7 @@ if (args.includes("--reset-fixture")) {
 {
   const { browser, page, errors } = await open(chromium, { viewport: { width: 400, height: 760 }, deviceScaleFactor: 2 }, "/panel.html?host=desktop");
   const shot = join(outDir, "desktop-panel.png");
+  await page.locator("#notification-warning").filter({hasText:"Windows 通知被關閉"}).waitFor({timeout:3000});
   await page.screenshot({ path: shot, fullPage: true });
   report.shots.push(shot);
   const rows = await rowChecks(page);
@@ -500,12 +506,23 @@ if (args.includes("--reset-fixture")) {
   const shot2 = join(outDir, "desktop-settings.png");
   await page.screenshot({ path: shot2, fullPage: true });
   report.shots.push(shot2);
+  await page.click('[data-tab="general"]');
+  await page.click('[data-sub="advanced"]');
+  await page.click("#btn-test-notify");
+  await page.locator("#notify-result").filter({hasText:"Windows 通知被關閉"}).waitFor({timeout:3000});
+  await page.click("#btn-test-phone");
+  await page.locator("#notify-result").filter({hasText:"模擬 Discord 已接收"}).waitFor({timeout:3000});
+  const notifyShot = join(outDir, "desktop-phone-test.png");
+  await page.screenshot({ path: notifyShot, fullPage: true });
+  report.shots.push(notifyShot);
+  report.checks.notificationButtons = true;
   await browser.close();
 }
 
 // ---- phone page (WebKit, iPhone 15)
 {
   const { browser, page, errors } = await open(webkit, { ...devices["iPhone 15"] }, "/panel.html");
+  if (await page.locator("#btn-test-phone").isVisible()) throw Error("desktop-only phone test");
   const shot = join(outDir, "phone-iphone15.png");
   await page.screenshot({ path: shot, fullPage: true });
   report.shots.push(shot);

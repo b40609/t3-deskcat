@@ -77,6 +77,7 @@ function parseClaudeWindow(label, block) {
     id: claudeWindowId(label),
     label,
     remainingPercent: remaining,
+    ...(remaining === 100 && used !== 0 ? { unconfirmedFull: true } : {}),
     resetAt: parseRfc3339(block.resets_at),
   };
 }
@@ -98,6 +99,7 @@ function scopedClaudeLimits(body, existing) {
       id: `${spanId}-${slug}`,
       label,
       remainingPercent: Math.max(0, Math.min(100, Math.round(100 - used))),
+      ...(used !== 0 && used <= 0.5 ? { unconfirmedFull: true } : {}),
       resetAt: parseRfc3339(l.resets_at),
     });
   }
@@ -211,6 +213,7 @@ export function readLocalClaudeQuota(id, name, credentialsPath, minTimestamp, no
     let changed = false;
     for (const w of q.primaryWindows) {
       if (w.resetAt != null && w.resetAt <= now) {
+        w.unconfirmedFull = true;
         w.remainingPercent = 100;
         w.resetAt = null;
         changed = true;
@@ -414,12 +417,14 @@ export function parseT3UsageWindows(windows, now = nowSec()) {
       resetAt = null;
     }
     const winTag = isWeekly ? "Wk" : "5h";
+    const sample = { id: wid, remainingPercent: remaining, resetAt,
+      ...(remaining === 100 && (used !== 0 || w.unconfirmedFull) ? { unconfirmedFull: true } : {}) };
     if (wid.includes("argon")) {
-      if (isWeekly) extras.push({ id: wid, label: "Argon Wk", remainingPercent: remaining, resetAt });
+      if (isWeekly) extras.push({ ...sample, label: "Argon Wk" });
     } else if (wid.startsWith("3p")) {
-      extras.push({ id: wid, label: `3P ${winTag}`, remainingPercent: remaining, resetAt });
+      extras.push({ ...sample, label: `3P ${winTag}` });
     } else if (wid.startsWith("gemini")) {
-      const win = { id: wid, label: winTag, remainingPercent: remaining, resetAt };
+      const win = { ...sample, label: winTag };
       if (isWeekly) {
         if (!geminiWk) geminiWk = win;
       } else if (!gemini5h) {
@@ -599,7 +604,8 @@ export function parseCodexWindow(block, fallbackLabel, now, isLocal = false) {
     resetAt = now + Math.floor(block.reset_after_seconds);
   }
 
-  return { id: codexWindowId(label), label, remainingPercent: remaining, resetAt };
+  return { id: codexWindowId(label), label, remainingPercent: remaining, resetAt,
+    ...(remaining === 100 && (used !== 0 || block.used_percent == null) ? { unconfirmedFull: true } : {}) };
 }
 
 function readTail(filePath, maxBytes) {

@@ -199,6 +199,8 @@ export interface AppSettings {
 
 export interface DashboardSnapshot {
   dispatchPause?: string;
+  windowsWarning?: string;
+  phoneWarning?: string;
   quotaHint?: string;
   upcoming?: { summary: string; notices: {text:string;url:string|null}[]; errors:string; fixed:string[]; blocked?:string[] };
   accounts: AccountQuota[];
