@@ -18,6 +18,7 @@ test("notification launcher actually reaches PowerShell without showing a notifi
   assert.match(exe,/powershell\.exe$/i);
   assert.notEqual(options.detached,true);
   assert.match(args.at(-1),/CreateToastNotifier/);
+  assert.match(args.at(-1),/AppID -eq '\{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7\}/);
   assert.match(args.at(-1),/Tag = '1234567890abcdef'/);
   assert.match(args.at(-1),/SuppressPopup = \$true/);
   assert.doesNotMatch(args.at(-1),/ShowBalloonTip|<測試>/);

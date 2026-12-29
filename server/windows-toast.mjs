@@ -6,7 +6,7 @@ export function showToast(title, body, { tag = "", silent = false, checkOnly = f
   const encoded = value => Buffer.from(value).toString("base64");
   const ps = [
     "$ErrorActionPreference = 'Stop'",
-    "$app = Get-StartApps | Where-Object { $_.AppID -like '*\\WindowsPowerShell\\v1.0\\powershell.exe' } | Select-Object -First 1",
+    "$app = Get-StartApps | Where-Object { $_.AppID -eq '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe' } | Select-Object -First 1",
     "if (!$app) { exit 2 }",
     "$manager = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime]",
     "$xml = $manager::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)",
@@ -18,6 +18,7 @@ export function showToast(title, body, { tag = "", silent = false, checkOnly = f
     ...(/^[a-f0-9]{16}$/.test(tag) ? [`$toast.Tag = '${tag}'`] : []),
     ...(silent ? ["$toast.SuppressPopup = $true"] : []),
     "$notifier = $manager::CreateToastNotifier($app.AppID)",
+    "if ([string]::IsNullOrEmpty([string]$notifier.Setting)) { exit 2 }",
     "if ($notifier.Setting -ne 'Enabled') { exit 3 }",
     checkOnly ? "exit 0" : "$notifier.Show($toast)",
   ].join("; ");

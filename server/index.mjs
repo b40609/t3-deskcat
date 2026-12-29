@@ -784,9 +784,8 @@ function sendDesktopNotification(title, body) {
   if (platform() === "win32") notifyWindows(title, body).catch(() => logLine("notification failed"));
 }
 
-let phone;
-try { phone = discordReceiver(process.env); }
-catch { logLine("full phone configuration invalid"); }
+const phone = discordReceiver(process.env);
+if (phone?.invalid) logLine("full phone configuration invalid");
 const fullNotices = createFullNotices({
   path: join(CONFIG_DIR, "full-notices.json"), log: logLine, phone,
   desktop: platform() === "win32" ? notifyWindows : null,

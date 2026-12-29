@@ -1,11 +1,19 @@
 import { readFileSync } from "node:fs";
 import { open, rename, unlink } from "node:fs/promises";
-import { uniqueTmpPath } from "./atomic-write.mjs";
+import { setTimeout as sleep } from "node:timers/promises";
+import { uniqueTmpPath, DEFAULT_RETRY_DELAYS_MS, isTransientFsError } from "./atomic-write.mjs";
 import { POLICY } from "./quota-smart.mjs";
 import { digest, safeAlias } from "./discord-full.mjs";
 
 const windows = new Set(["5h", "Wk", "Mo", "3P 5h", "3P Wk", "Argon 5h", "Argon Wk", "Wk Sonnet", "Wk Opus"]);
 const delays = [2000, 5000, 15000, 30000, 60000, 300000];
+
+function connectionFailed(error) {
+  if (error?.name === "TimeoutError") return true;
+  const causes = error?.cause?.errors ?? [error?.cause ?? error];
+  return causes.length > 0 && causes.every(e =>
+    ["ENOTFOUND","EAI_AGAIN","ECONNREFUSED","ENETUNREACH","EHOSTUNREACH","UND_ERR_CONNECT_TIMEOUT"].includes(e?.code));
+}
 
 // Store the confirmed baseline and the resulting jobs in the same atomic replacement.
 // A crash can replay a pending job but cannot advance the baseline without the job.
@@ -17,7 +25,15 @@ async function persist(path, json) {
       await file.writeFile(json);
       await file.sync();
     } finally { await file.close(); }
-    await rename(tmp, path);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rename(tmp, path);
+        break;
+      } catch (error) {
+        if (!isTransientFsError(error) || attempt >= DEFAULT_RETRY_DELAYS_MS.length) throw error;
+        await sleep(DEFAULT_RETRY_DELAYS_MS[attempt]);
+      }
+    }
   } catch (err) {
     await unlink(tmp).catch(() => {});
     throw err;
@@ -45,14 +61,17 @@ function observe(state, accounts, settings, now, enqueue) {
   for (const a of accounts) {
     const pref = settings.accountPrefs?.[a.id];
     if (pref?.hidden) continue;
-    const key = digest([a.provider, a.id, a.name, a.identity]);
+    // Only the canonical ID identifies the account. Credential timestamps and
+    // transient sign-in state change during ordinary renewal.
+    const key = digest([a.provider, a.id, a.name, Array.isArray(a.identity) ? a.identity[0] : a.identity]);
     live.add(key);
-    if (a.status !== "ok" || a.awaitingConfirmation || a.dispatchBlock || !Number.isFinite(a.updatedAt) ||
+    if (a.status !== "ok" || a.awaitingConfirmation || !Number.isFinite(a.updatedAt) ||
         a.updatedAt > now || now - a.updatedAt > POLICY.maxAge) continue;
     const baseline = state.samples[key] ??= {};
     let filled = false;
     for (const w of [...(a.primaryWindows ?? []), ...(a.extraWindows ?? [])]) {
       const { label, remainingPercent: value, resetAt } = w;
+      if (a.dispatchBlock && value !== 0) continue;
       if (!windows.has(label) || !Number.isFinite(value) || value < 0 || value > 100 ||
           (resetAt != null && resetAt <= now)) continue;
       const prev = baseline[label];
@@ -69,7 +88,7 @@ function observe(state, accounts, settings, now, enqueue) {
     if (filled) enqueue(key, safeAlias(pref?.alias), digest([key, a.updatedAt]));
   }
   for (const key of Object.keys(state.samples)) {
-    if (!live.has(key)) {
+    if (!live.has(key) && !Object.values(state.samples[key]).some(w => now - w.readAt < 31 * POLICY.day)) {
       delete state.samples[key];
       changed = true;
     }
@@ -81,17 +100,20 @@ export function createFullNotices({ path, phone, desktop, enabled, quiet, log, n
   schedule = setTimeout, cancel = clearTimeout, write = persist }) {
   const state = load(path, log);
   const busy = new Set();
-  let timer, writing = Promise.resolve(true), diskError = false;
+  let timer, writing = Promise.resolve(true), diskError = false, rewriteAt = Infinity;
   function save() {
     const json = JSON.stringify(state);
     writing = writing.then(async () => {
       try {
         await write(path, json);
         diskError = false;
+        rewriteAt = Infinity;
         return true;
       } catch {
         log("full notification write failed");
         diskError = true;
+        rewriteAt = now() + 2000;
+        arm();
         return false;
       }
     });
@@ -99,17 +121,22 @@ export function createFullNotices({ path, phone, desktop, enabled, quiet, log, n
   }
   function enqueue(account, alias, nonce) {
     for (const channel of ["desktop", "phone"]) {
-      if (channel === "desktop" ? !desktop : !phone) continue;
+      if (channel === "desktop" ? !desktop : !phone || phone.invalid) continue;
       state.jobs.push({ account, alias, nonce, channel, target: channel === "phone" ? phone.target : undefined,
         tries: 0, due: now() });
     }
   }
-  const due = j => j.channel === "phone" ? Math.max(j.due, state.rateUntil ?? 0) : j.due;
+  const due = j => {
+    if (j.hold) return (j.uncertain ?? j.due) + 86400000;
+    if (j.channel !== "phone") return j.due;
+    if (phone?.invalid) return Infinity;
+    return Math.min(Math.max(j.due, state.rateUntil ?? 0), (j.uncertain ?? Infinity) + 120000);
+  };
   function arm() {
     cancel(timer);
-    const pending = state.jobs.filter(j => !busy.has(j.channel) && !j.hold);
-    if (!pending.length) return;
-    const delay = Math.max(0, Math.min(...pending.map(due)) - now());
+    const pending = state.jobs.filter(j => !busy.has(j.channel));
+    const delay = Math.max(0, Math.min(rewriteAt, ...pending.map(due)) - now());
+    if (!Number.isFinite(delay)) return;
     timer = schedule(tick, Math.min(300000, delay));
     timer.unref();
   }
@@ -123,11 +150,6 @@ export function createFullNotices({ path, phone, desktop, enabled, quiet, log, n
     try {
       // Only an ambiguous POST is subject to Discord's short nonce window. Explicit
       // rejections and failed connections remain retryable across long outages.
-      if (channel === "phone" && previous != null && now() - previous >= 120000) {
-        job.hold = true;
-        log("full phone receipt unknown");
-        return;
-      }
       if (channel === "phone") job.uncertain ??= now();
       if (!await save() || !enabled() || quiet() || !state.jobs.includes(job)) {
         job.uncertain = previous;
@@ -136,7 +158,7 @@ export function createFullNotices({ path, phone, desktop, enabled, quiet, log, n
       }
       if (channel === "desktop") {
         await desktop("額度重設", safeAlias(job.alias) ? job.alias + " 補滿" : "有帳號補滿",
-          { tag: job.nonce.slice(0,16), silent: job.tries > 0 });
+          { tag: job.nonce.slice(0,16), silent: job.tries > 0 || job.replayed });
       } else {
         const result = await phone.send(job.alias, job.nonce);
         if (!result.accepted) {
@@ -152,7 +174,7 @@ export function createFullNotices({ path, phone, desktop, enabled, quiet, log, n
         remove(job);
         log("full desktop unavailable");
       } else {
-        if (["ENOTFOUND","EAI_AGAIN","ECONNREFUSED","ENETUNREACH","EHOSTUNREACH","UND_ERR_CONNECT_TIMEOUT"].includes(err?.cause?.code))
+        if (connectionFailed(err))
           job.uncertain = previous;
         retry(job, "transport");
       }
@@ -172,9 +194,13 @@ export function createFullNotices({ path, phone, desktop, enabled, quiet, log, n
   function tick() {
     let changed = false;
     for (const job of state.jobs) {
-      if (busy.has(job.channel) || job.hold || due(job) > now()) continue;
-      if (!enabled() || (job.channel === "phone" ? !phone || job.target !== phone.target : !desktop)) {
+      if (busy.has(job.channel) || due(job) > now()) continue;
+      if (job.hold || !enabled() || (job.channel === "phone" ? !phone || job.target !== phone.target : !desktop)) {
         remove(job);
+        changed = true;
+      } else if (job.uncertain != null && now() - job.uncertain >= 120000) {
+        job.hold = true;
+        log("full phone receipt unknown");
         changed = true;
       } else if (quiet()) {
         job.due = now() + 60000;
@@ -182,9 +208,13 @@ export function createFullNotices({ path, phone, desktop, enabled, quiet, log, n
         void deliver(job);
       }
     }
-    if (changed) save();
+    if (changed || rewriteAt <= now()) {
+      rewriteAt = Infinity;
+      save();
+    }
     arm();
   }
+  for (const job of state.jobs) if (job.channel === "desktop") job.replayed = true;
   arm();
   return {
     update(accounts, settings, time) {
@@ -198,8 +228,11 @@ export function createFullNotices({ path, phone, desktop, enabled, quiet, log, n
     },
     status() {
       if (diskError) return "通知紀錄寫入失敗，寫入成功後才會傳送";
-      if (state.jobs.some(j => j.hold)) return "手機通知回執待確認，請核對 Discord 頻道";
-      return state.jobs.some(j => j.channel === "phone" && j.tries) ? "手機通知尚未送達，將自動重試" : "";
+      if (phone?.invalid) return "手機通知設定不完整，請檢查 Discord 設定";
+      return [
+        state.jobs.some(j => j.channel === "phone" && !j.hold && j.tries) && "手機通知尚未送達，將自動重試",
+        state.jobs.some(j => j.hold) && "手機通知回執待確認，請核對 Discord 頻道",
+      ].filter(Boolean).join("；");
     },
     flush: () => writing,
   };

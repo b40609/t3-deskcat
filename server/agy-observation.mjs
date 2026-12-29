@@ -59,6 +59,7 @@ export function saveOfficialAntigravityObservation(configDir, quota) {
   const windows = [...quota.primaryWindows, ...quota.extraWindows].map((window) => ({
     id: window.id,
     usedPercent: 100 - window.remainingPercent,
+    ...(window.unconfirmedFull ? { unconfirmedFull: true } : {}),
     ...(window.resetAt != null ? { resetsAt: new Date(window.resetAt * 1000).toISOString() } : {}),
   }));
   if (!windows.length) throw new Error("官方未回傳額度");
@@ -108,7 +109,7 @@ function rolloverQuotaWindows(quota, now) {
     (list ?? []).map((w) => {
       if (w.resetAt != null && w.resetAt <= now) {
         changed = true;
-        return { ...w, remainingPercent: 100, resetAt: null };
+        return { ...w, remainingPercent: 100, resetAt: null, unconfirmedFull: true };
       }
       return w;
     });

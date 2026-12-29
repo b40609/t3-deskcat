@@ -157,6 +157,7 @@ export class QuotaCache {
     for (const w of [...(acc.primaryWindows ?? []), ...(acc.extraWindows ?? [])]) {
       if (w.resetAt != null && w.resetAt <= now) {
         w.remainingPercent = 100;
+        w.unconfirmedFull = true;
         w.resetAt = null;
         changed = true;
       }

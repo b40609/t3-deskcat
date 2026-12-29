@@ -99,6 +99,7 @@ function scopedClaudeLimits(body, existing) {
       id: `${spanId}-${slug}`,
       label,
       remainingPercent: Math.max(0, Math.min(100, Math.round(100 - used))),
+      ...(used !== 0 && used <= 0.5 ? { unconfirmedFull: true } : {}),
       resetAt: parseRfc3339(l.resets_at),
     });
   }
@@ -417,7 +418,7 @@ export function parseT3UsageWindows(windows, now = nowSec()) {
     }
     const winTag = isWeekly ? "Wk" : "5h";
     const sample = { id: wid, remainingPercent: remaining, resetAt,
-      ...(remaining === 100 && used !== 0 ? { unconfirmedFull: true } : {}) };
+      ...(remaining === 100 && (used !== 0 || w.unconfirmedFull) ? { unconfirmedFull: true } : {}) };
     if (wid.includes("argon")) {
       if (isWeekly) extras.push({ ...sample, label: "Argon Wk" });
     } else if (wid.startsWith("3p")) {

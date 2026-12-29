@@ -532,10 +532,12 @@ export function parseQuotaGroups(raw, now = null) {
 
       const disabled = bucket.disabled === true;
       let remaining = 0;
+      let precision = {};
       if (!disabled) {
         const frac = Number(bucket.remainingFraction ?? bucket.remaining_fraction);
         if (Number.isFinite(frac)) {
           remaining = Math.max(0, Math.min(100, Math.round(frac * 100)));
+          if (remaining === 100 && frac !== 1) precision = { unconfirmedFull: true };
         }
       }
 
@@ -555,6 +557,7 @@ export function parseQuotaGroups(raw, now = null) {
           id: rawId || `gemini-argon-${spanSlug}`,
           label: `Argon ${winTag}`,
           remainingPercent: remaining,
+          ...precision,
           resetAt,
         });
       } else if (groupName.includes("claude") || groupName.includes("gpt") || bucketId.startsWith("3p")) {
@@ -562,6 +565,7 @@ export function parseQuotaGroups(raw, now = null) {
           id: rawId || `3p-${spanSlug}`,
           label: `3P ${winTag}`,
           remainingPercent: remaining,
+          ...precision,
           resetAt,
         });
       } else if (groupName.includes("gemini") || bucketId.startsWith("gemini")) {
@@ -569,6 +573,7 @@ export function parseQuotaGroups(raw, now = null) {
           id: rawId || `gemini-${spanSlug}`,
           label: winTag,
           remainingPercent: remaining,
+          ...precision,
           resetAt,
         };
         if (isWeekly) {

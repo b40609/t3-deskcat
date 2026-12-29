@@ -7,6 +7,9 @@ import { tmpdir } from "node:os";
 import { createFullNotices } from "./full-notices.mjs";
 import { discordReceiver, testPhone } from "./discord-full.mjs";
 import { parseCodexWindow } from "./providers.mjs";
+import { parseQuotaGroups } from "./antigravity-cli.mjs";
+import { saveOfficialAntigravityObservation, readAntigravityObservation } from "./agy-observation.mjs";
+import { QuotaCache } from "./quota-cache.mjs";
 
 const config = { DESKCAT_PHONE_ENABLED: "1", DESKCAT_DISCORD_CHANNEL: "123456789012345678",
   DESKCAT_DISCORD_TOKEN: "fixture-only", DESKCAT_PHONE_ALIASES: "Kai,Anne,ava" };
@@ -28,10 +31,10 @@ function fixture(reply = success, options = {}) {
     calls.push({ data, now, method:init.method, disk });
     return reply(calls.length);
   });
-  function start() {
+  function start(receiver = phone) {
     timer = null;
     service = createFullNotices({
-      path, phone, desktop: async (_, body) => desktop.push(body),
+      path, phone:receiver, desktop: async (_, body) => desktop.push(body),
       now: () => now, quiet: () => false, enabled: () => true, log: m => logs.push(m),
       schedule(fn, delay) { timer = { fn, at:now + delay, unref() {} }; return timer; },
       cancel() { timer = null; }, ...options,
@@ -53,9 +56,9 @@ function fixture(reply = success, options = {}) {
     }
     now = end;
   }
-  const update = (...rows) => service.update(rows, settings, Math.max(...rows.map(r => r.updatedAt)));
+  const update = (...rows) => service.update(rows, settings, rows.length ? Math.max(...rows.map(r => r.updatedAt)) : 15);
   return { calls, logs, desktop, path, update, advance, status: () => service.status(),
-    reboot(ms = 0) { now += ms; start(); } };
+    reboot(ms = 0, receiver) { now += ms; start(receiver); } };
 }
 
 test("先寫入磁碟再送，每個帳號一則，雙窗同時補滿只送一次，重開不重複", async () => {
@@ -180,4 +183,94 @@ test("預設不讀憑證，手動測試只送固定文字", async () => {
     return success();
   })),/Discord 已接收/);
   assert.deepEqual(calls,["桌寵手機測試通知"]);
+});
+
+for (const scenario of ["用量已達上限", "續期", "暫時消失"]) {
+  test(scenario + "後補滿仍通知", async () => {
+    const f = fixture();
+    const renewal = scenario === "續期";
+    f.update(account("a", 0, 10, {
+      dispatchBlock: scenario === "用量已達上限" ? scenario : null,
+      identity: renewal ? ["same","10:42",false] : undefined,
+    }));
+    if (scenario === "暫時消失") f.update();
+    f.update(account("a",100,20,{identity:renewal ? ["same","20:43",true] : undefined}));
+    await f.advance();
+    assert.equal(f.calls.length,1);
+    assert.equal(f.desktop.length,1);
+  });
+}
+
+test("未連線逾時超過兩分鐘後恢復", async () => {
+  const f = fixture(n => {
+    if (n === 1) throw new DOMException("connect","TimeoutError");
+    return success();
+  });
+  f.update(account("a",10,10));
+  f.update(account("a",100,20));
+  await f.advance();
+  f.reboot(180000);
+  await f.advance();
+  assert.equal(f.calls.length,2);
+});
+
+test("送達後寫入鎖定會補寫，重開不重送", async () => {
+  let count = 0;
+  const f = fixture(success,{write: async (path,json) => {
+    if ([5,6].includes(++count)) throw Object.assign(Error(),{code:"EBUSY"});
+    await writeFile(path,json);
+  }});
+  f.update(account("a",10,10));
+  f.update(account("a",100,20));
+  await f.advance(60000);
+  f.reboot();
+  await f.advance();
+  assert.deepEqual([f.desktop.length,f.calls.length],[1,1]);
+});
+
+test("回執未知一天後清除", async () => {
+  const f = fixture(()=>{ throw Error("lost"); });
+  f.update(account("a",10,10));
+  f.update(account("a",100,20));
+  await f.advance(420000);
+  assert.match(f.status(),/待確認/);
+  f.reboot(86400000);
+  await f.advance();
+  assert.equal(f.status(),"");
+});
+
+test("官方觀測 99.6% 存取後仍未確認補滿", () => {
+  const dir = mkdtempSync(join(tmpdir(),"observation-"));
+  const {primary} = parseQuotaGroups({groups:[{displayName:"Gemini",
+    buckets:[{bucketId:"gemini-5h",window:"5h",remainingFraction:0.996}]}]},1000);
+  saveOfficialAntigravityObservation(dir,{id:"ag:a",status:"ok",updatedAt:1000,primaryWindows:primary,extraWindows:[]});
+  assert.equal(readAntigravityObservation(dir,"ag:a","A",1000).primaryWindows[0].unconfirmedFull,true);
+});
+
+test("過期快取未確認補滿", () => {
+  const cache = new QuotaCache({path:join(mkdtempSync(join(tmpdir(),"cache-")),"q.json")});
+  const row = account("a",30,1200,{provider:"claude",primaryWindows:[{label:"5h",resetAt:1300,remainingPercent:30}],extraWindows:[]});
+  cache.reconcile(row,null,1200);
+  assert.equal(cache.skipped("a",row,1310).primaryWindows[0].unconfirmedFull,true);
+});
+
+test("清除設定值前後空白", async () => {
+  const receiver = discordReceiver({...config,DESKCAT_DISCORD_TOKEN:" demo\n"}, async (_,init)=>{
+    assert.equal(init.headers.Authorization,"Bot demo");
+    return success();
+  });
+  await receiver.test();
+});
+
+test("設定損壞期間保留原頻道工作並警告", async () => {
+  const f = fixture(n=>n===1 ? new Response("",{status:503}) : success());
+  f.update(account("a",10,10));
+  f.update(account("a",100,20));
+  await f.advance();
+  f.reboot(10000,discordReceiver({...config,DESKCAT_DISCORD_CHANNEL:"bad"}));
+  await f.advance();
+  assert.match(f.status(),/設定/);
+  f.reboot();
+  await f.advance();
+  assert.equal(f.calls.length,2);
 });
