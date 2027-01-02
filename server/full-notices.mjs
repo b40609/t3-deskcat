@@ -71,12 +71,12 @@ function observe(state, accounts, settings, now, enqueue) {
     let filled = false;
     for (const w of [...(a.primaryWindows ?? []), ...(a.extraWindows ?? [])]) {
       const { label, remainingPercent: value, resetAt } = w;
-      if (a.dispatchBlock && value !== 0) continue;
+      if (w.unconfirmedFull || (a.dispatchBlock && value !== 0)) continue;
       if (!windows.has(label) || !Number.isFinite(value) || value < 0 || value > 100 ||
           (resetAt != null && resetAt <= now)) continue;
       const prev = baseline[label];
       if (prev?.readAt >= a.updatedAt) continue;
-      const full = value === 100 && !w.unconfirmedFull;
+      const full = value === 100;
       const next = { readAt: a.updatedAt, full, resetAt, notified: prev?.notified };
       if (full && prev?.full === false && (prev.resetAt == null || prev.notified !== prev.resetAt)) {
         filled = true;

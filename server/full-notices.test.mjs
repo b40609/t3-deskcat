@@ -2,10 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createFullNotices } from "./full-notices.mjs";
-import { discordReceiver, testPhone } from "./discord-full.mjs";
+import { digest, discordReceiver, testPhone } from "./discord-full.mjs";
 import { parseCodexWindow } from "./providers.mjs";
 import { parseQuotaGroups } from "./antigravity-cli.mjs";
 import { saveOfficialAntigravityObservation, readAntigravityObservation } from "./agy-observation.mjs";
@@ -245,6 +245,46 @@ test("官方觀測 99.6% 存取後仍未確認補滿", () => {
     buckets:[{bucketId:"gemini-5h",window:"5h",remainingFraction:0.996}]}]},1000);
   saveOfficialAntigravityObservation(dir,{id:"ag:a",status:"ok",updatedAt:1000,primaryWindows:primary,extraWindows:[]});
   assert.equal(readAntigravityObservation(dir,"ag:a","A",1000).primaryWindows[0].unconfirmedFull,true);
+});
+
+test("一直滿額，過期快取推算後再確認 100% 不誤送", async () => {
+  const f = fixture();
+  const cache = new QuotaCache({path:join(dirname(f.path), "q.json")});
+  const full = updatedAt => account("a", 100, updatedAt, {
+    provider:"claude", primaryWindows:[{label:"5h", resetAt:updatedAt + 100, remainingPercent:100}],
+  });
+  f.update(full(1000));
+  const row = full(1200);
+  cache.reconcile(row, null, 1200);
+  f.update(cache.skipped("a", row, 1310));
+  await f.advance();
+  assert.equal(f.calls.length, 0);
+  f.reboot();
+  f.update(full(1400));
+  await f.advance();
+  assert.deepEqual([f.calls.length, f.desktop.length], [0, 0]);
+});
+
+test("舊檔未滿紀錄遇到推算滿額仍保留，確認後只送一次", async () => {
+  const f = fixture();
+  const row = account("a", 100, 30);
+  const key = digest([row.provider, row.id, row.name, undefined]);
+  const saved = { samples:{[key]:{"5h":{readAt:10, full:false, resetAt:15}}}, jobs:[] };
+  await writeFile(f.path, JSON.stringify(saved));
+  f.reboot();
+  f.update(account("a", 100, 20, {
+    primaryWindows:[{label:"5h", remainingPercent:100, resetAt:null, unconfirmedFull:true}],
+  }));
+  await f.advance();
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(JSON.parse(readFileSync(f.path, "utf8")), saved);
+  f.update(row);
+  await f.advance();
+  assert.equal(f.calls.length, 1);
+  f.reboot();
+  f.update(account("a", 100, 40));
+  await f.advance();
+  assert.deepEqual([f.calls.length, f.desktop.length], [1, 1]);
 });
 
 test("過期快取未確認補滿", () => {
