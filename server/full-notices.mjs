@@ -3,7 +3,7 @@ import { open, rename, unlink } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { uniqueTmpPath, DEFAULT_RETRY_DELAYS_MS, isTransientFsError } from "./atomic-write.mjs";
 import { POLICY } from "./quota-smart.mjs";
-import { digest, safeAlias } from "./discord-full.mjs";
+import { digest, safeAlias, sanitizeNoticeText } from "./discord-full.mjs";
 
 const windows = new Set(["5h", "Wk", "Mo", "3P 5h", "3P Wk", "Argon 5h", "Argon Wk", "Wk Sonnet", "Wk Opus"]);
 const delays = [2000, 5000, 15000, 30000, 60000, 300000];
@@ -40,12 +40,20 @@ async function persist(path, json) {
   }
 }
 
+function validJob(j) {
+  if (!/^[a-f0-9]{24}$/.test(j?.nonce) || !["phone", "desktop"].includes(j.channel) ||
+      !Number.isFinite(j.due) || !Number.isInteger(j.tries)) return false;
+  if (j.kind === "notice") {
+    return typeof j.title === "string" && typeof j.body === "string" && typeof j.phoneText === "string";
+  }
+  return j.kind === undefined || j.kind === "full";
+}
+
 function load(path, log) {
   try {
     const saved = JSON.parse(readFileSync(path, "utf8"));
     if (saved.samples && typeof saved.samples === "object" && !Array.isArray(saved.samples) &&
-        Array.isArray(saved.jobs) && saved.jobs.every(j => /^[a-f0-9]{24}$/.test(j?.nonce) &&
-          ["phone", "desktop"].includes(j.channel) && Number.isFinite(j.due) && Number.isInteger(j.tries))) return saved;
+        Array.isArray(saved.jobs) && saved.jobs.every(validJob)) return saved;
     log("full notification state invalid");
   } catch (err) {
     if (err.code !== "ENOENT") log("full notification state unreadable");
@@ -96,11 +104,13 @@ function observe(state, accounts, settings, now, enqueue) {
   return changed;
 }
 
-export function createFullNotices({ path, phone, desktop, enabled, quiet, log, now = Date.now,
+export function createFullNotices({ path, phone, desktop, enabled, alertEnabled = enabled, quiet, log, now = Date.now,
   schedule = setTimeout, cancel = clearTimeout, write = persist }) {
   const state = load(path, log);
   const busy = new Set();
   let timer, writing = Promise.resolve(true), diskError = false, rewriteAt = Infinity;
+  const jobEnabled = j => (j.kind === "notice" ? alertEnabled() : enabled());
+  const jobPrefix = j => (j.kind === "notice" ? "notice" : "full");
   function save() {
     const json = JSON.stringify(state);
     writing = writing.then(async () => {
@@ -126,6 +136,36 @@ export function createFullNotices({ path, phone, desktop, enabled, quiet, log, n
         tries: 0, due: now() });
     }
   }
+  function enqueueNotice({ title, body, phoneText, nonce } = {}) {
+    if (!alertEnabled()) return false;
+    const safeTitle = sanitizeNoticeText(title ?? "", { maxLen: 80, multiline: false }) || "AI 對話停住";
+    const safeBody = sanitizeNoticeText(body ?? "", { maxLen: 240, multiline: true }) || safeTitle;
+    const safePhone = sanitizeNoticeText(phoneText ?? `${safeTitle}\n${safeBody}`, { maxLen: 300, multiline: true }) || safeTitle;
+    const id = typeof nonce === "string" && /^[a-f0-9]{24}$/.test(nonce)
+      ? nonce
+      : digest(["notice", safeTitle, safeBody, safePhone, now()]);
+    let added = false;
+    for (const channel of ["desktop", "phone"]) {
+      if (channel === "desktop" ? !desktop : !phone || phone.invalid) continue;
+      if (state.jobs.some(j => j.channel === channel && j.nonce === id)) continue;
+      state.jobs.push({
+        kind: "notice",
+        title: safeTitle,
+        body: safeBody,
+        phoneText: safePhone,
+        nonce: id,
+        channel,
+        target: channel === "phone" ? phone.target : undefined,
+        tries: 0,
+        due: now(),
+      });
+      added = true;
+    }
+    if (!added && !diskError) return false;
+    save();
+    arm();
+    return added;
+  }
   const due = j => {
     if (j.hold) return (j.uncertain ?? j.due) + 86400000;
     if (j.channel !== "phone") return j.due;
@@ -145,22 +185,26 @@ export function createFullNotices({ path, phone, desktop, enabled, quiet, log, n
   }
   async function deliver(job) {
     const { channel } = job;
+    const prefix = jobPrefix(job);
     busy.add(channel);
     const previous = job.uncertain;
     try {
       // Only an ambiguous POST is subject to Discord's short nonce window. Explicit
       // rejections and failed connections remain retryable across long outages.
       if (channel === "phone") job.uncertain ??= now();
-      if (!await save() || !enabled() || quiet() || !state.jobs.includes(job)) {
+      if (!await save() || !jobEnabled(job) || quiet() || !state.jobs.includes(job)) {
         job.uncertain = previous;
         job.due = now() + 2000;
         return;
       }
       if (channel === "desktop") {
-        await desktop("額度重設", safeAlias(job.alias) ? job.alias + " 補滿" : "有帳號補滿",
-          { tag: job.nonce.slice(0,16), silent: job.tries > 0 || job.replayed });
+        const title = job.kind === "notice" ? job.title : "額度重設";
+        const body = job.kind === "notice" ? job.body : (safeAlias(job.alias) ? job.alias + " 補滿" : "有帳號補滿");
+        await desktop(title, body, { tag: job.nonce.slice(0, 16), silent: job.tries > 0 || job.replayed });
       } else {
-        const result = await phone.send(job.alias, job.nonce);
+        const result = job.kind === "notice"
+          ? await phone.sendNotice(job.phoneText, job.nonce)
+          : await phone.send(job.alias, job.nonce);
         if (!result.accepted) {
           job.uncertain = previous;
           retry(job, result.status, result.wait);
@@ -168,11 +212,11 @@ export function createFullNotices({ path, phone, desktop, enabled, quiet, log, n
         }
       }
       remove(job);
-      log("full " + channel + " accepted");
+      log(prefix + " " + channel + " accepted");
     } catch (err) {
       if (channel === "desktop" && (err?.toastStatus === "disabled" || err?.toastStatus === "missing" || job.tries >= 3)) {
         remove(job);
-        log("full desktop unavailable");
+        log(prefix + " desktop unavailable");
       } else {
         if (connectionFailed(err))
           job.uncertain = previous;
@@ -189,18 +233,18 @@ export function createFullNotices({ path, phone, desktop, enabled, quiet, log, n
     job.due = now() + Math.max(delay, wait);
     job.tries++;
     if (status === 429) state.rateUntil = job.due;
-    log(`full ${job.channel} ${status} retry ${job.tries}`);
+    log(`${jobPrefix(job)} ${job.channel} ${status} retry ${job.tries}`);
   }
   function tick() {
     let changed = false;
     for (const job of state.jobs) {
       if (busy.has(job.channel) || due(job) > now()) continue;
-      if (job.hold || !enabled() || (job.channel === "phone" ? !phone || job.target !== phone.target : !desktop)) {
+      if (job.hold || !jobEnabled(job) || (job.channel === "phone" ? !phone || job.target !== phone.target : !desktop)) {
         remove(job);
         changed = true;
       } else if (job.uncertain != null && now() - job.uncertain >= 120000) {
         job.hold = true;
-        log("full phone receipt unknown");
+        log(`${jobPrefix(job)} phone receipt unknown`);
         changed = true;
       } else if (quiet()) {
         job.due = now() + 60000;
@@ -219,13 +263,15 @@ export function createFullNotices({ path, phone, desktop, enabled, quiet, log, n
   return {
     update(accounts, settings, time) {
       if (!enabled()) {
-        if (!state.jobs.length && !Object.keys(state.samples).length) return;
-        state.jobs = [];
+        const hadFull = state.jobs.some(j => j.kind !== "notice");
+        if (!hadFull && !Object.keys(state.samples).length) return;
+        state.jobs = state.jobs.filter(j => j.kind === "notice");
         state.samples = {};
       } else if (!observe(state, accounts, settings, time, enqueue) && !diskError) return;
       save();
       arm();
     },
+    notify: enqueueNotice,
     status() {
       if (diskError) return "通知紀錄寫入失敗，寫入成功後才會傳送";
       if (phone?.invalid) return "手機通知設定不完整，請檢查 Discord 設定";
