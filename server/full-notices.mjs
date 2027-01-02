@@ -3,7 +3,7 @@ import { open, rename, unlink } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { uniqueTmpPath, DEFAULT_RETRY_DELAYS_MS, isTransientFsError } from "./atomic-write.mjs";
 import { POLICY } from "./quota-smart.mjs";
-import { digest, safeAlias, sanitizeNoticeText } from "./discord-full.mjs";
+import { digest, safeAlias } from "./discord-full.mjs";
 
 const windows = new Set(["5h", "Wk", "Mo", "3P 5h", "3P Wk", "Argon 5h", "Argon Wk", "Wk Sonnet", "Wk Opus"]);
 const delays = [2000, 5000, 15000, 30000, 60000, 300000];
@@ -53,7 +53,12 @@ function load(path, log) {
   try {
     const saved = JSON.parse(readFileSync(path, "utf8"));
     if (saved.samples && typeof saved.samples === "object" && !Array.isArray(saved.samples) &&
-        Array.isArray(saved.jobs) && saved.jobs.every(validJob)) return saved;
+        Array.isArray(saved.jobs) && saved.jobs.every(validJob)) {
+      // Older draft jobs contain arbitrary conversation text. Never replay them.
+      saved.jobs = saved.jobs.filter(j => j.kind !== "notice" || j.fixed === true);
+      delete saved.noticeReceipts;
+      return saved;
+    }
     log("full notification state invalid");
   } catch (err) {
     if (err.code !== "ENOENT") log("full notification state unreadable");
@@ -136,39 +141,22 @@ export function createFullNotices({ path, phone, desktop, enabled, alertEnabled 
         tries: 0, due: now() });
     }
   }
-  async function enqueueNotice({ title, body, phoneText, nonce } = {}) {
+  // Only deliver() records success. Pending jobs already have their own durable retry loop.
+  const since = state.monitorSince ?? now();
+  async function notify(stalls) {
     if (!alertEnabled()) return false;
-    const safeTitle = sanitizeNoticeText(title ?? "", { maxLen: 80, multiline: false }) || "AI 對話停住";
-    const safeBody = sanitizeNoticeText(body ?? "", { maxLen: 240, multiline: true }) || safeTitle;
-    const safePhone = sanitizeNoticeText(phoneText ?? `${safeTitle}\n${safeBody}`, { maxLen: 300, multiline: true }) || safeTitle;
-    const id = typeof nonce === "string" && /^[a-f0-9]{24}$/.test(nonce)
-      ? nonce
-      : digest(["notice", safeTitle, safeBody, safePhone, now()]);
-    // Keep a receipt even after both jobs drain, in case the monitor crashed before ack.
-    const receipts = state.noticeReceipts ??= {};
-    if (Object.hasOwn(receipts, id)) return diskError ? save() : writing;
-    let added = false;
-    for (const channel of ["desktop", "phone"]) {
-      if (channel === "desktop" ? !desktop : !phone || phone.invalid) continue;
-      if (state.jobs.some(j => j.channel === channel && j.nonce === id)) continue;
-      state.jobs.push({
-        kind: "notice",
-        title: safeTitle,
-        body: safeBody,
-        phoneText: safePhone,
-        nonce: id,
-        channel,
-        target: channel === "phone" ? phone.target : undefined,
-        tries: 0,
-        due: now(),
-      });
-      added = true;
+    let changed = state.monitorSince == null;
+    state.monitorSince = since;
+    for (const { nonce, title, body } of stalls) {
+      for (const channel of ["desktop", "phone"]) {
+        if (channel === "desktop" ? !desktop : !phone || phone.invalid) continue;
+        if (state.sent?.[channel + nonce] || state.jobs.some(j => j.channel === channel && j.nonce === nonce)) continue;
+        state.jobs.push({ kind: "notice", fixed: true, nonce, channel, title, body, phoneText: title + "\n" + body,
+          target: channel === "phone" ? phone.target : undefined, tries: 0, due: now() });
+        changed = true;
+      }
     }
-    if (!added && !state.jobs.some(j => j.nonce === id)) return false;
-    for (const [key, time] of Object.entries(receipts)) {
-      if (time < now() - 31 * POLICY.day) delete receipts[key];
-    }
-    receipts[id] = now();
+    if (!changed && !diskError) return writing;
     const committed = await save();
     arm();
     return committed;
@@ -218,6 +206,7 @@ export function createFullNotices({ path, phone, desktop, enabled, alertEnabled 
           return;
         }
       }
+      if (job.kind === "notice") (state.sent ??= {})[channel + job.nonce] = true;
       remove(job);
       log(prefix + " " + channel + " accepted");
     } catch (err) {
@@ -278,7 +267,7 @@ export function createFullNotices({ path, phone, desktop, enabled, alertEnabled 
       save();
       arm();
     },
-    notify: enqueueNotice,
+    notify, since,
     status() {
       if (diskError) return "通知紀錄寫入失敗，寫入成功後才會傳送";
       if (phone?.invalid) return "手機通知設定不完整，請檢查 Discord 設定";

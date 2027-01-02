@@ -4,41 +4,6 @@ import { channel as diagnostics } from "node:diagnostics_channel";
 export const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 24);
 export const safeAlias = value => typeof value === "string" && /^[\p{L}\p{N} -]{1,20}$/u.test(value.trim()) ? value.trim() : "";
 
-const SECRET_PATTERNS = [
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi,
-  /(?:\b(?:[\w-]*?(?:token|secret|password|passwd|pwd|key)|api key|private key|authorization)|密碼|金鑰|權杖)["']?\s*[:=：]\s*(?:(?:Bearer|Basic|Bot)\s+)?(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;，；]+)/gi,
-  /\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|AIza)[\w-]+/gi,
-  /\b[A-Za-z0-9_-]{18,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{18,}\b/g,
-  /\b(?:Bearer|Bot|Basic|token|password|passwd|api[_-]?key)\s+[A-Za-z0-9._~+/=-]+/gi,
-  /\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{32,}\b/g,
-];
-
-const PATH_AND_URL_PATTERNS = [
-  /\b(?:https?|wss?|file|t3|t3-thread):\/\/[^\n"<>|｜]+/gi,
-  // Unquoted paths may contain spaces. Drop through the next field delimiter.
-  /(?:[A-Za-z]:[\\/]|\\\\|[.~]{1,2}[\\/]|\/(?=\S)|[\w.-]+\\)[^\n"<>|｜，；」』]*/g,
-  /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
-];
-
-/**
- * Strips secrets, tokens, URLs, emails, and filesystem paths before text leaves the machine
- * (or reaches a Windows toast). Preserves line breaks when `multiline` is true.
- */
-export function sanitizeNoticeText(raw, { maxLen = 300, multiline = true } = {}) {
-  if (typeof raw !== "string") return "";
-  let text = raw.toWellFormed().replace(/\r\n?/g, "\n");
-  text = text.replace(multiline ? /[\u0000-\u0009\u000b-\u001f\u007f]/g : /[\u0000-\u001f\u007f]/g, " ");
-  for (const re of SECRET_PATTERNS) text = text.replace(re, "");
-  for (const re of PATH_AND_URL_PATTERNS) text = text.replace(re, "");
-  const lines = text
-    .split("\n")
-    .map(line => line.replace(/[ \t]{2,}/g, " ").trim())
-    .filter(Boolean);
-  const joined = multiline ? lines.join("\n") : lines.join(" ");
-  const chars = Array.from(joined);
-  return (chars.length > maxLen ? chars.slice(0, Math.max(0, maxLen - 1)).join("").trimEnd() + "…" : joined).trim();
-}
-
 export function discordReceiver(env, request = fetch, { apiBase = "https://discord.com" } = {}) {
   if (env.DESKCAT_PHONE_ENABLED !== "1") return null;
   const channel = env.DESKCAT_DISCORD_CHANNEL?.trim();
@@ -87,10 +52,7 @@ export function discordReceiver(env, request = fetch, { apiBase = "https://disco
       const name = safeAlias(alias);
       return post(name && aliases.has(name) ? name + " 補滿" : "有帳號補滿", nonce);
     },
-    sendNotice(content, nonce) {
-      const safe = sanitizeNoticeText(content, { maxLen: 300, multiline: true }) || "AI 對話停住通知";
-      return post(safe, nonce);
-    },
+    sendNotice: post,
     test: () => post("桌寵手機測試通知", randomBytes(12).toString("hex")),
   };
 }

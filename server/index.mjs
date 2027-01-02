@@ -2144,10 +2144,7 @@ function resolveStallAccountLabel(instanceId) {
   if (!instanceId) return "";
   const found = (state.discovered.length ? state.discovered : state.allDiscovered)
     .find((a) => a.t3InstanceId === instanceId);
-  if (!found) return instanceId;
-  const alias = state.settings?.accountPrefs?.[found.id]?.alias;
-  if (typeof alias === "string" && alias.trim()) return alias.trim();
-  return found.name || instanceId;
+  return found ? state.settings?.accountPrefs?.[found.id]?.alias || "" : "";
 }
 
 function isStallAccountExhausted(instanceId) {
@@ -2155,16 +2152,18 @@ function isStallAccountExhausted(instanceId) {
   const found = state.discovered.find((a) => a.t3InstanceId === instanceId);
   if (!found) return false;
   const snapAcc = state.snapshot.accounts.find((a) => a.id === found.id);
-  return Boolean(snapAcc && snapAcc.status === "ok" && Number(snapAcc.effectiveRemaining) <= 0);
+  return snapAcc?.status === "ok" && snapAcc.effectiveRemaining === 0 &&
+    Math.abs(nowSec() - snapAcc.updatedAt) <= Math.max(300, 2 * (state.settings.refreshIntervalSecs ?? 60));
 }
 
 const stallMonitor = createStallMonitor({
   configDir: CONFIG_DIR,
+  since: fullNotices.since,
   log: logLine,
   getAccountLabel: resolveStallAccountLabel,
   isAccountExhausted: isStallAccountExhausted,
   enabled: () => state.settings.notifyEnabled !== false,
-  onStall: (notice) => fullNotices.notify(notice),
+  onStalls: fullNotices.notify,
 });
 
 async function main() {
