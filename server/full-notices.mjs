@@ -136,7 +136,7 @@ export function createFullNotices({ path, phone, desktop, enabled, alertEnabled 
         tries: 0, due: now() });
     }
   }
-  function enqueueNotice({ title, body, phoneText, nonce } = {}) {
+  async function enqueueNotice({ title, body, phoneText, nonce } = {}) {
     if (!alertEnabled()) return false;
     const safeTitle = sanitizeNoticeText(title ?? "", { maxLen: 80, multiline: false }) || "AI 對話停住";
     const safeBody = sanitizeNoticeText(body ?? "", { maxLen: 240, multiline: true }) || safeTitle;
@@ -144,6 +144,9 @@ export function createFullNotices({ path, phone, desktop, enabled, alertEnabled 
     const id = typeof nonce === "string" && /^[a-f0-9]{24}$/.test(nonce)
       ? nonce
       : digest(["notice", safeTitle, safeBody, safePhone, now()]);
+    // Keep a receipt even after both jobs drain, in case the monitor crashed before ack.
+    const receipts = state.noticeReceipts ??= {};
+    if (Object.hasOwn(receipts, id)) return diskError ? save() : writing;
     let added = false;
     for (const channel of ["desktop", "phone"]) {
       if (channel === "desktop" ? !desktop : !phone || phone.invalid) continue;
@@ -161,10 +164,14 @@ export function createFullNotices({ path, phone, desktop, enabled, alertEnabled 
       });
       added = true;
     }
-    if (!added && !diskError) return false;
-    save();
+    if (!added && !state.jobs.some(j => j.nonce === id)) return false;
+    for (const [key, time] of Object.entries(receipts)) {
+      if (time < now() - 31 * POLICY.day) delete receipts[key];
+    }
+    receipts[id] = now();
+    const committed = await save();
     arm();
-    return added;
+    return committed;
   }
   const due = j => {
     if (j.hold) return (j.uncertain ?? j.due) + 86400000;

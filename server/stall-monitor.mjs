@@ -14,7 +14,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import { writeFileAtomicSync } from "./atomic-write.mjs";
 import { discoverProjects, resolveT3Launcher } from "./auto-relay.mjs";
@@ -115,14 +115,14 @@ function parseTimeMs(raw) {
 
 /**
  * Pure classification of a single T3 thread into a stall descriptor or `null` (not stalled).
- * - Completed / idle / archived / settled / snoozed threads return `null`.
+ * - Normally completed / idle / archived / settled / snoozed threads return `null`.
  * - A parent thread with `blockedOnThreadWait` stays non-stalled while at least one child
- *   thread is actively running and within the silence threshold.
+ *   thread is still running (the child owns any timeout).
  */
 export function classifyThreadStall(thread, {
   nowMs,
   silentThresholdMs = DEFAULT_SILENT_THRESHOLD_MS,
-  errorText = null,
+  errorText = terminalError(thread),
   pendingRequests = null,
   accountExhausted = false,
   hasActiveChild = false,
@@ -153,7 +153,7 @@ export function classifyThreadStall(thread, {
   }
 
   // 2 & 3. Failed (split into quota exhaustion vs general failure).
-  if (FAILED_STATUSES.has(status)) {
+  if (FAILED_STATUSES.has(status) || (status === "completed" && isQuotaStallError(errorText))) {
     const hasExplicitError = typeof errorText === "string" && errorText.trim().length > 0;
     const isQuota = isQuotaStallError(errorText) || (!hasExplicitError && Boolean(accountExhausted));
     const reason = isQuota ? "quota_exhausted" : "failed";
@@ -193,8 +193,9 @@ export function classifyThreadStall(thread, {
   return null;
 }
 
-export function formatStallNotice({ threadTitle, reasonText, durationMs, accountLabel, nonce }) {
-  const safeThread = sanitizeField(threadTitle, { maxLen: 48, fallback: "未命名對話" });
+export function formatStallNotice({ projectName, threadTitle, reasonText, durationMs, accountLabel, nonce }) {
+  const safeThread = [sanitizeField(projectName, { maxLen: 32 }),
+    sanitizeField(threadTitle, { maxLen: 48, fallback: "未命名對話" })].filter(Boolean).join(" · ");
   const safeReason = sanitizeField(reasonText, { maxLen: 32, fallback: "對話停住" });
   const safeDuration = formatStallDuration(durationMs);
   const safeAccount = sanitizeField(accountLabel, { maxLen: 28, fallback: "未指定帳號" });
@@ -255,6 +256,18 @@ function discoverMonitorProjects(configDir, home) {
   return list;
 }
 
+// Never persist or forward message content. A successful answer discussing quota isn't an error.
+function terminalError(data) {
+  const error = data?.error || data?.thread?.error;
+  if (isQuotaStallError(error)) return error;
+  const last = data?.messages?.at?.(-1) ?? data?.lastMessage ?? data?.thread?.lastMessage ??
+    data?.lastMessageText ?? data?.lastAssistantMessage ?? data?.latestMessage;
+  if (last?.role === "user") return typeof error === "string" ? error : null;
+  const text = typeof last === "string" ? last : last?.text ?? last?.content;
+  return typeof text === "string" && /^\s*(?:error[:：]\s*)?(?:individual|baseline model) quota reached\b/i.test(text)
+    ? "Individual quota reached" : (typeof error === "string" ? error : null);
+}
+
 export function createStallMonitor({
   configDir,
   home = homedir(),
@@ -263,7 +276,8 @@ export function createStallMonitor({
   pollIntervalMs = DEFAULT_POLL_MS,
   getAccountLabel = () => "",
   isAccountExhausted = () => false,
-  onStall = () => {},
+  enabled = () => true,
+  onStall = () => false,
   log = () => {},
   t3Runner = null,
   nowFn = () => Date.now(),
@@ -275,10 +289,9 @@ export function createStallMonitor({
   const launcher = t3Runner ? null : resolveT3Launcher(home);
   const runT3 = t3Runner || ((args) => runT3Json(args, { launcher }));
 
-  // Every fresh DeskCat process absorbs pre-existing stalled threads on each project's first
-  // successful scan so restarting DeskCat never floods Kai with old stalls.
+  const startedAt = nowFn();
   const seededProjects = new Set();
-  const detailCache = new Map();
+  let live = new Map();
   let timer = null;
   let startupTimer = null;
   let scanning = false;
@@ -286,9 +299,9 @@ export function createStallMonitor({
   function loadState() {
     const raw = readJsonSafe(statePath, null);
     if (!raw || typeof raw !== "object" || Array.isArray(raw) || !raw.threads || typeof raw.threads !== "object") {
-      return { version: 1, threads: {} };
+      return { version: 2, threads: {}, pending: {} };
     }
-    return { version: 1, threads: { ...raw.threads } };
+    return { version: 2, threads: { ...raw.threads }, pending: raw.pending ?? {} };
   }
 
   function saveState(st, nowMs) {
@@ -309,23 +322,55 @@ export function createStallMonitor({
     return true;
   }
 
-  async function fetchThreadDetail(thread) {
-    const cacheKey = `${thread.threadId}::${thread.status}::${thread.latestRunId || ""}::${thread.updatedAt || ""}`;
-    if (detailCache.has(cacheKey)) return detailCache.get(cacheKey);
+  async function fetchThreadDetail(thread, waiting) {
     try {
-      // `--messages 0` ensures conversation contents are never loaded or inspected.
-      const detail = await runT3(["thread", "show", "--messages", "0", "--json", thread.threadId]);
-      const info = {
-        error: typeof detail?.error === "string" ? detail.error : (typeof detail?.thread?.error === "string" ? detail.thread.error : null),
-        pendingRequests: Array.isArray(detail?.pendingRequests) ? detail.pendingRequests : null,
-      };
-      if (detailCache.size > 500) detailCache.clear();
-      detailCache.set(cacheKey, info);
-      return info;
-    } catch (err) {
-      log(`stall-monitor show error (${digest(thread.threadId)}): ${err?.message || err}`);
-      return { error: null, pendingRequests: null };
+      const detail = await runT3(["thread", "show", "--messages", waiting ? "0" : "1", "--json", thread.threadId]);
+      if (!detail) return null;
+      return { error: terminalError(detail), requests: detail.pendingRequests ?? detail.thread?.pendingRequests };
+    } catch {
+      log("stall-monitor show unavailable");
+      return null;
     }
+  }
+
+  // Merge only into the panel response. Quota scheduling still consumes the original snapshot.
+  function decorate(view) {
+    const rows = new Map(live);
+    const attention = [], running = [];
+    for (const item of [...view.attention, ...view.running]) {
+      const current = rows.get(item.thread_id);
+      if (!current) {
+        if (!live.has(item.thread_id) || item.kind === "harvestable") {
+          (item.kind === "running" ? running : attention).push(item);
+        }
+        continue;
+      }
+      rows.delete(item.thread_id);
+      const merged = { ...item, ...current, project_name: item.project_name || current.project_name,
+        open_url: item.open_url || current.open_url, is_mainline: item.is_mainline || current.is_mainline };
+      (current.kind === "running" ? running : attention).push(merged);
+    }
+    for (const row of rows.values()) {
+      if (row) (row.kind === "running" ? running : attention).push(row);
+    }
+    return { ...view, present: view.present || !!(attention.length || running.length), attention, running };
+  }
+
+  async function drain(st, nowMs, notified, keys = Object.keys(st.pending)) {
+    for (const nonce of keys) {
+      const job = st.pending[nonce];
+      try {
+        if (await onStall(job) !== true) continue;
+      } catch {
+        log("stall-monitor notify dispatch failed");
+        continue;
+      }
+      const rec = st.threads[job.threadHash];
+      if (rec?.nonce === nonce) rec.notifiedAt = nowMs;
+      delete st.pending[nonce];
+      notified.push(job);
+    }
+    if (keys.length && notified.length) saveState(st, nowMs);
   }
 
   function resolveAccount(thread) {
@@ -341,10 +386,16 @@ export function createStallMonitor({
     if (scanning) return { skipped: true, reason: "already_scanning", notified: [] };
     scanning = true;
     try {
-      const projects = Array.isArray(fixedProjects) ? fixedProjects : discoverMonitorProjects(configDir, home);
-      if (projects.length === 0) return { skipped: true, reason: "no_projects", notified: [] };
-
+      const st = loadState();
+      const notified = [];
       const nowMs = nowFn();
+      await drain(st, nowMs, notified);
+      const projects = Array.isArray(fixedProjects) ? fixedProjects : discoverMonitorProjects(configDir, home);
+      if (projects.length === 0) {
+        live.clear();
+        return { skipped: true, reason: "no_projects", notified };
+      }
+
       const projResults = [];
       for (let i = 0; i < projects.length; i += 4) {
         const batch = projects.slice(i, i + 4);
@@ -365,7 +416,7 @@ export function createStallMonitor({
       const seenIds = new Set();
       for (const { proj, threads, err } of projResults) {
         if (err || !threads) {
-          if (err) log(`stall-monitor list error: ${err.message}`);
+          if (err) log("stall-monitor list unavailable");
           continue;
         }
         const unique = [];
@@ -375,10 +426,10 @@ export function createStallMonitor({
           unique.push(th);
           allThreads.push(th);
         }
-        succeededByProj.push({ projKey: proj.toLowerCase(), threads: unique });
+        succeededByProj.push({ projKey: proj.toLowerCase(), project: basename(proj), threads: unique });
       }
       if (succeededByProj.length === 0) {
-        return { skipped: false, projectsOk: 0, threadsSeen: 0, notified: [] };
+        return { skipped: false, projectsOk: 0, threadsSeen: 0, notified };
       }
 
       // Build child activity map for `blockedOnThreadWait` parents.
@@ -390,11 +441,9 @@ export function createStallMonitor({
         childrenByParent.get(pid).push(th);
       }
 
-      const st = loadState();
-      let dirty = false;
-      const notified = [];
-
-      for (const { projKey, threads } of succeededByProj) {
+      const next = new Map();
+      const fresh = [];
+      for (const { projKey, project, threads } of succeededByProj) {
         const isBaseline = !seededProjects.has(projKey);
 
         for (const th of threads) {
@@ -412,7 +461,7 @@ export function createStallMonitor({
             if (Number.isFinite(chUpdated) && (!Number.isFinite(latestChildActivityMs) || chUpdated > latestChildActivityMs)) {
               latestChildActivityMs = chUpdated;
             }
-            if (ACTIVE_RUNNING_STATUSES.has(chStatus) && Number.isFinite(chUpdated) && nowMs - chUpdated < silentThresholdMs) {
+            if (ACTIVE_RUNNING_STATUSES.has(chStatus)) {
               hasActiveChild = true;
             }
           }
@@ -421,22 +470,32 @@ export function createStallMonitor({
           const runId = typeof th.latestRunId === "string" && th.latestRunId.trim()
             ? th.latestRunId.trim()
             : (typeof th.activeRunId === "string" && th.activeRunId.trim() ? th.activeRunId.trim() : "");
-          const isSameStallEpisode = Boolean(
-            prev?.stalled && !(runId && prev.runId && runId !== prev.runId),
-          );
-
-          let errorText = typeof th.error === "string" ? th.error : null;
-          let pendingRequests = Array.isArray(th.pendingRequests) ? th.pendingRequests : null;
-
-          const needsDetail = !isBaseline && !isSameStallEpisode && !th.archived && !th.settled && !th.snoozed && (
-            (FAILED_STATUSES.has(status) && !errorText) ||
-            ((status === "waiting" || pendingCount > 0) && !pendingRequests && pendingCount > 0)
-          );
-          if (needsDetail) {
-            const detail = await fetchThreadDetail(th);
-            if (detail.error) errorText = detail.error;
-            if (detail.pendingRequests) pendingRequests = detail.pendingRequests;
+          const account = th.providerInstanceId ? digest(th.providerInstanceId) : "";
+          const changed = (runId && prev?.runId && runId !== prev.runId) ||
+            (account && prev?.account && account !== prev.account);
+          const hidden = !!(th.archived || th.settled || th.snoozed);
+          const unchanged = prev && !prev.hidden && !changed && prev.status === status && prev.updatedAt === th.updatedAt;
+          const waiting = status === "waiting" || pendingCount > 0;
+          const terminal = FAILED_STATUSES.has(status) || status === "completed";
+          const old = (isBaseline || !prev) && !(parseTimeMs(th.updatedAt) > startedAt) && !changed;
+          let errorText = terminalError(th);
+          let pendingRequests = Array.isArray(th.pendingRequests) ? th.pendingRequests : [];
+          const requestId = th.pendingRequestId ?? th.requestId;
+          if (unchanged && prev.reason === "quota_exhausted" && !errorText) errorText = "Individual quota reached";
+          if (!hidden && ((!old && terminal && !errorText && !unchanged) ||
+              (waiting && !pendingRequests?.length && !requestId))) {
+            const detail = await fetchThreadDetail(th, waiting);
+            if (!detail && status === "completed" && !waiting) {
+              if (live.get(th.threadId)?.stall_reason) next.set(th.threadId, live.get(th.threadId));
+              continue;
+            }
+            errorText ||= detail?.error;
+            if (Array.isArray(detail?.requests)) pendingRequests = detail.requests;
           }
+          const ids = pendingRequests.map(r => r?.requestId ?? r?.id).filter(Boolean).sort();
+          const request = waiting && (ids.length || requestId)
+            ? digest(ids.length ? ids : [requestId]) : "";
+          const same = prev?.stalled && !changed && !(request && prev.request && request !== prev.request);
 
           const stall = classifyThreadStall(th, {
             nowMs,
@@ -448,107 +507,41 @@ export function createStallMonitor({
             latestChildActivityMs,
           });
 
-          if (!stall) {
-            if (!prev || prev.stalled || prev.runId !== runId || prev.updatedAt !== (th.updatedAt || "")) {
-              st.threads[key] = {
-                stalled: false,
-                reason: null,
-                episodeId: null,
-                episodeSeq: Number(prev?.episodeSeq || 0),
-                runId,
-                updatedAt: String(th.updatedAt || ""),
-                lastSeenAt: nowMs,
-              };
-              dirty = true;
-            } else {
-              prev.lastSeenAt = nowMs;
-            }
-            continue;
-          }
-
-          // Thread is currently stalled.
-          if (isBaseline) {
-            // Startup baseline: silently record pre-existing stalls without notifying.
-            st.threads[key] = {
-              stalled: true,
-              reason: stall.reason,
-              episodeId: stall.episodeId,
-              episodeSeq: Number(prev?.episodeSeq || 0),
-              runId: stall.runId,
-              updatedAt: String(th.updatedAt || ""),
-              notifiedAt: prev?.notifiedAt || nowMs,
-              lastSeenAt: nowMs,
-            };
-            dirty = true;
-            continue;
-          }
-
-          if (isSameStallEpisode) {
-            prev.lastSeenAt = nowMs;
-            continue;
-          }
-
-          // New stall (or recovered and stalled again): persist before emitting notice.
-          const episodeSeq = Number(prev?.episodeSeq || 0) + 1;
-          const nonce = digest(["stall", th.threadId, stall.episodeId, stall.stalledSinceMs, episodeSeq]);
-          const notice = formatStallNotice({
-            threadTitle: th.title,
-            reasonText: stall.reasonText,
-            durationMs: stall.durationMs,
-            accountLabel: resolveAccount(th),
-            nonce,
-          });
-          st.threads[key] = {
-            stalled: true,
-            reason: stall.reason,
-            episodeId: stall.episodeId,
-            episodeSeq,
-            runId: stall.runId,
-            updatedAt: String(th.updatedAt || ""),
-            notifiedAt: nowMs,
-            lastSeenAt: nowMs,
+          const since = stall && same && prev.since ? prev.since : stall?.stalledSinceMs;
+          const projectName = th.projectName || project;
+          const row = stall || (!hidden && ACTIVE_RUNNING_STATUSES.has(status)) ? {
+            thread_id: th.threadId, project_id: th.projectId || "", project_name: projectName,
+            title: th.title || "", is_mainline: !!th.isMainline, open_url: th.link || th.openUrl || null,
+            kind: stall ? "needs_me" : "running", status_tag: "", reason: stall?.reasonText || "",
+            stall_reason: stall?.reason, updated_at: since ? new Date(since).toISOString() : th.updatedAt,
+            provider_instance_id: resolveAccount(th), model: th.model || "",
+          } : null;
+          next.set(th.threadId, row);
+          const rec = st.threads[key] = {
+            stalled: !!stall, reason: stall?.reason, since, status, hidden, runId: runId || prev?.runId,
+            account: account || prev?.account, request: request || (same ? prev.request : ""),
+            updatedAt: th.updatedAt, lastSeenAt: nowMs, episodeSeq: prev?.episodeSeq || 0,
+            nonce: same ? prev.nonce : undefined, notifiedAt: same ? prev.notifiedAt : undefined,
           };
-          dirty = true;
-          if (!saveState(st, nowMs)) continue;
-          dirty = false;
-          try {
-            await onStall({
-              ...notice,
-              reason: stall.reason,
-              durationMs: stall.durationMs,
-              threadHash: key,
-            });
-            notified.push({
-              reason: stall.reason,
-              durationMs: stall.durationMs,
-              nonce,
-              title: notice.title,
-              body: notice.body,
-              phoneText: notice.phoneText,
-            });
-          } catch (err) {
-            log(`stall-monitor notify dispatch error: ${err?.message || err}`);
-          }
-        }
-
-        seededProjects.add(projKey);
-      }
-
-      // Threads that disappeared from every succeeded project are treated as recovered/gone
-      // only when all configured projects succeeded (avoid resetting state during partial outage).
-      if (succeededByProj.length === projects.length) {
-        const liveKeys = new Set(allThreads.map((th) => digest(th.threadId)));
-        for (const [key, rec] of Object.entries(st.threads)) {
-          if (rec?.stalled && !liveKeys.has(key)) {
-            rec.stalled = false;
-            rec.reason = null;
-            rec.episodeId = null;
-            dirty = true;
-          }
+          if (!stall || same || !enabled()) continue;
+          const eventAt = stall.stalledSinceMs + (stall.reason === "silent_timeout" ? silentThresholdMs : 0);
+          if ((isBaseline || !prev) && eventAt <= startedAt) continue;
+          const nonce = rec.nonce = digest(["stall", key, account, request, stall.episodeId, since, ++rec.episodeSeq]);
+          st.pending[nonce] = {
+            ...formatStallNotice({ projectName, threadTitle: th.title, reasonText: stall.reasonText,
+              durationMs: stall.durationMs, accountLabel: resolveAccount(th), nonce }),
+            reason: stall.reason, durationMs: stall.durationMs, threadHash: key,
+          };
+          fresh.push(nonce);
         }
       }
 
-      if (dirty) saveState(st, nowMs);
+      // Missing threads are not evidence of recovery. Retain their bounded history.
+      live = next;
+      if (saveState(st, nowMs)) {
+        for (const { projKey } of succeededByProj) seededProjects.add(projKey);
+        if (fresh.length) await drain(st, nowMs, notified, fresh);
+      }
       return {
         skipped: false,
         projectsOk: succeededByProj.length,
@@ -585,5 +578,5 @@ export function createStallMonitor({
     }
   }
 
-  return { scanOnce, start, stop };
+  return { scanOnce, start, stop, decorate };
 }

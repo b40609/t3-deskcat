@@ -1475,11 +1475,11 @@ async function handleInvoke(cmd, args, ctx = {}) {
     return decorateSnapshot(base);
   }
   if (cmd === "get_omnikit_warroom") {
-    return await getWarRoom();
+    return stallMonitor.decorate(await getWarRoom());
   }
   if (cmd === "refresh_omnikit_warroom") {
     requireLoopback(); // spawns the local OmniKit collector
-    return await refreshWarRoom();
+    return stallMonitor.decorate(await refreshWarRoom());
   }
   const currentCockpitExclusions = () =>
     buildCockpitExclusions({
@@ -2163,6 +2163,7 @@ const stallMonitor = createStallMonitor({
   log: logLine,
   getAccountLabel: resolveStallAccountLabel,
   isAccountExhausted: isStallAccountExhausted,
+  enabled: () => state.settings.notifyEnabled !== false,
   onStall: (notice) => fullNotices.notify(notice),
 });
 

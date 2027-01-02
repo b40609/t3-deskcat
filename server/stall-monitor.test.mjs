@@ -253,9 +253,9 @@ test("啟動時不噴舊停住；四類新停住各只通知一次，恢復後�
     const t3Runner = async (args) => {
       if (args[0] === "thread" && args[1] === "list") return threads;
       if (args[0] === "thread" && args[1] === "show") {
-        // 驗證一律帶 --messages 0，絕不拉取對話內文
+        // 等待只查 request，終止狀態最多取末則判斷額度。
         assert.equal(args.includes("--messages"), true);
-        assert.equal(args[args.indexOf("--messages") + 1], "0");
+        assert.equal(args[args.indexOf("--messages") + 1], args.at(-1).endsWith("-wait") ? "0" : "1");
         const tid = args.at(-1);
         showCalls.push(tid);
         return {
@@ -281,13 +281,13 @@ test("啟動時不噴舊停住；四類新停住各只通知一次，恢復後�
 
     let monitor = makeMonitor();
 
-    // 第 1 次掃描（啟動基線）：3 個舊停住都不應發通知，也不應呼叫 thread show
+    // 第 1 次掃描（啟動基線）：3 個舊停住都不應發通知，只查等待中的 request ID
     const r0 = await monitor.scanOnce();
     await out.flushAll();
     assert.equal(r0.notified.length, 0);
     assert.equal(out.discordCalls.length, 0);
     assert.equal(out.desktopCalls.length, 0);
-    assert.equal(showCalls.length, 0);
+    assert.deepEqual(showCalls, ["th-old-wait"]);
 
     // 2 分鐘後：4 個進入各自停住狀態，th-ok 正常跑完
     out.setNow(T0 + 2 * 60_000);
@@ -606,8 +606,149 @@ test("父對話等活躍子對話不誤報；子對話沉默超時才通知子�
     out.setNow(T0 + 23 * 60_000);
     await monitor.scanOnce();
     await out.flushAll();
-    assert.ok(out.discordCalls.some((c) => c.payload.content.includes("子代理跑測試")));
+    assert.equal(out.discordCalls.length, 1);
+    assert.ok(out.discordCalls[0].payload.content.includes("子代理跑測試"));
   } finally {
     out.cleanup();
   }
+});
+
+function fixture(t) {
+  const out = makeFakeOutlet();
+  t.after(() => out.cleanup());
+  const f = {
+    threads: [mkThread()], detail: {}, now: T0, sent: [],
+    monitor: (send = async job => { f.sent.push(job); return true; }) => createStallMonitor({
+      configDir: out.dir, projects: ["C:\\dev\\CatOS"], nowFn: () => f.now,
+      onStall: send, t3Runner: async args => {
+        if (!f.threads) throw Error("offline");
+        return args[1] === "list" ? f.threads : f.detail;
+      },
+    }),
+    disk: () => JSON.parse(readFileSync(join(out.dir, "stall-notices.json"), "utf8")),
+  };
+  return f;
+}
+
+for (const status of ["failed", "completed"]) {
+  for (const source of ["list", "show"]) {
+    test(status + " quota in " + source + " final message, never copied", async t => {
+      const f = fixture(t), m = f.monitor();
+      await m.scanOnce();
+      const messages = [{ role: "assistant", text: "Individual quota reached… Resets in 2h26m40s PRIVATE" }];
+      f.threads = [mkThread({ status, ...(source === "list" ? { lastMessage: messages[0] } : {}) })];
+      if (source === "show") f.detail = { messages };
+      await m.scanOnce();
+      await m.scanOnce();
+      assert.deepEqual(f.sent.map(n => n.reason), ["quota_exhausted"]);
+      assert.doesNotMatch(JSON.stringify([f.sent, f.disk()]), /PRIVATE/);
+      const view = m.decorate({ attention: [], running: [{ thread_id: "th-1", open_url: "t3://old" }] });
+      assert.equal(view.attention[0].stall_reason, "quota_exhausted");
+      assert.equal(view.attention[0].open_url, "t3://old");
+      assert.equal(view.running.length, 0);
+      f.threads = [mkThread({ status: "completed", latestRunId: "new" })];
+      f.detail = { messages: [...messages, { role: "assistant", text: "已修正 quota reached 的測試" }] };
+      await m.scanOnce();
+      assert.equal(f.sent.length, 1);
+    });
+  }
+}
+
+test("private channel preserves names, strips spaced paths and credentials before length limits", () => {
+  for (const dirty of ['token=FAKE_ONLY_123', 'password="FAKE VALUE"', 'api_key:FAKE', 'Bearer FAKE',
+    '密碼：FAKE', 'C:\\Team Files\\FAKE.txt', '/home/Team Files/FAKE', '\\\\server\\File Share\\FAKE']) {
+    const n = formatStallNotice({ projectName: "CatOS " + dirty, threadTitle: "結帳 " + dirty,
+      accountLabel: "帳號 " + dirty, reasonText: "執行失敗" });
+    assert.match(n.phoneText, /CatOS · 結帳/);
+    assert.doesNotMatch(JSON.stringify(n), /FAKE|Files|Share|VALUE/);
+  }
+  assert.equal([...sanitizeNoticeText("長".repeat(100), { maxLen: 48 })].length, 48);
+});
+
+test("pending survives rejection, exception and restart even offline", async t => {
+  const f = fixture(t);
+  const m = f.monitor(job => {
+    assert.ok(f.disk().pending[job.nonce]);
+    return false;
+  });
+  await m.scanOnce();
+  f.threads = [mkThread({ status: "failed", error: "boom" })];
+  await m.scanOnce();
+  const [nonce] = Object.keys(f.disk().pending);
+  assert.ok(nonce);
+  assert.equal(Object.values(f.disk().threads)[0].notifiedAt, undefined);
+  f.threads = null;
+  await f.monitor(() => { throw Error("unavailable"); }).scanOnce();
+  await f.monitor().scanOnce();
+  await f.monitor().scanOnce();
+  assert.deepEqual(f.sent.map(n => n.nonce), [nonce]);
+  assert.deepEqual(f.disk().pending, {});
+  assert.equal(Object.values(f.disk().threads)[0].notifiedAt, T0);
+});
+
+test("offline startup separates old stalls from new failures and newly crossed silence threshold", async t => {
+  const f = fixture(t), m = f.monitor();
+  f.threads = null;
+  await m.scanOnce();
+  f.now += 15 * 60000;
+  f.threads = [mkThread({ status: "failed", error: "boom" }),
+    mkThread({ threadId: "fresh", status: "completed", updatedAt: new Date(T0 + 60000).toISOString() }),
+    mkThread({ threadId: "quiet" })];
+  f.detail = { error: "Individual quota reached" };
+  await m.scanOnce();
+  assert.deepEqual(f.sent.map(n => n.reason), ["quota_exhausted", "silent_timeout"]);
+});
+
+test("same run across missing list, provider change and distinct questions", async t => {
+  const f = fixture(t), m = f.monitor();
+  await m.scanOnce();
+  for (const [account, id] of [["a","1"], [], ["a","1"], ["b","1"], ["b","2"], ["b","2"]]) {
+    f.threads = account ? [mkThread({ status: "waiting", providerInstanceId: account })] : [];
+    f.detail = { pendingRequests: [{ requestId: id, type: "question" }] };
+    await m.scanOnce();
+  }
+  assert.deepEqual(f.sent.map(n => n.reason), Array(3).fill("waiting_answer"));
+  assert.equal(new Set(f.sent.map(n => n.nonce)).size, 3);
+});
+
+test("queue acknowledges durable writes only and deduplicates retries", async t => {
+  const f = fixture(t);
+  let fail = true, disk;
+  const queue = createFullNotices({ path: join(tmpdir(), "fake-" + Date.now()), enabled: () => true,
+    quiet: () => false, log() {}, desktop() {}, schedule: () => ({ unref() {} }), cancel() {},
+    write: async (_, json) => { if (fail) throw Error("disk full"); disk = JSON.parse(json); } });
+  const m = f.monitor(queue.notify);
+  await m.scanOnce();
+  f.threads = [mkThread({ status: "failed", error: "boom" })];
+  await m.scanOnce();
+  const [job] = Object.values(f.disk().pending);
+  assert.ok(job);
+  fail = false;
+  await m.scanOnce();
+  assert.deepEqual(f.disk().pending, {});
+  assert.equal(await queue.notify(job), true);
+  assert.equal(disk.jobs.length, 1);
+});
+
+test("a durable queue receipt suppresses replay after both outlets drain", async t => {
+  const out = makeFakeOutlet();
+  t.after(() => out.cleanup());
+  const job = { title: "失敗", body: "CatOS", phoneText: "CatOS", nonce: "b".repeat(24) };
+  assert.equal(await out.notices.notify(job), true);
+  await out.flushAll();
+  assert.equal(JSON.parse(readFileSync(out.noticePath)).jobs.length, 0);
+  const reloaded = createFullNotices({ path: out.noticePath, desktop() {}, enabled: () => true,
+    quiet: () => false, log() {}, now: out.getNow, schedule: () => ({ unref() {} }), cancel() {} });
+  assert.equal(await reloaded.notify(job), true);
+  assert.equal(JSON.parse(readFileSync(out.noticePath)).jobs.length, 0);
+});
+
+test("startup records the old request id even when only show exposes it", async t => {
+  const f = fixture(t), m = f.monitor();
+  f.threads = [mkThread({ status: "waiting", pendingRequestCount: 1 })];
+  for (const requestId of ["old", "next", "next"]) {
+    f.detail = { pendingRequests: [{ requestId, type: "question" }] };
+    await m.scanOnce();
+  }
+  assert.deepEqual(f.sent.map(n => n.reason), ["waiting_answer"]);
 });

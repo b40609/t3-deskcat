@@ -4621,6 +4621,11 @@ html.remote .scroll {
 
 .warroom {
   min-width: 0;
+  container-type: inline-size;
+  padding: 13px 13px 15px;
+  border-radius: 12px;
+  background: var(--card);
+  border: 1px solid var(--stroke);
 }
 
 .wr-header {
@@ -4647,21 +4652,6 @@ html.remote .scroll {
 .wr-toggle > span:first-of-type {
   flex: none;
   white-space: nowrap;
-}
-
-.wr-chev {
-  width: 12px;
-  height: 12px;
-  flex: none;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2.2;
-  transform: rotate(90deg);
-  transition: transform 0.18s var(--ease, ease);
-}
-
-.wr-toggle[aria-expanded="false"] .wr-chev {
-  transform: none;
 }
 
 .wr-summary {
@@ -4846,50 +4836,88 @@ html.remote .scroll {
   color: var(--warn-ink);
 }
 
+.wr-header { padding: 0 2px 10px; }
+.wr-header button, .wr-body button { font-size: 11px; }
+.wr-header .wr-toggle { font-size: 13px; gap: 8px; }
+.wr-summary { color: var(--label-2); font-size: 11.5px; }
+.wr-section {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  color: var(--label-2);
+  margin: 0 2px 8px;
+}
+.wr-stalls, .wr-running ul {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.wr-stall, .wr-run-row {
+  min-width: 0;
+  background: var(--fill);
+  border: 1px solid var(--stroke);
+  border-radius: 10px;
+}
+.wr-stall { padding: 9px 11px 11px; display: grid; gap: 7px; grid-template-columns: minmax(0, 1fr); }
+.wr-state, .wr-run-row { display: flex; align-items: center; gap: 8px; }
+.wr-state { color: var(--bad-ink); font-size: 12px; font-variant-numeric: tabular-nums; }
+.wr-wait .wr-state { color: var(--warn); }
+.wr-state strong { flex: none; }
+.wr-state .wr-open { margin-left: auto; }
+.wr-badge {
+  font-weight: 600;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 36%, transparent);
+}
+.wr-badge::before, .wr-stall .wr-line2::before, .wr-run-row::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 1px;
+}
+.wr-stall .wr-title, .wr-run-name b { color: var(--label); }
+.wr-stall .wr-line2 span { color: var(--label-2); }
+.wr-provider-ag::before { color: var(--ag); }
+.wr-provider-claude::before { color: var(--claude); }
+.wr-provider-codex::before { color: var(--codex); }
+.wr-stalls + .wr-list { margin-top: 10px; }
 .wr-running {
-  margin-top: 6px;
-  padding: 0 4px;
-  font-size: 12px;
+  border-top: 1px solid var(--sep);
+  padding-top: 12px;
+  margin-top: 12px;
+  font-size: 11.5px;
   color: var(--label-3);
 }
-
-.wr-running > summary {
-  cursor: pointer;
-  list-style: none;
-}
-
-.wr-running > summary::-webkit-details-marker {
-  display: none;
-}
-
-.wr-running ul {
-  list-style: none;
-  margin: 4px 0 0;
-  padding: 0;
-}
-
-.wr-run-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  padding: 3px 0;
-}
-
-.wr-run-name {
+.wr-run-row { padding: 6px 10px; }
+.wr-run-row::before { flex: none; margin: 0; width: 7px; height: 7px; color: var(--good-ink); }
+.wr-run-name { color: var(--label-2); flex: 1; }
+.wr-run-meta { max-width: 40%; }
+.wr-run-name, .wr-run-meta, .wr-badge {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--label-2);
 }
-
-.wr-run-meta {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+@container (max-width: 315px) {
+  .wr-header .wr-toggle { flex-wrap: wrap; gap: 2px; }
+  .wr-summary { flex-basis: 100%; }
+  .wr-state { gap: 4px; }
+  .wr-state strong { max-width: 42%; }
+  .wr-run-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; row-gap: 2px; }
+  .wr-run-meta { grid-column: 2; max-width: none; }
+  .wr-run-row .wr-open { grid-column: 3; grid-row: 1 / 3; }
 }
 
 /* ------------------------------------------------------ Antigravity local usage (offline) */
