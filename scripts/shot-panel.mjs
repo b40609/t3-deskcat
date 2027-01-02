@@ -1,7 +1,7 @@
 // Headless screenshot + checks of the built quota panel (dist/), for "done" evidence.
 //
 //   npm run build            # or deploy:local, so dist/ is current
-//   npm run shot -- [--out <dir>] [--set key=value ...] [--warroom none|fixture]
+//   npm run shot -- [--out <dir>] [--set key=value ...] [--warroom none|fixture|stalls]
 //   --warroom fixture: feed the OmniKit War Room card a v2 snapshot view (long titles,
 //   running threads, a blocked URL); default none = no snapshot.json (card hidden).
 //
@@ -177,7 +177,7 @@ const relayBody = () => snapshot.accounts !== accounts ? {configured:false,enabl
 let relayHoldArmed = false;
 let relayHeld = null;
 
-const warroomBody = () => (warroomMode === "fixture" ? WARROOM_FIXTURE : { present: false, stale: false, unsupported_schema: false,
+const warroomBody = () => (["fixture", "stalls"].includes(warroomMode) ? WARROOM_FIXTURE : { present: false, stale: false, unsupported_schema: false,
   schema_version: 1, generated_at: null, attention: [], running: [], sick_count: 0, error: null });
 
 async function open(browserType, contextOpts, path = "/panel.html") {
@@ -231,7 +231,7 @@ async function warroomChecks(page) {
     const over = (el) => Math.max(0, el.scrollWidth - el.clientWidth);
     return {
       visible,
-      attentionRows: visible ? root.querySelectorAll(".wr-row").length : 0,
+      attentionRows: visible ? root.querySelectorAll(".wr-row, .wr-stall").length : 0,
       runningRows: visible ? root.querySelectorAll(".wr-run-row").length : 0,
       openButtons: visible ? Array.from(root.querySelectorAll(".wr-open")).map((b) => b.dataset.url) : [],
       cardOverflowX: visible ? over(root) : 0,
@@ -329,6 +329,49 @@ const report = { warroomMode, settingsSource: existsSync(settingsPath) ? setting
   panelTheme: settings.panelTheme, panelLayout: settings.panelLayout, appearance: settings.appearance,
   usageDisplay: settings.usageDisplay, panelOpacity: settings.panelOpacity }, overrides, shots: [], checks: {} };
 let failed = false;
+
+// Exercise the built panel through its normal bridge, with no connection to a real T3 instance.
+if (warroomMode === "stalls") {
+  const ago = minutes => new Date(Date.now() - minutes * 60000).toISOString();
+  const quota = { ...WARROOM_FIXTURE.attention[0], project_name: "CatOS", title: "結帳頁重構與金額驗證",
+    stall_reason: "quota_exhausted", provider_instance_id: "AGY 主帳", model: "gemini-4-neon", updated_at: ago(42) };
+  const wait = { ...quota, thread_id: "t2", open_url: "t3://thread/t2", is_mainline: false,
+    title: "資料庫遷移前檢查", stall_reason: "waiting_approval", provider_instance_id: "Claude 主帳", model: "opus-4.6", updated_at: ago(8) };
+  Object.assign(WARROOM_FIXTURE, { pending_specs: [], sick_count: 0, running: [{ ...WARROOM_FIXTURE.running[0],
+    project_name: "t3-deskcat", title: "停住通知單元測試", provider_instance_id: "Codex A", updated_at: ago(1) }] });
+  const long = { ...quota, title: "結帳資料同步與跨平台回歸測試".repeat(15) };
+  const many = Array.from({ length: 24 }, (_, i) => ({ ...(i % 2 ? quota : wait),
+    thread_id: "many-" + i, title: "第 " + (i + 1) + " 組整合測試", updated_at: ago(i * 10 + 1) }));
+  report.checks.stalls = {};
+  for (const [name, items, width, height] of [
+    ["零件停住", [], 448, 760], ["多件停住", many, 448, 3300],
+    ["長標題", [wait, long], 448, 760], ["最小視窗", [wait, long], 320, 420],
+    ["版面B成品", [wait, quota], 448, 760],
+  ]) {
+    WARROOM_FIXTURE.attention = items;
+    const { browser, page, errors } = await open(chromium, { viewport: { width, height }, deviceScaleFactor: 2 }, "/panel.html?host=desktop");
+    const card = page.locator("#sec-warroom");
+    await card.waitFor();
+    await card.evaluate(el => el.scrollIntoView({ block: "start" }));
+    await page.waitForTimeout(250);
+    const checks = await warroomChecks(page);
+    const titles = await card.locator(".wr-stall .wr-title").allTextContents();
+    const expected = [...items].sort((a,b) => Date.parse(a.updated_at) - Date.parse(b.updated_at)).map(x => x.title);
+    const ordered = JSON.stringify(titles) === JSON.stringify(expected);
+    const accessible = await card.locator(".wr-run-row").evaluate(el => {
+      el.scrollIntoView({ block: "nearest", behavior: "instant" });
+      return el.getBoundingClientRect().bottom <= innerHeight + 1;
+    });
+    await card.evaluate(el => el.scrollIntoView({ block: "start", behavior: "instant" }));
+    report.checks.stalls[name] = { ...checks, openButtons: checks.openButtons.length, count: titles.length, ordered, accessible, errors };
+    if (!ordered || !accessible || checks.runningRows !== 1 || checks.pageOverflowX || checks.cardOverflowX || errors.length) failed = true;
+    const path = join(outDir, name + ".png");
+    if (width === 320) await page.screenshot({ path });
+    else await card.screenshot({ path });
+    report.shots.push(path);
+    await browser.close();
+  }
+}
 
 if (args.includes("--codex-confirm")) {
   const { QuotaCache } = await import("../server/quota-cache.mjs");

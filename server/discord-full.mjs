@@ -4,11 +4,12 @@ import { channel as diagnostics } from "node:diagnostics_channel";
 export const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 24);
 export const safeAlias = value => typeof value === "string" && /^[\p{L}\p{N} -]{1,20}$/u.test(value.trim()) ? value.trim() : "";
 
-export function discordReceiver(env, request = fetch) {
+export function discordReceiver(env, request = fetch, { apiBase = "https://discord.com" } = {}) {
   if (env.DESKCAT_PHONE_ENABLED !== "1") return null;
   const channel = env.DESKCAT_DISCORD_CHANNEL?.trim();
   const token = env.DESKCAT_DISCORD_TOKEN?.trim();
   if (!/^\d{17,20}$/.test(channel) || !token || !/^[!-~]+$/.test(token)) return { invalid:true };
+  const origin = new URL(apiBase).origin;
   const aliases = new Set((env.DESKCAT_PHONE_ALIASES ?? "").split(",").map(safeAlias));
   async function post(content, nonce) {
     const path = "/api/v10/channels/" + channel + "/messages";
@@ -17,13 +18,13 @@ export function discordReceiver(env, request = fetch) {
     // leave the process we cannot tell whether Discord stored the message.
     let sent = false;
     function onSend(event) {
-      if (event.request.origin === "https://discord.com" && event.request.path === path) sent = true;
+      if (event.request.origin === origin && event.request.path === path) sent = true;
     }
     const body = JSON.stringify({ content, nonce, enforce_nonce: true, allowed_mentions: { parse: [] } });
     sending.subscribe(onSend);
     let res;
     try {
-      res = await request("https://discord.com" + path, {
+      res = await request(origin + path, {
         method: "POST", redirect: "error", signal: AbortSignal.timeout(15000),
         headers: { Authorization: "Bot " + token, "Content-Type": "application/json" },
         body,
@@ -51,6 +52,7 @@ export function discordReceiver(env, request = fetch) {
       const name = safeAlias(alias);
       return post(name && aliases.has(name) ? name + " 補滿" : "有帳號補滿", nonce);
     },
+    sendNotice: post,
     test: () => post("桌寵手機測試通知", randomBytes(12).toString("hex")),
   };
 }

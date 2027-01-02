@@ -11,6 +11,7 @@ export interface WarRoomItem {
   is_mainline: boolean;
   status_tag: string;
   reason: string;
+  stall_reason?: string;
   provider_instance_id: string;
   model: string;
   updated_at: string;
@@ -133,12 +134,45 @@ function attentionRow(item: WarRoomItem): string {
   </li>`;
 }
 
-function runningRow(item: WarRoomItem): string {
-  const label = [item.project_name, item.title && item.title !== item.project_name ? item.title : ""].filter(Boolean).join(" / ");
-  const meta = where(item);
-  return `<li class="wr-run-row"><span class="wr-run-name">${esc(label)}</span>${
-    meta ? `<span class="wr-run-meta">${esc(meta)}</span>` : ""
-  }${openBtn(item)}</li>`;
+function timestamp(item: WarRoomItem): number {
+  const ms = Date.parse(item.updated_at);
+  return Number.isFinite(ms) ? ms : Infinity;
+}
+
+function elapsed(item: WarRoomItem, now: number): string {
+  const ms = timestamp(item);
+  if (!Number.isFinite(ms)) return "";
+  const minutes = Math.max(0, Math.floor((now - ms) / 60000));
+  if (!minutes) return t("不到 1 分");
+  if (minutes < 60) return `${minutes} ${t("分")}`;
+  return `${Math.floor(minutes / 60)} ${t("小時")}${minutes % 60 ? ` ${minutes % 60} ${t("分")}` : ""}`;
+}
+
+function stallRow(item: WarRoomItem, now: number): string {
+  const labels: Record<string, string> = {
+    quota_exhausted: t("額度用完"), waiting_approval: t("等你允許"), waiting_answer: t("等你回答"),
+    waiting_user: t("等你允許或回答"), failed: t("執行失敗"), silent_timeout: t("長時間沒動靜"),
+  };
+  const reason = labels[item.stall_reason ?? ""] || item.reason || item.status_tag || kindLabel(item.kind);
+  const waiting = item.stall_reason?.startsWith("waiting") ?? item.kind === "needs_me";
+  const provider = /claude|opus|sonnet/i.test(where(item)) ? "claude" : /agy|antigravity|gemini/i.test(where(item)) ? "ag" : "codex";
+  const age = elapsed(item, now);
+  return `<li class="wr-stall${waiting ? " wr-wait" : ""}">
+    <div class="wr-state"><span class="wr-badge" title="${esc(reason)}">${esc(reason)}</span>
+      <strong>${age ? esc(t("已停") + " " + age) : esc(t("時間未知"))}</strong>${openBtn(item)}</div>
+    <div class="wr-line1"><span class="wr-proj">${esc(item.project_name)}</span>
+      ${item.is_mainline ? `<span class="wr-tag">${esc(t("主線"))}</span>` : ""}
+      <span class="wr-title" title="${esc(item.title)}">${esc(item.title)}</span></div>
+    ${where(item) ? `<div class="wr-line2 wr-provider-${provider}"><span>${esc(item.provider_instance_id)}</span>${item.model ? " · " + esc(item.model) : ""}</div>` : ""}
+  </li>`;
+}
+
+function runningRow(item: WarRoomItem, now: number): string {
+  const title = item.title && item.title !== item.project_name ? " / " + item.title : "";
+  const age = elapsed(item, now);
+  const meta = [item.provider_instance_id || item.model, age && age + t("前")].filter(Boolean).join(" · ");
+  return `<li class="wr-run-row"><span class="wr-run-name" title="${esc(item.project_name + title)}"><b>${esc(item.project_name)}</b>${esc(title)}</span>
+    <span class="wr-run-meta" title="${esc(meta)}">${esc(meta)}</span>${openBtn(item)}</li>`;
 }
 
 function specRow(item: PendingSpecItem): string {
@@ -179,33 +213,31 @@ export function renderWarRoom(root: HTMLElement, view: WarRoomView | null) {
   }
   root.hidden = false;
   const collapsed = readCollapsed();
-  const needs = view.attention.filter((i) => i.kind !== "sick");
+  const now = Date.now();
+  const stalls = view.attention.filter(i => i.thread_id && i.kind !== "harvestable")
+    .sort((a, b) => timestamp(a) - timestamp(b));
+  const stopped = new Set(stalls.map(i => i.thread_id));
+  const active = view.running.filter(i => !stopped.has(i.thread_id));
+  const others = view.attention.filter(i => !i.thread_id || i.kind === "harvestable");
   const specs = Array.isArray(view.pending_specs) ? view.pending_specs : [];
-  const sickInAttention = view.attention.filter((i) => i.kind === "sick").length;
-  const sick = Math.max(view.sick_count, sickInAttention);
-  const summary = [
-    needs.length ? t("輪到你 {n}").replace("{n}", String(needs.length)) : t("沒有等你的事"),
-    specs.length ? `${t("待落地")} ${specs.length}` : "",
-    view.running.length ? t("在跑 {n}").replace("{n}", String(view.running.length)) : "",
-    sick ? t("異常 {n}").replace("{n}", String(sick)) : "",
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const summary = [`${t("停住")} ${stalls.length}`, `${t("在跑")} ${active.length}`,
+    others.length ? `${t("待處理")} ${others.length}` : "", specs.length ? `${t("待落地")} ${specs.length}` : ""]
+    .filter(Boolean).join(" · ");
   const notes: string[] = [];
   if (view.unsupported_schema) notes.push(t("快照版本過新，請更新"));
   if (view.schema_version >= 2 && view.b2_ready === false) notes.push(t("B2 未計算（請升級或重啟採集器）"));
   if (view.stale) notes.push(t("顯示舊快照"));
   if (view.refresh && !view.refresh.ok) notes.push(`${t("刷新失敗")}：${view.refresh.message}`);
-  const running = view.running.length
-    ? `<details class="wr-running"><summary>${esc(t("在跑（{n}）").replace("{n}", String(view.running.length)))}</summary><ul>${view.running
-        .map(runningRow)
-        .join("")}</ul></details>`
-    : "";
-  const listRows = [...needs.map(attentionRow), ...specs.slice(0, 4).map(specRow)].join("");
+  const stoppedList = `<div class="wr-section"><span>${esc(t("停住待處理"))} (${stalls.length})</span>
+    <span>${esc(stalls.length ? t("最久在前") : t("目前沒有停住"))}</span></div>
+    <ul class="wr-stalls">${stalls.map(item => stallRow(item, now)).join("")}</ul>`;
+  const running = active.length ? `<div class="wr-running">
+    <div class="wr-section"><span>${esc(t("正在執行"))} (${active.length})</span><span>${esc(t("正常運作"))}</span></div>
+    <ul>${active.map(item => runningRow(item, now)).join("")}</ul></div>` : "";
+  const listRows = [...others.map(attentionRow), ...specs.slice(0, 4).map(specRow)].join("");
   root.innerHTML = `
     <div class="group-header wr-header">
       <button type="button" class="wr-toggle" aria-expanded="${collapsed ? "false" : "true"}">
-        <svg class="wr-chev" aria-hidden="true"><use href="#i-chev" /></svg>
         <span>${esc(t("平行戰情台"))}</span>
         <span class="wr-summary">${esc(summary)}</span>
       </button>
@@ -216,6 +248,7 @@ export function renderWarRoom(root: HTMLElement, view: WarRoomView | null) {
     </div>
     <div class="wr-body"${collapsed ? " hidden" : ""}>
       ${notes.map((n) => `<div class="wr-note">${esc(n)}</div>`).join("")}
+      ${stoppedList}
       ${listRows ? `<ul class="wr-list">${listRows}</ul>` : ""}
       ${running}
     </div>`;

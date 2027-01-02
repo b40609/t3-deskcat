@@ -59,6 +59,7 @@ import {
 } from "./agy-activity-refresh.mjs";
 import { createAgyConnect } from "./agy-connect.mjs";
 import { createAutoRelayMonitor } from "./auto-relay.mjs";
+import { createStallMonitor } from "./stall-monitor.mjs";
 import {
   fixOmniKitDoctor,
   getOmniKitCockpit,
@@ -791,6 +792,7 @@ const fullNotices = createFullNotices({
   desktop: platform() === "win32" ? notifyWindows : null,
   quiet: () => inQuietHours(state.settings),
   enabled: () => state.settings.notifyOnReset !== false,
+  alertEnabled: () => state.settings.notifyEnabled !== false,
 });
 
 const resetSources = new ResetSources(join(CONFIG_DIR, "reset-sources.json"));
@@ -1473,11 +1475,11 @@ async function handleInvoke(cmd, args, ctx = {}) {
     return decorateSnapshot(base);
   }
   if (cmd === "get_omnikit_warroom") {
-    return await getWarRoom();
+    return stallMonitor.decorate(await getWarRoom());
   }
   if (cmd === "refresh_omnikit_warroom") {
     requireLoopback(); // spawns the local OmniKit collector
-    return await refreshWarRoom();
+    return stallMonitor.decorate(await refreshWarRoom());
   }
   const currentCockpitExclusions = () =>
     buildCockpitExclusions({
@@ -2138,6 +2140,32 @@ async function rebindListeners(nextPort) {
 
 const autoRelay = createAutoRelayMonitor({ configDir: CONFIG_DIR, log: logLine });
 
+function resolveStallAccountLabel(instanceId) {
+  if (!instanceId) return "";
+  const found = (state.discovered.length ? state.discovered : state.allDiscovered)
+    .find((a) => a.t3InstanceId === instanceId);
+  return found ? state.settings?.accountPrefs?.[found.id]?.alias || "" : "";
+}
+
+function isStallAccountExhausted(instanceId) {
+  if (!instanceId || !Array.isArray(state.snapshot?.accounts)) return false;
+  const found = state.discovered.find((a) => a.t3InstanceId === instanceId);
+  if (!found) return false;
+  const snapAcc = state.snapshot.accounts.find((a) => a.id === found.id);
+  return snapAcc?.status === "ok" && snapAcc.effectiveRemaining === 0 &&
+    Math.abs(nowSec() - snapAcc.updatedAt) <= Math.max(300, 2 * (state.settings.refreshIntervalSecs ?? 60));
+}
+
+const stallMonitor = createStallMonitor({
+  configDir: CONFIG_DIR,
+  since: fullNotices.since,
+  log: logLine,
+  getAccountLabel: resolveStallAccountLabel,
+  isAccountExhausted: isStallAccountExhausted,
+  enabled: () => state.settings.notifyEnabled !== false,
+  onStalls: fullNotices.notify,
+});
+
 async function main() {
   mkdirSync(CONFIG_DIR, { recursive: true });
   writeFileSync(PID_PATH, String(process.pid), "utf8");
@@ -2156,6 +2184,7 @@ async function main() {
   logLine(`initial refresh complete: ${state.snapshot?.accounts?.length ?? 0} account(s)`);
   warmCockpitCli(); // 背景預熱，不擋啟動
   autoRelay.start();
+  stallMonitor.start();
 
   setInterval(() => {
     const cfgPort = validPort(state.settings.mobilePort, currentPort);
